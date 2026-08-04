@@ -15,6 +15,12 @@ lives in your tray.
 - **Momentum scrolling** — chunky wheel notches become smooth, eased motion.
   Smoothness from *Low* (snappy) to *Buttery* (long glide); short scrolls stay
   responsive (no creeping tail).
+- **Physical deceleration** — every notch cruises at a constant speed and then
+  hands off to a real drag curve (`v' = −a·v^b`), the same hybrid model
+  other mouse utilities uses. The
+  asymptotic tail is what makes a glide feel like momentum instead of a timed
+  animation landing on a mark. Sustained scrolling keeps accelerating from the
+  speed already on the axis, and a direction change resets it instantly.
 - **Speed & acceleration** — set distance per notch; acceleration builds with
   *sustained* fast scrolling, so a quick flick doesn't overshoot.
 - **Reverse (natural) direction**, **smooth horizontal (tilt) wheel**, and
@@ -33,11 +39,35 @@ lives in your tray.
 
 ### 🔘 Buttons (remapping & gestures)
 Register any side button (middle / back / forward) and bind:
-- **Click**, **Double-Click**, **Hold** → Middle click, Copy, Paste, Back,
-  Forward, **Keyboard shortcut** (press any combo), or **Type text** (types a
-  string — your name, an email, a snippet).
+- **Click**, **Double-Click**, **Triple-Click**, **Hold** → Middle click, Copy,
+  Paste, Back, Forward, **Keyboard shortcut** (press any combo), or **Type text**
+  (types a string — your name, an email, a snippet).
 - **Click + Scroll** → horizontal scroll, zoom, or fast scroll.
 - **Click + Drag** → pan the page, switch virtual desktop, or Task View.
+- **Fires as early as it can** — if a button has nothing else mapped (no
+  double-click, hold, drag or scroll), its click fires on the *press* instead of
+  waiting for the release, so a remap never feels a beat behind your finger.
+
+### ⌨️ Wheel modifiers
+- Choose what **Ctrl + wheel** and **Alt + wheel** do: leave them **Native** (so
+  Ctrl keeps zooming), or make them **Turbo**, **Precise**, or **scroll sideways**.
+- On *Native*, the notch passes through **unsmoothed** — smoothing a zoom would
+  turn one step into a dozen.
+
+### 🔄 Updates
+- **Check for updates** on the About page asks this repo's GitHub releases, and if a
+  newer version exists it downloads the installer and runs it silently — smooly closes
+  and reopens on the new version.
+- **Check automatically** (General page, on by default) does the same check quietly a
+  few seconds after login, and only speaks up when there's actually something newer.
+- Downloads are restricted to `https://github.com/…` release URLs, and installing
+  always asks first — it closes the app and runs an installer.
+
+### 🚫 Per-app exclusions
+- Add any program on the **General** page and smooly leaves it completely alone —
+  native wheel, native buttons. For games and anything that reads raw input.
+- The foreground app is tracked by a window event, not polled per notch, so this
+  costs nothing on the scroll path.
 
 ---
 

@@ -41,13 +41,28 @@ Source: "..\LICENSE";     DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\smooly";            Filename: "{app}\{#AppExe}"
-Name: "{autostartup}\smooly";      Filename: "{app}\{#AppExe}"; Tasks: startup
 
 [Tasks]
 Name: "startup"; Description: "Start smooly automatically when Windows starts"; GroupDescription: "Startup:"
+
+; Autostart goes through the HKCU Run value ONLY — the same one the app's own
+; "Launch when Windows starts" toggle writes. Earlier versions ALSO created a
+; {autostartup} shortcut, so both fired at login and Windows started two copies.
+; --startup keeps the login launch in the tray instead of opening the window.
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
+    ValueName: "smooly"; ValueData: """{app}\{#AppExe}"" --startup"; \
+    Tasks: startup; Flags: uninsdeletevalue
+
+; Clear the legacy shortcut on upgrade so an existing install stops double-launching.
+[InstallDelete]
+Type: files; Name: "{commonstartup}\smooly.lnk"
+Type: files; Name: "{userstartup}\smooly.lnk"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch smooly now"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\smooly"
+Type: files; Name: "{commonstartup}\smooly.lnk"
+Type: files; Name: "{userstartup}\smooly.lnk"

@@ -1,6 +1,7 @@
 // config.h — tunables + persisted settings for smooly.
 #pragma once
 #include <string>
+#include <vector>
 
 struct Config {
     int enabled      = 1;   // master on/off
@@ -11,15 +12,24 @@ struct Config {
     int horizontal   = 1;   // smooth the horizontal (tilt) wheel too
     int shiftHoriz   = 1;   // Shift + vertical wheel scrolls horizontally
     int hspeed       = 1;   // horizontal scroll speed: 0=Slow 1=Medium 2=Fast
-    int ctrlTurbo    = 0;   // Ctrl + wheel = turbo scroll (overrides Ctrl+zoom while on)
+    int ctrlTurbo    = 0;   // legacy: migrated into modCtrl on load, no longer read by the engine
+    int modCtrl      = 0;   // Ctrl + wheel  : index into kModActions
+    int modAlt       = 0;   // Alt + wheel   : index into kModActions
     int gestures     = 0;   // Shift/Alt/Alt+Shift + click selection gestures
     int shake        = 1;   // shake the mouse to locate: cursor grows big
     int startup      = 0;   // launch with Windows
+    int autoUpdate   = 1;   // check GitHub for a newer release shortly after launch
     std::wstring theme;     // cursor theme name ("" / "Windows Default" = system default)
     int size         = 1;   // cursor size: 0=Small 1=Regular 2=Large 3=Extra-Large
     int pointerSpeed = 0;   // OS pointer speed 1..20 (0 = leave the system value alone)
     int noAccel      = 0;   // disable "enhance pointer precision" (linear movement)
+    // Executables (bare file name, lower-cased, e.g. "valorant.exe") that smooly leaves
+    // completely alone — no smoothing, no button remaps. Games and anything with its own
+    // raw-input handling want the untouched hardware wheel.
+    std::vector<std::wstring> exclude;
 };
+
+static const int kMaxExclusions = 16;  // the page grows to fit, then scrolls (see ShowPage)
 
 // A dynamically-registered mouse button and the actions bound to its triggers.
 //   button: 3 = Middle, 4 = Back (X1), 5 = Forward (X2)
@@ -27,9 +37,9 @@ struct Config {
 // matching Click/Double/Hold action is "Keyboard shortcut".
 struct BtnMap {
     int button = 0;
-    int click = 0, dbl = 0, hold = 0, scroll = 0, drag = 0;
-    int keyC = 0, keyD = 0, keyH = 0;                // captured combo when action = Keyboard shortcut
-    std::wstring txtC, txtD, txtH;                   // text to type when action = Type text
+    int click = 0, dbl = 0, tri = 0, hold = 0, scroll = 0, drag = 0;
+    int keyC = 0, keyD = 0, keyT = 0, keyH = 0;      // captured combo when action = Keyboard shortcut
+    std::wstring txtC, txtD, txtT, txtH;             // text to type when action = Type text
     int gU = 0, gD = 0, gL = 0, gR = 0;              // gesture direction actions (when drag = Gesture)
 };
 
@@ -54,6 +64,14 @@ static const wchar_t* const kGestureActions[] = {
 };
 static const int kNumGestureActions = 15;
 
+// What holding a modifier does to the wheel (Modifier Keys page). "Native" leaves the
+// modifier's own meaning intact — Ctrl+wheel keeps zooming, Alt+wheel keeps whatever the
+// app does with it — because overriding those by default would break muscle memory.
+//   0 Native · 1 Turbo · 2 Precise · 3 Horizontal
+static const wchar_t* const kModActions[4] = { L"Native (app decides)", L"Turbo — scroll far", L"Precise — scroll slowly", L"Scroll sideways" };
+static const int kNumModActions = 4;
+static const double kPreciseFactor = 0.30;   // wheel distance multiplier for "Precise"
+
 static const int    kGestureMinPx   = 24;    // min net travel (px) for a flick to register
 static const double kPrecisionFactor = 0.35; // OS pointer speed multiplier while a Precision button is held
 
@@ -66,8 +84,7 @@ static const int kSwiftMul   = 4;   // Fast (swift) scroll distance multiplier
 
 // Drag-to-scroll (pan/grab) feel — routes through the smooth engine, smooly-style.
 static const double kDragPanUnits  = 2.2;   // wheel units emitted per pixel of drag (~content vs hand speed)
-static const double kDragGlideMs   = 16.0;  // SHORT glide while dragging — tight tracking, no lag balloon
-static const double kInertiaMs     = 650.0; // coast duration after release (momentum)
+static const double kDragGlideMs   = 16.0;  // SHORT cruise while dragging — tight tracking, no lag balloon
 static const double kInertiaMinVel = 1.2;   // min release speed (units/ms) to start a coast
 static const double kInertiaCap    = 4000.0;// max coast distance (wheel units)
 static const int    kTouchpadWindowMs = 150; // after touchpad activity, pass wheel through untouched this long
@@ -88,13 +105,36 @@ static const int    kShakeHoldMs       = 900;   // stay big this long after the 
 static const double kShakeGrowRate     = 22.0;  // ease-in speed of the zoom (per second)
 static const double kShakeShrinkRate   = 15.0;  // ease-out speed back to normal (per second)
 
-// Scroll-gesture duration (ms) per smoothness level. Every notch re-plans a
-// cubic ease that pays out the whole owed distance over this window and lands
-// at exactly zero velocity — so a scroll can neither creep at the tail nor stop
-// on a cliff. New notches restart the window and carry the current velocity, so
-// sustained scrolling reads as one continuous glide. Index 0 (Off) = passthrough.
+// ---- scroll physics: the smooly "HybridCurve" model ------------------
+// A notch first CRUISES at a constant speed (linear "base curve"), then hands
+// off to a physical DRAG curve
+//        v'(t) = -a · v(t)^b
+// that decays to a stop. The cruise gives an immediate, controlled response; the
+// drag tail is what makes the glide read as real momentum rather than a timed
+// animation landing on a mark — that asymptotic tail is the thing a fixed-duration
+// ease can never reproduce, and it is the core of how smooly feels.
+//
+// The split is chosen per notch so the two phases together cover exactly the owed
+// distance: cruise pays (D - dragDistance(v)), then drag pays the rest.
+//
+// Constants are ported from ScrollConfig.swift, which works in px/s.
+// Converting to smooly's units/ms (120 wheel units = one notch, ~2 units per pixel):
+//        a_ms = a_px · 500^(b-1) / 1000        v_ms = v_px · 0.002
+// e.g. most-used pair (dragCoefficient 15, dragExponent 1.05) -> a_ms 0.0205.
 //   0 Off · 1 Low · 2 Medium · 3 High · 4 Very High · 5 Buttery
-static const double kDurBySmoothness[6] = { 0.0, 110.0, 160.0, 220.0, 300.0, 400.0 };
+static const double kBaseMsBySmoothness[6] = { 0.0, 90.0,   140.0,  190.0,  220.0,   260.0   };
+static const double kDragExp[6]            = { 1.0, 1.05,   1.05,   1.00,   0.90,    0.70    };
+static const double kDragCoef[6]           = { 0.0, 0.0205, 0.0205, 0.0170, 0.01343, 0.00620 };
+// Speed below which the curve is considered stopped (units/ms). A sub-linear
+// exponent decays very slowly at the tail, so the gentler levels need this floor
+// to actually settle; the snappier levels use a higher one to cut the tail short.
+static const double kDragStop[6]           = { 0.0, 0.15,   0.10,   0.06,   0.06,    0.06    };
+
+// Drag-to-scroll (pan/grab) uses the same machinery with a much heavier drag, so
+// the content stays glued to the hand instead of floating behind it.
+static const double kDragPanA  = 0.08;
+static const double kDragPanB  = 1.0;
+static const double kDragPanVs = 0.30;
 
 // Base scroll distance per physical notch (a native notch is 120 units).
 static const double kStepBySpeed[3] = { 90.0, 150.0, 240.0 };

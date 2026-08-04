@@ -28,7 +28,7 @@ Write-Host "Compiling smooly.exe..." -ForegroundColor Cyan
 & $gpp -O2 -static -mwindows -std=c++17 `
     (Join-Path $root "smooth.cpp") (Join-Path $root "app_res.o") `
     -o $out `
-    -luser32 -lgdi32 -lgdiplus -lcomctl32 -lshell32 -ladvapi32 -lwinmm -ldwmapi -luxtheme
+    -luser32 -lgdi32 -lgdiplus -lcomctl32 -lshell32 -ladvapi32 -lwinmm -ldwmapi -luxtheme -lcomdlg32 -lwininet
 if ($LASTEXITCODE -eq 0) {
     Write-Host "OK -> $out" -ForegroundColor Green
 } else {
