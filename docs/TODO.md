@@ -81,10 +81,10 @@ Legend: `[x]` done (on `feat/feature-parity` unless marked as older) · `[ ]` op
 - [ ] 064 Whitelist mode: only active in the listed apps (#2069, #1010).
 - [ ] 065 Match apps by window class or title, for Java and Electron apps that share one exe (#547, #55).
 - [ ] 066 Built-in defaults for known conflicts (Blender, Fusion 360, CAD apps) offered on first run (#538, #311, #767, #1100).
-- [ ] 067 Raise the 16-app exclusion limit.
+- [x] 067 Raise the exclusion limit from 16 to 32 apps.
 - [ ] 068 Exclusion by full path for portable apps with generic names (launcher.exe).
 - [ ] 069 Show the exclusion state in the tray tooltip when the current app is ignored.
-- [ ] 070 Quick "ignore this app" from the tray menu for the app under the cursor or in front.
+- [x] 070 Quick "Ignore <app>" in the tray menu for the last app in front.
 
 ## D. Button triggers and timing
 
