@@ -55,7 +55,7 @@ static const int            kDragZonePx[4]     = { 3, 6, 12, 20 };
 static const wchar_t* const kTiltActions[6] = { L"Scroll sideways", L"Native (unsmoothed)", L"Back / Forward", L"Switch tabs", L"Switch desktop", L"Volume" };
 static const int kNumTiltActions = 6;
 
-static const int kMaxExclusions = 16;  // the page grows to fit, then scrolls (see ShowPage)
+static const int kMaxExclusions = 32;  // the page grows to fit, then scrolls (see ShowPage)
 
 // A dynamically-registered mouse button and the actions bound to its triggers.
 //   button: 3 = Middle, 4 = Back (X1), 5 = Forward (X2)

@@ -359,6 +359,7 @@ static UINT g_msgTaskbar = 0;  // "TaskbarCreated": Explorer restarted, the tray
 #define IDM_OPEN   2001
 #define IDM_TOGGLE 2002
 #define IDM_QUIT   2003
+#define IDM_IGNORE 2004   // tray: ignore the last app in front
 
 static int P(int v) { return (int)(v * S + 0.5); }   // scale a base-96 coordinate
 
@@ -779,8 +780,18 @@ static void RefreshExcluded() {
     g_appExcluded.store(exclFlagsFor(exeNameOf(GetForegroundWindow())) == 3);
 }
 
-static void CALLBACK FgProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+// Last app the user worked in (not the shell, not smooly): what the tray offers to ignore.
+// Clicking the tray icon makes the taskbar the foreground, so it has to be remembered.
+static std::wstring g_lastAppExe;   // GUI thread only (FgProc runs on it)
+static void CALLBACK FgProc(HWINEVENTHOOK, DWORD, HWND w, LONG, LONG, DWORD, DWORD) {
     RefreshExcluded();
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    if (!w || pid == GetCurrentProcessId()) return;
+    wchar_t cls[64] = {}; GetClassNameW(w, cls, 63);
+    if (!lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd") || !lstrcmpW(cls, L"NotifyIconOverflowWindow")
+        || !lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"#32768")) return;
+    std::wstring n = exeNameOf(w);
+    if (!n.empty()) g_lastAppExe = n;
 }
 
 // ------------------------------------------------------------------ cursor roles
@@ -2893,8 +2904,15 @@ static void ShowTrayMenu(HWND hwnd) {
     POINT p; GetCursorPos(&p);
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open settings");
-    AppendMenuW(m, MF_STRING | (g_cfg.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_TOGGLE, L"Enabled");
+    AppendMenuW(m, MF_STRING | (g_cfg.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_TOGGLE, L"Enabled\tCtrl+Alt+Shift+S");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (!g_lastAppExe.empty()) {
+        bool listed = false;
+        for (auto& e : g_cfg.exclude) if (!_wcsicmp(e.c_str(), g_lastAppExe.c_str())) { listed = true; break; }
+        std::wstring t = (listed ? L"Already ignoring " : L"Ignore ") + g_lastAppExe;
+        AppendMenuW(m, MF_STRING | (listed || (int)g_cfg.exclude.size() >= kMaxExclusions ? MF_GRAYED : 0), IDM_IGNORE, t.c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING, IDM_QUIT, L"Quit smooly");
     SetForegroundWindow(hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, nullptr);
@@ -3702,6 +3720,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam), code = HIWORD(wParam);
         if (id == IDM_OPEN)   { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); return 0; }
         if (id == IDM_QUIT)   { DestroyWindow(hwnd); return 0; }
+        if (id == IDM_IGNORE) { AddExclusion(hwnd, g_lastAppExe); return 0; }
         if (id == IDM_TOGGLE) { SetMaster(hwnd, !g_cfg.enabled); return 0; }
         if (code != BN_CLICKED) return 0;
         if (id == ID_DONATE)  { ShellExecuteW(hwnd, L"open", URL_DONATE,  nullptr, nullptr, SW_SHOWNORMAL); return 0; }
