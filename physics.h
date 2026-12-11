@@ -168,3 +168,12 @@ inline double accelBoost(double& burst, double intervalMs, double notch,
     if (ramp < 0) ramp = 0; else if (ramp > 1) ramp = 1;
     return 1.0 + amount * ramp;
 }
+
+// ---- custom pointer curve ---------------------------------------------------------
+// Gain applied to a move of `vel` counts/ms: `sens` at rest, rising by `accel` per
+// count/ms past `offset`, never above max(cap, sens).
+inline double curveGain(double vel, double sens, double accel, double cap, double offset) {
+    double g = sens * (1.0 + accel * (vel > offset ? vel - offset : 0.0));
+    double top = cap > sens ? cap : sens;
+    return g > top ? top : g;
+}
