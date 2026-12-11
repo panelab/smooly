@@ -47,6 +47,15 @@ struct Config {
     int holdPulse    = 1;   // flash a ring around the cursor when a Hold action fires
     int altDrag      = 0;   // Alt + left drag: index into kAltDragNames
     int onlyListed   = 0;   // 1 = smooly only acts in apps on the Apps list ("Use ... settings" rules)
+    int stopRev      = 1;   // a notch against a running glide stops it instead of reversing (trackpad touch)
+    int stopMove     = 0;   // moving the mouse stops a running glide
+    int curve        = 0;   // custom pointer acceleration curve (applied by smooly, no sign-out)
+    int curveSens    = 10;  // curve: base sensitivity, tenths (2..30)
+    int curveAccel   = 8;   // curve: gain added per count/ms past the offset, hundredths (0..50)
+    int curveCap     = 30;  // curve: highest total gain, tenths (10..60)
+    int curveOffset  = 2;   // curve: hand speed (counts/ms) where acceleration starts (0..10)
+    int logi         = 1;   // talk HID++ to Logitech mice: thumb / mode-shift buttons become mappable
+    int smartShift   = 0;   // Logitech wheel mode: index into kSmartShiftNames (0 = leave the mouse alone)
     // Executables (bare file name, lower-cased, e.g. "valorant.exe") that smooly leaves
     // completely alone — no smoothing, no button remaps. Games and anything with its own
     // raw-input handling want the untouched hardware wheel.
@@ -62,6 +71,10 @@ struct Config {
 static const wchar_t* const kExclModes[3] = { L"Ignore everything", L"Ignore scrolling", L"Ignore buttons" };
 static const int kNumExclModes = 3;
 static const int kExclUseProfile = 3;
+// 4: smooth scrolling, but sent as whole notches, for apps that treat every wheel message
+// as a full notch no matter how small (old Java, VB6 and some Win32 apps).
+static const int kExclWholeNotch = 4;
+static const wchar_t* const kExclWholeName = L"Scroll in whole notches";
 static const int kMaxProfiles = 12;
 
 // Global button timing (Buttons page). Index 1 is the old hard-coded value.
@@ -93,11 +106,28 @@ static const int            kHoldRepeatMs      = 110;   // Hold repeating: one a
 //   T_GU..T_GDR  gesture directions (Click + Drag = Gesture); diagonals only count once set
 //   T_REL        fires on release, only when the press lasted past the hold delay
 //   T_SUP/T_SDN  Click + Scroll = "Custom actions": one per notch up / down
+//   T_SH0..      shapes (Click + Drag = Shapes): one slot per kShapes entry
 enum : int { T_CLICK, T_DBL, T_TRI, T_HOLD, T_GU, T_GD, T_GL, T_GR, T_GUL, T_GUR, T_GDL, T_GDR,
-             T_REL, T_SUP, T_SDN, T_NUM };
+             T_REL, T_SUP, T_SDN, T_SH0, T_NUM = T_SH0 + 14 };
+
+// Shapes drawn with a held button, recognised when it is let go (so they never fight the
+// instant flicks). Strokes are directions: 0 right 1 down-right 2 down 3 down-left
+// 4 left 5 up-left 6 up 7 up-right. -1 ends a shorter shape.
+struct Shape { const wchar_t* name; int s[3]; };
+static const Shape kShapes[14] = {
+    { L"L: down, right",      { 2, 0, -1 } }, { L"Down, left",          { 2, 4, -1 } },
+    { L"Up, right",           { 6, 0, -1 } }, { L"Up, left",            { 6, 4, -1 } },
+    { L"Right, down",         { 0, 2, -1 } }, { L"Right, up",           { 0, 6, -1 } },
+    { L"Left, down",          { 4, 2, -1 } }, { L"Left, up",            { 4, 6, -1 } },
+    { L"V: up, down",         { 6, 2, -1 } }, { L"Down, up",            { 2, 6, -1 } },
+    { L"Left, right",         { 4, 0, -1 } }, { L"Right, left",         { 0, 4, -1 } },
+    { L"Z: right, down-left, right", { 0, 3, 0 } }, { L"N: up, down-right, up", { 6, 1, 6 } },
+};
+static const int kNumShapes = 14;
 
 // A registered mouse button and what it does.
-//   button: 1 left · 2 right · 3 middle · 4 back (X1) · 5 forward (X2)
+//   button: 1 left · 2 right · 3 middle · 4 back (X1) · 5 forward (X2) · 6 / 7 tilt left /
+//           right · 8 thumb (gesture) button · 9 wheel-mode button (both Logitech, via HID++)
 //   mods / with make variants: Ctrl + Back, or Back while Left is held (a chord). The left
 //   button is only ever managed as such a variant, so a plain left click always works.
 struct BtnMap {
@@ -146,14 +176,24 @@ static inline bool actIsModifier(int a) { return a >= ACT_HOLD_CTRL && a <= ACT_
 // Action while the button is held and the wheel is turned (Click and Scroll).
 //   0 None · 1 Horizontal scroll · 2 Zoom (Ctrl+wheel) · 3 Fast (swift) scroll · 4 Volume · 5 Switch tabs · 6 Switch desktop
 //   7 Brightness · 8 Switch apps (Alt+Tab held until the button is let go) · 9 Undo / redo · 10 per-notch actions (T_SUP / T_SDN)
-static const wchar_t* const kScrollActions[11] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
-                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions" };
-static const int kNumScrollActions = 11;
+//   11 Rotate (a two-finger touch rotation, for apps that take touch gestures)
+static const wchar_t* const kScrollActions[12] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
+                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)" };
+static const int kNumScrollActions = 12;
 // Action while the button is held and the mouse is dragged (Click and Drag).
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
-static const wchar_t* const kDragActions[13] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window" };
-static const int kNumDragActions = 13;
+//   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
+static const wchar_t* const kDragActions[15] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
+                                                 L"Rotate (touch)", L"Shapes (draw, then let go)" };
+static const int kNumDragActions = 15;
+static const double kRotateDegPerPx    = 0.5;   // Rotate drag: degrees per pixel of sideways travel
+static const double kRotateDegPerNotch = 15.0;  // Rotate scroll: degrees per wheel notch
+
+// Logitech SmartShift (HID++ 0x2110 / 0x2111). Auto modes ratchet until a flick faster
+// than the threshold frees the wheel.
+static const wchar_t* const kSmartShiftNames[6] = { L"Leave as is", L"Always ratchet", L"Always free spin", L"Auto: frees easily", L"Auto: normal", L"Auto: hard flicks only" };
+static const int            kSmartShiftThr[6]   = { 0, 0, 0, 8, 16, 30 };
 
 // Gesture directions used this short list until they moved onto kButtonActions; kept to
 // migrate old configs (see kGestureToAction).

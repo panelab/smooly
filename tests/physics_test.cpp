@@ -104,6 +104,15 @@ int main() {
         double none = 0, b0 = accelBoost(none, 30, 1.0, 0.0, 5, 5.0);
         CHECK(b0 == 1.0, "acceleration off still boosted to %.2f", b0);
     }
+    {   // pointer curve: flat below the offset, rising after it, capped, never below sensitivity
+        CHECK(curveGain(0.5, 1.0, 0.08, 3.0, 2.0) == 1.0, "curve boosted a slow hand");
+        double prev = 0.0; bool mono = true;
+        for (double v = 0; v <= 100; v += 0.5) { double g = curveGain(v, 1.0, 0.08, 3.0, 2.0); if (g < prev) mono = false; prev = g; }
+        CHECK(mono, "curve gain falls somewhere as speed rises");
+        CHECK(std::fabs(curveGain(1000.0, 1.0, 0.08, 3.0, 2.0) - 3.0) < 1e-9, "curve cap not respected");
+        CHECK(curveGain(1000.0, 2.5, 0.08, 1.5, 2.0) == 2.5, "a cap below sensitivity slowed the pointer");
+        CHECK(curveGain(50.0, 1.0, 0.0, 3.0, 2.0) == 1.0, "acceleration 0 still boosted");
+    }
 
     if (g_fail) { std::printf("\n%d check(s) failed\n", g_fail); return 1; }
     std::printf("\nall checks passed\n");

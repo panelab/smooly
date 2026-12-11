@@ -35,14 +35,21 @@ per-app profiles in one small native app that lives in the tray.
   an eighth of a notch moves an eighth of a notch.
 - **Glides stop when they should**: a click, a newly pressed Ctrl / Shift / Alt,
   or moving onto another app ends the glide, so the tail never turns into a zoom
-  or scrolls a window I only passed over.
+  or scrolls a window I only passed over. One notch against a running glide stops
+  it dead, like resting a finger on a trackpad, and moving the mouse can stop it too.
 - **Speed and acceleration sliders**: distance per notch (30 to 600 units),
   acceleration strength and how many quick notches it takes to reach full
   acceleration. A quick flick doesn't overshoot.
 - **Direction**: reverse vertical and horizontal separately. Reverse keeps working
   with smoothing turned off.
-- **Tilt / thumb wheel**: smooth sideways scrolling, native, or use each tilt as a
-  button with the full action list.
+- **Tilt / thumb wheel**: smooth sideways scrolling, native, tabs, desktops or
+  volume, or use each tilt as a button with the full action list.
+- **Logitech SmartShift**: always ratchet, always free spin, or ratchet that frees
+  on a fast flick (three thresholds), set over HID++ without Logitech's software.
+- **Apps that take every message as a notch** (old Java, VB6, some Win32 controls)
+  get detected: smooly watches the window's scroll bar, and when it jumps a full
+  notch per message it offers to scroll that app in **whole notches**, still with
+  momentum.
 - **Shift + wheel scrolls sideways**. Drop-down lists and menus keep their native
   one-item-per-notch wheel. Pen and touch input is left alone.
 
@@ -55,6 +62,10 @@ per-app profiles in one small native app that lives in the tray.
 - Set the **OS pointer speed** and turn off **enhance pointer precision** for
   linear 1:1 movement. Both can differ per profile, so one app can get its own
   pointer speed.
+- **Custom acceleration curve**: sensitivity, acceleration, top speed and the hand
+  speed where the boost starts. smooly applies it live from the mouse's own counts,
+  so there's no registry curve and no sign-out. Games that hide or lock the pointer
+  get raw movement untouched.
 - **Shake to locate**: wiggle the mouse and the cursor grows so it's easy to find,
   then eases back. Sensitivity and size are adjustable.
 
@@ -63,7 +74,9 @@ per-app profiles in one small native app that lives in the tray.
   **Small / Regular / Large / Extra-Large**, or drop in any `.cur`/`.ani` pack.
 
 ### 🔘 Buttons
-Register middle, back, forward, either tilt direction, a **modifier + button**
+Register middle, back, forward, either tilt direction, the **Logitech thumb
+(gesture) button and wheel-mode button** (over HID++, no Logitech software
+needed; smooly stays out of the way when Options+ or G HUB is running), a **modifier + button**
 (Ctrl + Back), a **chord** (Back held, then Forward) or **left button with a
 modifier**. Each registered button gets a pill I can rename, and the capture box
 shows the last button pressed. Per button:
@@ -78,12 +91,15 @@ shows the last button pressed. Per button:
   while held** and **pause smooly**.
 - **Click + Scroll**: horizontal scroll, zoom, fast scroll, volume, tabs,
   desktops, brightness, **app switcher** (Alt+Tab while scrolling), undo / redo,
-  or a custom action per wheel direction.
+  rotate, or a custom action per wheel direction.
 - **Click + Drag**: pan with release inertia, grab, **autoscroll** with an anchor
   indicator, zoom or volume drag, switch desktop, Task View, back / forward swipes,
-  precision, **move or resize the window**, or **flick gestures** with an action per
-  direction (8 directions once a diagonal is mapped). Pause mid-drag and flick again
-  for a second action. A trail follows the flick while the button is down.
+  precision, **move or resize the window**, **rotate** (a two-finger touch rotation
+  for photo viewers, maps and drawing apps), **flick gestures** with an action per
+  direction (8 directions once a diagonal is mapped; pause mid-drag and flick again
+  for a second action), or **shapes**: draw an L, a V, a Z, an N or any two-stroke
+  turn and the action fires when the button is let go, so shapes never fight the
+  instant flicks. A trail follows the pointer while drawing.
 - **Timing**: hold delay and double-click speed globally or per button, drag
   sensitivity, autoscroll speed, desktop switch distance, invert drag, and a
   **debounce** filter for worn switches that double-click on their own.
@@ -105,8 +121,8 @@ back, forward, open notepad.exe, run powershell -c ...`
 - **Apps and mice list**: match an app by exe name, full path with wildcards
   (`C:\Games\*`), window class (`class:SunAwtFrame`) or title
   (`title:*Figma*`), or a specific mouse (`device:VID_046D&PID_C52B`). Each rule
-  ignores everything, ignores scrolling, ignores buttons, or switches to a
-  profile. **Only in listed apps** turns smooly off everywhere else.
+  ignores everything, ignores scrolling, ignores buttons, scrolls in whole notches,
+  or switches to a profile. **Only in listed apps** turns smooly off everywhere else.
 - Known conflicts (Blender, CAD apps, games) get a one-time suggestion to add a
   rule, and smooly warns when Logitech Options+, Razer Synapse or similar tools
   are also smoothing the wheel.
@@ -184,8 +200,12 @@ produces a standalone `smooly.exe`. All tunables live in `config.h`.
   custom-drawn dark UI.
 - `physics.h`: scroll physics, shared with the tests.
 - `sysctl.h`: microphone, audio output and brightness control.
+- `hidpp.h`: Logitech HID++ (thumb buttons, SmartShift).
+- `touch.h`: injected two-finger rotation.
+- `shapes.h`: reads drawn shapes, shared with the tests.
 - `config.h`: tunables and presets.
-- `tests/physics_test.cpp`: headless scroll physics checks (run in CI).
+- `tests/`: headless checks for the scroll physics, the pointer curve and the shape
+  reader (run in CI).
 - `cursors/`, `fonts/`: bundled assets (ship next to the exe).
 - `installer/smooly.iss`: Inno Setup installer.
 - `.github/workflows/`: CI and the signed release pipeline.

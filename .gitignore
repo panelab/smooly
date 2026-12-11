@@ -17,3 +17,5 @@ app_res.o
 .vs/
 *.user
 Thumbs.db
+shapes_test.exe
+shapes_test
