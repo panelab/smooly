@@ -164,7 +164,7 @@ scoop install smooly
 ```
 
 ### Installer / portable
-Grab the latest from **[Releases](https://github.com/nischal-dahal/smooly/releases)**:
+Grab the latest from **[Releases](https://github.com/broisnees/smooly/releases)**:
 - `smooly-x.y.z-setup.exe`: installer (adds Start-menu entry, optional run-at-startup).
 - `smooly-x.y.z-portable.zip`: unzip and run `smooly.exe`, no install.
 

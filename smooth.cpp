@@ -306,15 +306,15 @@ static const int kNumPages = 6;
 #define PAGE_ABOUT 5
 
 // Keep this AHEAD of the newest published release, or the updater will offer to
-// "update" a dev build back down to it. Latest release at time of writing: v0.2.0.
-#define APP_VERSION L"0.3.0"
+// "update" a dev build back down to it. Latest release at time of writing: v0.4.0.
+#define APP_VERSION L"0.4.0"
 static const wchar_t* const URL_DONATE  = L"https://nischal-dahal.com.np/donate";
 static const wchar_t* const URL_WEBSITE = L"https://nischal-dahal.com.np";
-static const wchar_t* const URL_GITHUB  = L"https://github.com/broisnischal/smooly";
+static const wchar_t* const URL_GITHUB  = L"https://github.com/broisnees/smooly";
 static const wchar_t* const CONTACT_EMAIL = L"nischaldahal01395@gmail.com";
 // Updates come from this repo's GitHub releases and nowhere else — the host is checked
 // before anything is downloaded, so a tampered release body can't point us elsewhere.
-static const wchar_t* const UPDATE_API  = L"https://api.github.com/repos/broisnischal/smooly/releases/latest";
+static const wchar_t* const UPDATE_API  = L"https://api.github.com/repos/broisnees/smooly/releases/latest";
 static const wchar_t* const UPDATE_HOST = L"github.com";
 
 #define ID_ENABLE  1001
