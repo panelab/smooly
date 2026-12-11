@@ -1,6 +1,8 @@
 # build output
 smooly.exe
 btnprobe.exe
+physics_test.exe
+physics_test
 tools/png2cur.exe
 app_res.o
 *.o
