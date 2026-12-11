@@ -82,6 +82,8 @@ static const wchar_t* const kButtonActions[] = {
     L"Close tab", L"Reopen closed tab", L"New tab", L"Refresh", L"Minimize window", L"Maximize / restore",
     L"Screenshot (snip)", L"Lock PC", L"Cut", L"Undo", L"Redo", L"Select all", L"Zoom in", L"Zoom out",
     L"Close window",
+    L"Clipboard history", L"Emoji panel", L"Snap window left", L"Snap window right", L"Move to next monitor",
+    L"Start menu", L"Notifications", L"Page up", L"Page down", L"Home", L"End",
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,

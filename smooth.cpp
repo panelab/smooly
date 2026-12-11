@@ -15,6 +15,7 @@
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <dbghelp.h>     // types only: MiniDumpWriteDump is loaded at run time
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -354,6 +355,7 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 #define WM_TRAY   (WM_APP + 1)
 #define WM_CLOSE_APP (WM_APP + 3)   // really quit (WM_CLOSE only hides to the tray)
 static UINT g_msgShowUI = 0;   // RegisterWindowMessage: a second copy asking us to surface
+static UINT g_msgTaskbar = 0;  // "TaskbarCreated": Explorer restarted, the tray icon is gone
 #define IDM_OPEN   2001
 #define IDM_TOGGLE 2002
 #define IDM_QUIT   2003
@@ -1427,6 +1429,14 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     case WM_MBUTTONDOWN:
     case WM_XBUTTONDOWN: {
         int btn = btnFromMsg(wParam, ms);
+        if (btn <= 2) {   // a click stops a wheel glide dead, the way a tap stops a trackpad fling
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_glideWheel) {
+                g_axV.rem = g_axV.vel = g_axV.cruise = 0.0;
+                g_axH.rem = g_axH.vel = g_axH.cruise = 0.0;
+                g_glideWheel = false;
+            }
+        }
         // Primary (left/right) safety: never swallow a click over our own UI or the shell.
         if (btn <= 2 && clickPassNative(ms->pt)) break;
         // The app under the cursor opted out of button remaps (CAD, Blender, games...):
@@ -1887,6 +1897,17 @@ static void PerformSystemAction(int a) {
     case 37: ZoomStep(WHEEL_DELTA); break;                     // Zoom in
     case 38: ZoomStep(-WHEEL_DELTA); break;                    // Zoom out
     case 39: if (HWND w = windowUnderCursor()) PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0); break;
+    case 40: Chord(8, 'V'); break;                             // Clipboard history
+    case 41: Chord(8, VK_OEM_PERIOD); break;                   // Emoji panel
+    case 42: Chord(8, VK_LEFT); break;                         // Snap left
+    case 43: Chord(8, VK_RIGHT); break;                        // Snap right
+    case 44: Chord(2 | 8, VK_RIGHT); break;                    // Move to next monitor
+    case 45: TapKey(VK_LWIN); break;                           // Start menu
+    case 46: Chord(8, 'N'); break;                             // Notifications (Windows 11; Win+A on 10)
+    case 47: TapKey(VK_PRIOR); break;
+    case 48: TapKey(VK_NEXT); break;
+    case 49: TapKey(VK_HOME); break;
+    case 50: TapKey(VK_END); break;
     case 102: Chord(1, VK_TAB); break;                         // next tab
     case 103: Chord(1 | 2, VK_TAB); break;                     // previous tab
     }
@@ -3607,6 +3628,10 @@ static void ImportSettings(HWND hwnd) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // A second copy was launched (double-click, or a leftover autostart entry). It
     // exits immediately after broadcasting this; we surface instead of duplicating.
+    if (g_msgTaskbar && msg == g_msgTaskbar) {        // Explorer came back: put the tray icon back
+        Shell_NotifyIconW(NIM_ADD, &g_nid); UpdateTrayTip();
+        return 0;
+    }
     if (g_msgShowUI && msg == g_msgShowUI) {
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE); else ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -3802,6 +3827,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// Crash: write %APPDATA%\smooly\crash-<time>.dmp (dbghelp loaded at run time, so no
+// link dependency), put back the system cursors and anything we were holding down, so
+// a crash never leaves the desktop with a giant cursor or a stuck Ctrl.
+static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
+    if (g_modApplied) SendKey((WORD)g_modApplied, true);
+    if (int hb = g_holdHeldBtn.load()) MouseBtnUp(hb);
+    if (g_precSaved) SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)g_precSaved, 0);
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+    typedef BOOL (WINAPI *DumpFn)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                  PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+    if (HMODULE dh = LoadLibraryW(L"dbghelp.dll"))
+        if (auto dump = (DumpFn)GetProcAddress(dh, "MiniDumpWriteDump")) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            wchar_t name[64]; wsprintfW(name, L"\\crash-%04d%02d%02d-%02d%02d%02d.dmp", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            std::wstring dir = cfgPath(); dir = dir.substr(0, dir.find_last_of(L'\\'));
+            HANDLE f = CreateFileW((dir + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION me = { GetCurrentThreadId(), ep, FALSE };   // dbghelp's packed layout
+                dump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpNormal, &me, nullptr, nullptr);
+                CloseHandle(f);
+            }
+        }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmd, int) {
     // ---- single instance ----------------------------------------------------
     // Two live copies mean two WH_MOUSE_LL hooks: every notch gets smoothed twice,
@@ -3809,6 +3859,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmd, int) {
     // session-local mutex; if someone beat us to it, ask them to show their
     // settings window and quietly bow out.
     g_msgShowUI = RegisterWindowMessageW(L"SmoolyShowSettings");
+    g_msgTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
+    SetUnhandledExceptionFilter(CrashHandler);
     HANDLE once = CreateMutexW(nullptr, TRUE, L"Local\\smooly-single-instance");
     if (!once || GetLastError() == ERROR_ALREADY_EXISTS) {
         AllowSetForegroundWindow(ASFW_ANY);              // let the running copy take focus
