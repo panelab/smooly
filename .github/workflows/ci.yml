@@ -19,6 +19,14 @@ jobs:
       - name: Add MinGW to PATH
         shell: msys2 {0}
         run: echo "$(cygpath -w /mingw64/bin)" >> "$GITHUB_PATH"
+      - name: Physics and shape tests
+        shell: pwsh
+        run: |
+          g++ -std=c++17 -O2 -Wall tests/physics_test.cpp -o physics_test.exe
+          ./physics_test.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          g++ -std=c++17 -O2 -Wall tests/shapes_test.cpp -o shapes_test.exe
+          ./shapes_test.exe
       - name: Build
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File build.ps1

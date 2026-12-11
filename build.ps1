@@ -15,9 +15,12 @@ else {
 }
 if (-not $gpp) { Write-Host "No g++ found. See README.md > Build." -ForegroundColor Red; exit 1 }
 
-# gcc invokes 'as'/'ld'/'windres' by short name — its bin dir must be on PATH.
+# gcc invokes 'as'/'ld'/'cc1' by short name and loads its DLLs from PATH. Put its own
+# bin dir FIRST even when it is already listed: with two MinGW trees on PATH (msys64
+# ucrt64 and mingw64, say) cc1.exe otherwise picks up the other tree's DLLs and exits
+# without a word, which shows up as "windres: preprocessing failed".
 $bin = Split-Path $gpp -Parent
-if ($env:Path -notlike "*$bin*") { $env:Path = "$bin;$env:Path" }
+$env:Path = "$bin;$env:Path"
 $windres = Join-Path $bin "windres.exe"
 
 Write-Host "Compiling resources (manifest)..." -ForegroundColor Cyan
@@ -28,7 +31,7 @@ Write-Host "Compiling smooly.exe..." -ForegroundColor Cyan
 & $gpp -O2 -static -mwindows -std=c++17 `
     (Join-Path $root "smooth.cpp") (Join-Path $root "app_res.o") `
     -o $out `
-    -luser32 -lgdi32 -lgdiplus -lcomctl32 -lshell32 -ladvapi32 -lwinmm -ldwmapi -luxtheme -lcomdlg32 -lwininet
+    -luser32 -lgdi32 -lgdiplus -lcomctl32 -lshell32 -ladvapi32 -lwinmm -ldwmapi -luxtheme -lcomdlg32 -lwininet -lole32 -loleaut32 -lsetupapi -lhid
 if ($LASTEXITCODE -eq 0) {
     Write-Host "OK -> $out" -ForegroundColor Green
 } else {
