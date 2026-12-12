@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Oldest macOS smooly runs on")
-project(smooly VERSION 0.6.1 LANGUAGES C CXX)
+project(smooly VERSION 0.6.2 LANGUAGES C CXX)
 if(APPLE)
   enable_language(OBJCXX)
 endif()

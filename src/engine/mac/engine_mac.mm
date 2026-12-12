@@ -238,12 +238,13 @@ static void typeText(const std::wstring& s) {
         i += n;
     }
 }
-static void postScroll(CGScrollEventUnit unit, int dy, int dx, int phase, CGEventFlags fl) {
+static void postScroll(CGScrollEventUnit unit, int dy, int dx, int phase, CGEventFlags fl, int momentum = 0) {
     CGEventRef e = CGEventCreateScrollWheelEvent2(evSource(), unit, 2, dy, dx, 0);
     if (!e) return;
     if (unit == kCGScrollEventUnitPixel) {
         CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
         CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, phase);
+        CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
     }
     CGEventSetFlags(e, fl);
     post(e);
@@ -667,7 +668,7 @@ void MacEngine::stop() {
     dispatch_sync(m_actQ, ^{ releaseHeld(); });
     dispatch_sync(m_frameQ, ^{
         if (m_timer) { dispatch_source_cancel(m_timer); m_timer = nil; }
-        if (m_out.active) postScroll(kCGScrollEventUnitPixel, 0, 0, kPhaseEnded, 0);
+        if (m_out.active) postScroll(kCGScrollEventUnitPixel, 0, 0, m_out.coasting ? 0 : kPhaseEnded, 0, m_out.coasting ? kMomentumEnd : 0);
         m_out.reset(); m_nv = NotchOut{}; m_nh = NotchOut{};
         m_frameOn.store(false);
     });
@@ -1647,7 +1648,7 @@ void MacEngine::frameTick() {   // frameQ
     const double now = nowMs();
     double dt = now - m_lastFrame; m_lastFrame = now;
     if (dt < 0.0) dt = 0.0; else if (dt > 100.0) dt = 100.0;   // clamp scheduler hiccups
-    double ev, eh; bool busy, whole; CGEventFlags fl; int autoSpeed;
+    double ev, eh; bool busy, whole, coast; CGEventFlags fl; int autoSpeed;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         ev = stepAxis(m_axV, dt);
@@ -1676,9 +1677,14 @@ void MacEngine::frameTick() {   // frameQ
         int nv = m_nv.take(ev, busy), nh = m_nh.take(eh, busy);
         if (nv || nh) postScroll(kCGScrollEventUnitLine, nv, nh, 0, fl);
     } else {
-        FrameOut o = m_out.step(ev, eh, going);
-        if (o.dy || o.dx) postScroll(kCGScrollEventUnitPixel, o.dy, o.dx, o.phase, fl);
-        if (o.end) postScroll(kCGScrollEventUnitPixel, 0, 0, kPhaseEnded, fl);
+        // A hand is on the content only while a button drags it (pan, autoscroll): that is a
+        // gesture. Everything a wheel sets off is a flick: one Began frame, then momentum.
+        coast = !autoOn && m_pDragAct.load() == 0;
+        FrameOut o = m_out.step(ev, eh, going, coast);
+        if (o.pre == 1)      postScroll(kCGScrollEventUnitPixel, 0, 0, kPhaseEnded, fl);
+        else if (o.pre == 2) postScroll(kCGScrollEventUnitPixel, 0, 0, 0, fl, kMomentumEnd);
+        if (o.dy || o.dx) postScroll(kCGScrollEventUnitPixel, o.dy, o.dx, o.phase, fl, o.momentum);
+        if (o.end) postScroll(kCGScrollEventUnitPixel, 0, 0, o.endMomentum ? 0 : kPhaseEnded, fl, o.endMomentum ? kMomentumEnd : 0);
     }
     if (!going) stopTimer();
 }

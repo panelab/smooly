@@ -162,7 +162,7 @@ inline double stepAxis(ScrollAxis& ax, double dtMs) {
 inline void stopAxis(ScrollAxis& ax) { ax.rem = ax.vel = ax.cruise = 0.0; }
 
 static const double kAccelFastRate = 8.0;   // notches/s where fast-spin acceleration starts
-static const double kAccelFastMax  = 6.0;   // its ceiling, times the Acceleration setting
+static const double kAccelFastMax  = 2.5;   // its ceiling, times the Acceleration setting
 
 // Acceleration: a per-axis counter rises with each notch (weighted by its share of a
 // notch, so hi-res wheels count fairly) and decays over time; the boost ramps in once
@@ -177,11 +177,11 @@ inline double accelBoost(double& burst, double intervalMs, double notch,
     if (ramp < 0) ramp = 0; else if (ramp > 1) ramp = 1;
     // Spinning faster goes further, the way a free-spinning wheel or macOS's own wheel
     // acceleration does: past kAccelFastRate notches/s the boost keeps growing with the
-    // spin rate (to the 1.5 power, up to kAccelFastMax times). Reading-speed scrolling,
+    // spin rate (in proportion, up to kAccelFastMax times). Reading-speed scrolling,
     // below that rate, is unchanged. The counter's steady state for a rate r is about
     // r/decay + 0.5, so the rate falls out of it without another timer.
     double rate = decayPerSec * (burst - 0.5);
-    double fast = rate > kAccelFastRate ? std::pow(rate / kAccelFastRate, 1.5) : 1.0;
+    double fast = rate > kAccelFastRate ? rate / kAccelFastRate : 1.0;
     if (fast > kAccelFastMax) fast = kAccelFastMax;
     return 1.0 + amount * ramp * fast;
 }
