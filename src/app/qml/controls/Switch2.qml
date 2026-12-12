@@ -11,6 +11,8 @@ Rectangle {
     Accessible.role: Accessible.CheckBox
     Accessible.checkable: true
     Accessible.checked: checked
+    Accessible.onPressAction: root.toggled(!root.checked)
+    Accessible.onToggleAction: root.toggled(!root.checked)
     activeFocusOnTab: true
     border.width: activeFocus ? 2 : 0
     border.color: Qt.lighter(Theme.accent, 1.3)

@@ -29,6 +29,10 @@ Item {
     Accessible.name: label.text
     Accessible.checkable: true
     Accessible.checked: checked
+    // VoiceOver / Narrator "press" and "toggle" go through the setting like a click; left to
+    // Qt they'd write `checked` directly, which saves nothing and breaks its binding.
+    Accessible.onPressAction: flip()
+    Accessible.onToggleAction: flip()
 
     ColumnLayout {
         id: col

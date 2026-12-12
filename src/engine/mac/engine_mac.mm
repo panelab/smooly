@@ -626,7 +626,9 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     // smooly's scroll settings seem to do nothing.
     const std::wstring others = otherScrollTools();
     if (!others.empty() && m_ev.notify)
-        m_ev.notify(others + L" also changes scrolling. Quit it or turn its scrolling off, or the two will fight.");
+        m_ev.notify(others.find(L", ") == std::wstring::npos
+            ? others + L" also changes scrolling. Quit it or turn its scrolling off, or the two will fight."
+            : others + L" also change scrolling. Quit them or turn their scrolling off, or they will fight.");
     return true;
 }
 
@@ -1836,7 +1838,9 @@ std::wstring MacEngine::status() {
     s += L".";
     const std::wstring others = otherScrollTools();
     if (!others.empty())
-        s += L" Also changing scrolling: " + others + L". Quit it or turn its scrolling off; two scroll tools fight, and smooly's scrolling settings will seem to do nothing.";
+        s += L" Also changing scrolling: " + others + (others.find(L", ") == std::wstring::npos
+            ? L". Quit it or turn its scrolling off" : L". Quit them or turn their scrolling off")
+            + L"; scroll tools fight, and smooly's scrolling settings will seem to do nothing.";
     return s;
 }
 

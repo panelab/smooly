@@ -25,6 +25,7 @@ Rectangle {
     activeFocusOnTab: true
     Accessible.role: Accessible.ComboBox
     Accessible.name: displayText
+    Accessible.onPressAction: open()
 
     function open() { choiceMenu.openFor(root, root.model, root.currentIndex, function (i) { if (i !== root.currentIndex) root.activated(i) }) }
     function step(d) {               // skips entries this platform hides (empty strings)

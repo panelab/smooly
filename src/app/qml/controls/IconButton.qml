@@ -12,6 +12,7 @@ Rectangle {
     color: hover.hovered ? Theme.text2 : Theme.selected
     Accessible.name: tip
     Accessible.role: Accessible.Button
+    Accessible.onPressAction: root.clicked()
     Text {
         anchors.centerIn: parent
         visible: root.icon === ""
