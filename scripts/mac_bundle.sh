@@ -22,6 +22,22 @@ if [ -d "$plug/imageformats" ]; then
     find "$plug/imageformats" -type f ! -name 'libqsvg*' -delete
 fi
 
+# QML modules: macdeployqt brings every module the Qt Quick plugins could ever import. smooly
+# imports QtQuick, its Layouts, Window, Templates and the Basic controls; the rest goes.
+qml="$app/Contents/Resources/qml"
+if [ -d "$qml" ]; then
+    for m in QtQuick/Controls/Fusion QtQuick/Controls/Imagine QtQuick/Controls/Material \
+             QtQuick/Controls/Universal QtQuick/Controls/FluentWinUI3 QtQuick/Controls/macOS \
+             QtQuick/Controls/iOS QtQuick/Controls/designer QtQuick/NativeStyle QtQuick/Dialogs \
+             QtQuick/Particles QtQuick/Shapes QtQuick/Effects QtQuick/VectorImage \
+             QtQuick/LocalStorage QtQuick/tooling QtQuick/Timeline QtQuick/Pdf QtQuick/Scene2D \
+             QtQuick/Scene3D QtQuick3D QtQml/XmlListModel QtQml/StateMachine QtTest Qt/labs \
+             QtCore QtNetwork QtMultimedia QtWebEngine QtWebView QtPositioning QtLocation; do
+        rm -rf "${qml:?}/$m"
+    done
+    echo "QML modules kept:"; (cd "$qml" && find . -name qmldir | sed 's|/qmldir$||; s|^\./||' | sort | tr '\n' ' '); echo
+fi
+
 # Frameworks: keep what something still links to (the app, the plugins and QML modules that
 # are left, and the frameworks those need in turn); repeat until nothing more falls away.
 fw="$app/Contents/Frameworks"
@@ -34,9 +50,9 @@ while :; do
         [ -d "$d" ] || continue
         name=$(basename "$d" .framework)
         # Used when a file outside the framework itself links to it.
-        if ! printf '%s\n' "$links" | grep "/$name\.framework/[^ ]*$" | grep -qv "^$d/"; then
-            echo "unused: $name"; rm -rf "$d"; removed=1
-        fi
+        used=$(printf '%s\n' "$links" | awk -v own="$d/" -v want="/$name.framework/" \
+               'index($2, want) && index($1, own) != 1 { n++ } END { print n + 0 }')
+        if [ "$used" = 0 ]; then echo "unused: $name"; rm -rf "$d"; removed=1; fi
     done
     [ "$removed" = 1 ] || break
 done
