@@ -405,6 +405,9 @@ public:
     std::vector<int> unavailableActions() const override {
         return { 40, 42, 43, 44, 46, ACT_SPEEDCYCLE, ACT_FIND, ACT_PRECISION, ACT_MICMUTE, ACT_AUDIOOUT };
     }
+    // Precision (needs pointer warping), Move / Resize window, Rotate (touch injection).
+    std::vector<int> unavailableDragActions() const override { return { 6, 11, 12, 13 }; }
+    std::vector<int> unavailableScrollActions() const override { return { 11 }; }   // Rotate
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
     bool isStartupOn() override;

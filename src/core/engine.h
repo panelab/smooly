@@ -84,6 +84,8 @@ public:
     // kButtonActions entries this platform can't perform: hidden from the action menus, so
     // nothing offered there silently does nothing.
     virtual std::vector<int> unavailableActions() const { return {}; }
+    virtual std::vector<int> unavailableDragActions() const { return {}; }     // kDragActions
+    virtual std::vector<int> unavailableScrollActions() const { return {}; }   // kScrollActions
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
 
     virtual bool isStartupOn() = 0;                        // launch at login

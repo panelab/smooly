@@ -71,6 +71,9 @@ public:
     void stop() override;
     Capabilities caps() const override;
     std::vector<int> unavailableActions() const override;
+    // Move / Resize window belong to the compositor (Super + drag); Rotate needs touch injection.
+    std::vector<int> unavailableDragActions() const override { return { 11, 12, 13 }; }
+    std::vector<int> unavailableScrollActions() const override { return { 11 }; }
     std::wstring platformName() const override { return L"Linux"; }
     void settingsChanged() override { refreshSnapshot(); reapplyFront(); applyTrackpad(); }
     void setMaster(bool on) override {

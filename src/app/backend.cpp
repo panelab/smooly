@@ -215,8 +215,16 @@ QStringList Backend::choices(const QString& key) const {
         for (int a : engine_->unavailableActions()) if (a >= 0 && a < l.size()) l[a] = QString();
         return l;
     }
-    if (key == "scrollActions") { QStringList l; for (int i = 0; i < kNumScrollActions; i++) l << scrollLabel(i); return l; }
-    if (key == "dragActions") { QStringList l; for (int i = 0; i < kNumDragActions; i++) l << dragLabel(i); return l; }
+    if (key == "scrollActions") {
+        QStringList l; for (int i = 0; i < kNumScrollActions; i++) l << scrollLabel(i);
+        for (int a : engine_->unavailableScrollActions()) if (a > 0 && a < l.size()) l[a] = QString();
+        return l;
+    }
+    if (key == "dragActions") {
+        QStringList l; for (int i = 0; i < kNumDragActions; i++) l << dragLabel(i);
+        for (int a : engine_->unavailableDragActions()) if (a > 0 && a < l.size()) l[a] = QString();
+        return l;
+    }
     return {};
 }
 
