@@ -24,6 +24,10 @@
 #include <QFontDatabase>
 #include <QImage>
 #include <QTimer>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 #ifdef Q_OS_LINUX
 namespace smooly { void migrateLegacyLinuxConfig(); }   // src/engine/linux: imports the old smooly-linux config.toml once
 #endif
@@ -113,6 +117,16 @@ public:
                 auto inset = [this] { if (win_) b_->setTitleBarInset(win_->safeAreaMargins().top()); };
                 connect(win_, &QWindow::safeAreaMarginsChanged, this, inset);
                 inset();
+#endif
+#ifdef Q_OS_WIN
+                // Title bar follows the app's light / dark look (Windows 10 2004+ and 11).
+                auto frame = [this] {
+                    if (!win_) return;
+                    BOOL on = b_->dark() ? TRUE : FALSE;
+                    DwmSetWindowAttribute(reinterpret_cast<HWND>(win_->winId()), 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &on, sizeof on);
+                };
+                connect(b_, &Backend::darkChanged, win_, frame);
+                frame();
 #endif
                 connect(win_, &QQuickWindow::visibleChanged, this, [this](bool v) {
                     if (!v) { b_->setCapturing(false); b_->setWindowInFront(false); if (tray_) unload_.start(); }

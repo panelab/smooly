@@ -70,12 +70,19 @@ FocusScope {
         for (let k = 0; k < items.length; k++) if (items[k] !== "") { if (k < current) above++; shown++ }
         const want = Math.min(shown * rowH + 2 * padding, parent.height - 16)
         const p = anchor.mapToItem(parent, 0, 0)
-        width = Math.max(anchor.width + 8, Math.min(widest(items) + 48, 380))
+        width = Math.max(App.isMac ? anchor.width + 8 : anchor.width, Math.min(widest(items) + 48, 380))
         height = want
-        // The current item lands on top of the button's own text, as a native pop-up does.
-        let y0 = p.y + (anchor.height - rowH) / 2 - above * rowH - padding
+        let y0
+        if (App.isMac) {
+            // The current item lands on top of the button's own text, as a macOS pop-up does.
+            y0 = p.y + (anchor.height - rowH) / 2 - above * rowH - padding
+        } else {
+            // Windows and Linux drop the list below the box, or above it when there's no room.
+            y0 = p.y + anchor.height + 2
+            if (y0 + want > parent.height - 8 && p.y - want - 2 >= 8) y0 = p.y - want - 2
+        }
         y0 = Math.max(8, Math.min(y0, parent.height - want - 8))
-        x = Math.max(8, Math.min(p.x - 4, parent.width - width - 8))
+        x = Math.max(8, Math.min(App.isMac ? p.x - 4 : p.x, parent.width - width - 8))
         y = y0
         list.currentIndex = nextShown(Math.max(0, current) - 1, 1)
         typed = ""

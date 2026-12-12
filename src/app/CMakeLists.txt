@@ -63,6 +63,7 @@ target_link_libraries(smooly PRIVATE
 
 if(WIN32)
   set_target_properties(smooly PROPERTIES WIN32_EXECUTABLE TRUE)
+  target_link_libraries(smooly PRIVATE dwmapi)
   target_sources(smooly PRIVATE ${PROJECT_SOURCE_DIR}/packaging/windows/smooly.rc)
 elseif(APPLE)
   set(SMOOLY_ICNS ${PROJECT_SOURCE_DIR}/packaging/macos/smooly.icns)
