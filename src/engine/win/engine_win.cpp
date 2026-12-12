@@ -3792,7 +3792,7 @@ public:
         g_ev = smooly::EngineEvents();
     }
 
-    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP }; }   // macOS only
+    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP, ACT_SMARTZOOM }; }   // macOS only
     std::vector<int> unavailableDragActions() const override { return { 16 }; }     // Pinch zoom: macOS only
     std::vector<int> unavailableScrollActions() const override { return { 12 }; }   // Pinch zoom: macOS only
     smooly::Capabilities caps() const override {

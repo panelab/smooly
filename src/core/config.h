@@ -166,12 +166,14 @@ static const wchar_t* const kButtonActions[] = {
     L"Cycle pointer speed", L"Find the cursor", L"Precision mode on / off", L"Pause smooly",
     L"Run command (hidden)", L"Mute microphone", L"Next audio output", L"Brightness up", L"Brightness down",
     L"Auto-click while held", L"Macro", L"App windows", L"Look up & Quick Look",
+    L"Smart zoom",
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,
              ACT_SPEEDCYCLE = 55, ACT_FIND = 56, ACT_PRECISION = 57, ACT_PAUSE = 58, ACT_RUN = 59,
              ACT_MICMUTE = 60, ACT_AUDIOOUT = 61, ACT_BRIGHTUP = 62, ACT_BRIGHTDN = 63,
              ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
+             ACT_SMARTZOOM = 68,   // a trackpad's two-finger double tap: zoom to what is under the pointer (macOS)
              ACT_NATIVE_LEFT = 100, ACT_NATIVE_RIGHT = 101 };
 static inline bool actTakesText(int a)  { return a == ACT_TEXT || a == ACT_OPEN || a == ACT_RUN || a == ACT_MACRO; }
 // Capture mode (Buttons page "+" field): flags on EngineEvents::captured codes after the press.

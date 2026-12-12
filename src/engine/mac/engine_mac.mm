@@ -271,7 +271,7 @@ static void postScroll(CGScrollEventUnit unit, int dy, int dx, CGEventFlags fl) 
 // A pinch or a rotation is a gesture event (type 29) whose subtype says which; AppKit hands
 // it to the view as magnifyWithEvent: / rotateWithEvent:, the same as from a trackpad.
 // These fields have no public names. Checked against a trackpad's own events on macOS 27.
-enum : int { kGestMagnify = 8, kGestRotate = 5 };          // the subtype: an IOHIDEventType
+enum : int { kGestMagnify = 8, kGestRotate = 5, kGestSmartZoom = 22 };   // the subtype: an IOHIDEventType
 static const CGEventType  kEvGesture       = (CGEventType)29;
 static const CGEventField kGestFieldType   = (CGEventField)110;
 static const CGEventField kGestFieldValue  = (CGEventField)113;   // magnification, or degrees (counterclockwise)
@@ -1759,6 +1759,7 @@ void MacEngine::performSystem(int a) {   // actQ
     case ACT_LOOKUP:   // Quick Look in Finder (Space), Look Up anywhere else (Ctrl+Cmd+D)
         if (frontApp() == L"com.apple.finder") chord(0, mk::Space); else chord(8 | 1, mk::D);
         break;
+    case ACT_SMARTZOOM: postGesture(kGestSmartZoom, 0.0, 0, windowUnderPointer()); break;   // one event, no phase
     case ACT_APPWINDOWS: dockNotify(CFSTR("com.apple.expose.front.awake"), "2"); break;   // App Exposé
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)
