@@ -147,13 +147,14 @@ back, forward, open notepad.exe, run powershell -c ...`
   Windows sends them.
 
 ### 🔄 Updates
-- **Check for updates** on the About page (Windows) asks this repo's GitHub releases, and if a
-  newer version exists it downloads the installer and runs it silently. smooly
-  closes and reopens on the new version.
-- **Check automatically** (General page, on by default) does the same check
-  quietly a few seconds after login.
-- Downloads are restricted to `https://github.com/` release URLs, and installing
-  always asks first.
+- smooly checks once a day and asks before installing a new version: **Install and
+  Relaunch**, **Skip This Version** or **Later**. **Check for Updates…** is in the tray /
+  menu-bar menu and on the About page; **Check automatically** is on the General page.
+- macOS uses Sparkle, Windows (installed copy) WinSparkle, and the Linux AppImage its own
+  updater that swaps the AppImage in place. Every update is checked against an Ed25519
+  signature before it runs, so a tampered download is refused.
+- Installed with Homebrew, Scoop, the AUR or Nix, smooly leaves updates to that package
+  manager.
 
 ### ⏸️ Pause, search, backup, recovery
 - **Ctrl+Alt+Shift+S** pauses and resumes everything (also in the tray menu, on the
@@ -168,12 +169,35 @@ back, forward, open notepad.exe, run powershell -c ...`
 
 ## Install
 
-Download from **[Releases](https://github.com/panelab/smooly/releases)**.
+**macOS and Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/panelab/smooly/master/install.sh | sh
+```
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/panelab/smooly/master/install.ps1 | iex
+```
+
+The script picks the right package for your system: Homebrew on macOS (or the disk image
+without it), Scoop on Windows (or the installer), the AUR on Arch-based systems, a module
+snippet on NixOS, and the AppImage everywhere else. Or install it yourself:
+
+| System | Command |
+|---|---|
+| macOS (Homebrew) | `brew tap panelab/smooly https://github.com/panelab/smooly && brew install --cask smooly` |
+| Windows (Scoop) | `scoop bucket add smooly https://github.com/panelab/smooly && scoop install smooly` |
+| Arch, Omarchy, Manjaro, EndeavourOS | `paru -S smooly-bin` (prebuilt) or `paru -S smooly` (from source) |
+| NixOS | the flake: see [NixOS](#nixos) |
+| Any Linux | the AppImage below |
+
+Downloads are on **[Releases](https://github.com/panelab/smooly/releases)**.
 
 ### Windows
 - `smooly-x.y.z-setup.exe`: installer (Start-menu entry, optional start with Windows).
 - `smooly-x.y.z-portable.zip`: unzip and run `smooly.exe`.
-- Or `winget install NischalDahal.smooly` / `scoop install smooly`.
 
 Settings live in `%APPDATA%\smooly\config.ini` (unchanged from earlier versions, so
 an upgrade keeps them). smooly can't affect apps running as administrator; Windows
@@ -209,6 +233,42 @@ No root at run time, no kernel module, no compositor patch. Settings live in
 Your mice reach the desktop as `smooly virtual pointer`. On Hyprland, a `device { }`
 block keyed to the old mouse name no longer applies: move those settings to `input { }`.
 Pick **one** place to reverse scrolling (smooly or the desktop), not both.
+
+The one-line installer does all of this for the AppImage: it puts it in
+`~/.local/share/smooly`, adds `smooly` to `~/.local/bin` and your app launcher, installs the
+udev rule, adds you to `input` (asks for sudo once) and starts smooly with your session.
+`SMOOLY_UNINSTALL=1` with the same command removes it again.
+
+#### Arch, Omarchy and other Arch-based systems
+`smooly-bin` (the release AppImage, unpacked to `/opt/smooly`) or `smooly` (built from
+source against your Qt) on the AUR. Both install the udev rule, load `uinput` at boot and
+ship the user service. Then:
+
+```sh
+sudo usermod -aG input $USER          # log out and back in
+systemctl --user enable --now smooly  # start with your session (Hyprland, KDE, GNOME…)
+```
+
+#### NixOS
+```nix
+# flake.nix
+inputs.smooly.url = "github:panelab/smooly";
+
+# in your nixosSystem modules
+smooly.nixosModules.default
+{
+  programs.smooly.enable = true;                # app, udev rule, uinput, user service
+  users.users.<you>.extraGroups = [ "input" ];
+}
+```
+
+`nix run github:panelab/smooly` tries it without installing (it still needs the `input`
+group and `/dev/uinput` access).
+
+#### Other distributions
+Fedora, openSUSE, Debian, Ubuntu, Void and the rest: the AppImage, through the installer
+script or by hand as above. Without FUSE 2 (`libfuse2`) the script unpacks the AppImage
+instead of running it in place.
 
 ---
 
@@ -249,11 +309,15 @@ ctest --test-dir build --output-on-failure
 - `-DSMOOLY_STUB_ENGINE=ON` builds the app with an engine that touches no device,
   for UI work. `SMOOLY_HOME=<dir>` keeps every run's settings away from your real
   ones; `SMOOLY_SHOT_DIR=<dir>` screenshots each page and prints how long it took.
-- **Updates (macOS):** Sparkle is downloaded at configure time and built in
-  (`-DSMOOLY_SPARKLE=OFF` leaves it out). Each release publishes `appcast.xml`, signed with
-  the `SPARKLE_ED_PRIVATE_KEY` repository secret, next to the disk image; the app reads it
-  from the latest release. Keep `project(VERSION)` in `CMakeLists.txt` equal to the tag: the
-  release job checks this.
+- **Updates:** Sparkle (macOS) and WinSparkle (Windows) are downloaded at configure time
+  and built in; Linux uses `src/app/updater_linux.cpp`. `-DSMOOLY_UPDATER=OFF` leaves the
+  updater out, as distribution packages do. Each release publishes `appcast.xml`,
+  `appcast-windows.xml` and `appcast-linux.xml`, signed with the `SPARKLE_ED_PRIVATE_KEY`
+  repository secret; the app reads its feed from the latest release. Keep
+  `project(VERSION)` in `CMakeLists.txt` equal to the tag: the release job checks this.
+- **Packages:** after a release, the workflow writes `Casks/smooly.rb`, `bucket/smooly.json`
+  and `packaging/aur/*` with `scripts/packages.py` and commits them to `master`. Add an
+  `AUR_SSH_PRIVATE_KEY` secret to push the AUR packages too.
 
 ### Layout
 

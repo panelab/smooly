@@ -158,4 +158,13 @@ install(TARGETS smooly
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/com.smooly.Smooly.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/icons/smooly.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps RENAME com.smooly.Smooly.svg)
+  # What a package needs for smooly to reach the mouse without root: /dev/uinput for the
+  # `input` group, the uinput module at boot, and a user service to start it with the session.
+  option(SMOOLY_INSTALL_SYSTEM_FILES "Linux: install the udev rule, modules-load entry and systemd user unit" ON)
+  if(SMOOLY_INSTALL_SYSTEM_FILES)
+    configure_file(${PROJECT_SOURCE_DIR}/packaging/linux/smooly.service.in ${CMAKE_CURRENT_BINARY_DIR}/smooly.service @ONLY)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/smooly.service DESTINATION lib/systemd/user)
+    install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/99-smooly-uinput.rules DESTINATION lib/udev/rules.d)
+    install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/smooly-uinput.conf DESTINATION lib/modules-load.d RENAME smooly.conf)
+  endif()
 endif()

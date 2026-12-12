@@ -56,3 +56,18 @@ The macOS app includes Sparkle (https://sparkle-project.org) for in-app updates.
 Sparkle is MIT-licensed (copyright Andy Matuschak and the Sparkle Project
 contributors); its full licence text is in the LICENSE file of the Sparkle release
 that smooly embeds (smooly.app/Contents/Frameworks/Sparkle.framework).
+
+WinSparkle (Windows updates)
+============================
+
+The installed Windows app includes WinSparkle (https://winsparkle.org), shipped as
+WinSparkle.dll next to smooly.exe. WinSparkle is MIT-licensed (copyright Vaclav Slavik
+and contributors); see https://github.com/vslavik/winsparkle/blob/master/COPYING.
+
+TweetNaCl (Linux update signatures)
+===================================
+
+The Linux AppImage checks update signatures with TweetNaCl
+(https://tweetnacl.cr.yp.to) by Daniel J. Bernstein, Bernard van Gastel, Wesley Janssen,
+Tanja Lange, Peter Schwabe and Sjaak Smetsers, which is in the public domain. Source in
+third_party/tweetnacl/.
