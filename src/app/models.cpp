@@ -154,10 +154,10 @@ QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
         if (slot < T_NUM && value == ACT_SHORTCUT) return m.key[slot] ? keys::label(m.key[slot], b_->isMac()) : QStringLiteral("Press keys…");
         return QString();
     case ValueTextRole: {
-        if (slot == SLOT_SCROLL) return QString::fromWCharArray(kScrollActions[clampIdx(value, kNumScrollActions, 0)]);
-        if (slot == SLOT_DRAG) return QString::fromWCharArray(kDragActions[clampIdx(value, kNumDragActions, 0)]);
+        if (slot == SLOT_SCROLL) return b_->scrollLabel(value);
+        if (slot == SLOT_DRAG) return b_->dragLabel(value);
         if (slot == T_CLICK && value == 0) return QStringLiteral("Default (%1)").arg(btnBaseName(m.button));
-        return QString::fromWCharArray(kButtonActions[clampIdx(value, kNumButtonActions, 0)]);
+        return b_->actionLabel(value);
     }
     }
     return {};

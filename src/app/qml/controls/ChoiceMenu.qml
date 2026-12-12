@@ -59,20 +59,31 @@ FocusScope {
         root.onPick = cb
         root.anchorItem = anchor
         root.returnFocus = anchor
-        const want = Math.min(items.length * rowH + 2 * padding, parent.height - 16)
+        // Empty entries are choices this platform doesn't offer: they take no room.
+        let shown = 0, above = 0
+        for (let k = 0; k < items.length; k++) if (items[k] !== "") { if (k < current) above++; shown++ }
+        const want = Math.min(shown * rowH + 2 * padding, parent.height - 16)
         const p = anchor.mapToItem(parent, 0, 0)
         width = Math.max(anchor.width + 8, Math.min(widest(items) + 48, 380))
         height = want
         // The current item lands on top of the button's own text, as a native pop-up does.
-        let y0 = p.y + (anchor.height - rowH) / 2 - Math.max(0, current) * rowH - padding
+        let y0 = p.y + (anchor.height - rowH) / 2 - above * rowH - padding
         y0 = Math.max(8, Math.min(y0, parent.height - want - 8))
         x = Math.max(8, Math.min(p.x - 4, parent.width - width - 8))
         y = y0
-        list.currentIndex = Math.max(0, current)
+        list.currentIndex = nextShown(Math.max(0, current) - 1, 1)
         typed = ""
         open()
-        list.positionViewAtIndex(Math.max(0, current), ListView.Contain)
+        // Once laid out (the list was hidden until now), bring the current item into view.
+        list.forceLayout()
+        list.positionViewAtIndex(list.currentIndex, ListView.Center)
         list.forceActiveFocus()
+    }
+
+    // The next entry that is shown, from i (exclusive) in direction d; i itself if none.
+    function nextShown(i, d) {
+        for (let k = i + d; k >= 0 && k < items.length; k += d) if (items[k] !== "") return k
+        return Math.max(0, Math.min(i, items.length - 1))
     }
 
     // Press-drag-release from the pop-up button, as on macOS and Windows: the row under
@@ -115,7 +126,9 @@ FocusScope {
         clip: true
         model: root.items
         boundsBehavior: Flickable.StopAtBounds
-        keyNavigationEnabled: true
+        keyNavigationEnabled: false
+        Keys.onUpPressed: { currentIndex = root.nextShown(currentIndex, -1); positionViewAtIndex(currentIndex, ListView.Contain) }
+        Keys.onDownPressed: { currentIndex = root.nextShown(currentIndex, 1); positionViewAtIndex(currentIndex, ListView.Contain) }
         highlightMoveDuration: 0
         reuseItems: true
         Keys.onReturnPressed: pick(currentIndex)
@@ -133,7 +146,8 @@ FocusScope {
             required property var modelData
             readonly property bool lit: ListView.isCurrentItem
             width: ListView.view.width
-            height: root.rowH
+            visible: row.modelData !== ""
+            height: visible ? root.rowH : 0
             radius: App.isMac ? 5 : 4
             color: lit ? (App.isMac ? Theme.accent : Theme.menuHi) : "transparent"
             Text {

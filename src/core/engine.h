@@ -81,6 +81,9 @@ public:
     virtual std::wstring frontApp() = 0;                   // last app in front (not smooly itself)
     virtual std::wstring frontAppName() { return frontApp(); }   // the same app, as the menu shows it
     virtual std::vector<std::wstring> cursorThemes() { return {}; }
+    // kButtonActions entries this platform can't perform: hidden from the action menus, so
+    // nothing offered there silently does nothing.
+    virtual std::vector<int> unavailableActions() const { return {}; }
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
 
     virtual bool isStartupOn() = 0;                        // launch at login

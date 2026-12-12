@@ -209,15 +209,51 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "altDrag") return list(kAltDragNames);
     if (key == "smartShift") return list(kSmartShiftNames);
     if (key == "buttonActions") {
-        QStringList l; for (int i = 0; i < kNumButtonActions; i++) l << QString::fromWCharArray(kButtonActions[i]);
-        if (isMac()) { l[39] = QStringLiteral("Close window"); l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("Spotlight"); l[20] = QStringLiteral("Mission Control"); l[13] = QStringLiteral("Hold Command"); }
-        else if (platform() == "Linux") { l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("App launcher"); l[20] = QStringLiteral("Overview"); l[13] = QStringLiteral("Hold Super"); }
+        // Index = action id. An action this platform can't do is an empty entry, which the
+        // menu hides (the ids of everything after it stay put).
+        QStringList l; for (int i = 0; i < kNumButtonActions; i++) l << actionLabel(i);
+        for (int a : engine_->unavailableActions()) if (a >= 0 && a < l.size()) l[a] = QString();
         return l;
     }
-    if (key == "scrollActions") return list(kScrollActions);
-    if (key == "dragActions") return list(kDragActions);
+    if (key == "scrollActions") { QStringList l; for (int i = 0; i < kNumScrollActions; i++) l << scrollLabel(i); return l; }
+    if (key == "dragActions") { QStringList l; for (int i = 0; i < kNumDragActions; i++) l << dragLabel(i); return l; }
     return {};
 }
+
+QString Backend::actionLabel(int a) const {
+    struct L { int id; const char* name; };
+    static const L mac[] = {
+        { 10, "Hold Control" }, { 12, "Hold Option" }, { 13, "Hold Command" },
+        { 20, "Mission Control" }, { 22, "Space to the left" }, { 23, "Space to the right" },
+        { 30, "Full screen on / off" }, { 31, "Screenshot (selection)" }, { 32, "Lock screen" },
+        { 41, "Emoji & Symbols" }, { 45, "Spotlight" },
+    };
+    static const L linux_[] = {
+        { 12, "Hold Alt" }, { 13, "Hold Super" }, { 20, "Overview" }, { 22, "Workspace left" },
+        { 23, "Workspace right" }, { 32, "Lock screen" }, { 45, "App launcher" },
+    };
+    a = clampIdx(a, kNumButtonActions, 0);
+    const QString p = platform();
+    if (isMac()) { for (auto& e : mac) if (e.id == a) return QString::fromUtf8(e.name); }
+    else if (p == QLatin1String("Linux")) { for (auto& e : linux_) if (e.id == a) return QString::fromUtf8(e.name); }
+    return platformWords(QString::fromWCharArray(kButtonActions[a]));
+}
+
+// The few names the shared action lists borrow from Windows, in this platform's words.
+QString Backend::platformWords(const QString& s) const {
+    if (isMac()) {
+        if (s == QLatin1String("Task View")) return QStringLiteral("Mission Control");
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch Space");
+        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+    } else if (platform() == QLatin1String("Linux")) {
+        if (s == QLatin1String("Task View")) return QStringLiteral("Overview");
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch workspace");
+        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+    }
+    return s;
+}
+QString Backend::scrollLabel(int a) const { return platformWords(QString::fromWCharArray(kScrollActions[clampIdx(a, kNumScrollActions, 0)])); }
+QString Backend::dragLabel(int a) const { return platformWords(QString::fromWCharArray(kDragActions[clampIdx(a, kNumDragActions, 0)])); }
 
 QStringList Backend::cursorThemes() const {
     QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t); return l;

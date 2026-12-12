@@ -27,9 +27,9 @@ Rectangle {
     Accessible.name: displayText
 
     function open() { choiceMenu.openFor(root, root.model, root.currentIndex, function (i) { if (i !== root.currentIndex) root.activated(i) }) }
-    function step(d) {
-        const i = Math.max(0, Math.min(model.length - 1, currentIndex + d))
-        if (i !== currentIndex) activated(i)
+    function step(d) {               // skips entries this platform hides (empty strings)
+        for (let i = currentIndex + d; i >= 0 && i < model.length; i += d)
+            if (model[i] !== "") { activated(i); return }
     }
     Keys.onSpacePressed: open()
     Keys.onReturnPressed: open()

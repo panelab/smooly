@@ -138,6 +138,10 @@ public:
     QObject* apps() const { return apps_; }
 
     Q_INVOKABLE QStringList choices(const QString& key) const;
+    QString actionLabel(int action) const;   // a kButtonActions entry, in this platform's words
+    QString scrollLabel(int action) const;   // kScrollActions
+    QString dragLabel(int action) const;     // kDragActions
+    QString platformWords(const QString& s) const;
     Q_INVOKABLE QStringList cursorThemes() const;
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;

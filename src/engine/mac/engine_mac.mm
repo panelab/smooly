@@ -25,6 +25,7 @@
 #include <IOKit/hidsystem/ev_keymap.h>
 #include <dispatch/dispatch.h>
 #include <crt_externs.h>
+#include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -393,6 +394,11 @@ public:
     std::vector<DeviceInfo> mice() override;
     std::vector<std::wstring> runningApps() override;
     std::wstring frontApp() override { std::lock_guard<std::mutex> l(m_frontMx); return m_front; }
+    // No-ops on macOS (see performSystem): clipboard history, snap / next monitor,
+    // Notification Center, pointer speed / find / precision, mic mute, audio output.
+    std::vector<int> unavailableActions() const override {
+        return { 40, 42, 43, 44, 46, ACT_SPEEDCYCLE, ACT_FIND, ACT_PRECISION, ACT_MICMUTE, ACT_AUDIOOUT };
+    }
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
     bool isStartupOn() override;
@@ -1456,6 +1462,29 @@ void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
     performSystem(a);
 }
 
+// Mission Control / Show desktop. Ctrl+Up and F11 only work while those keyboard shortcuts are
+// on (and F11 is a media key on most Mac keyboards), so ask the Dock directly, as the Mission
+// Control app does. If that private entry point ever goes away, run the Mission Control app
+// itself (argument 1 = show desktop).
+static void dockExpose(bool desktop) {
+    using SendFn = void (*)(CFStringRef, int);
+    static SendFn send = [] {
+        void* h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        void* f = dlsym(RTLD_DEFAULT, "CoreDockSendNotification");
+        if (!f && h) f = dlsym(h, "CoreDockSendNotification");
+        if (!f) { void* d = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY);
+                  if (d) f = dlsym(d, "CoreDockSendNotification"); }
+        return reinterpret_cast<SendFn>(f);
+    }();
+    if (send) { send(desktop ? CFSTR("com.apple.showdesktop.awake") : CFSTR("com.apple.expose.awake"), 0); return; }
+    const char* path = "/System/Applications/Mission Control.app/Contents/MacOS/Mission Control";
+    char* argvD[] = { const_cast<char*>(path), const_cast<char*>("1"), nullptr };
+    char* argvM[] = { const_cast<char*>(path), nullptr };
+    pid_t pid = 0;
+    if (posix_spawn(&pid, path, nullptr, nullptr, desktop ? argvD : argvM, *_NSGetEnviron()) == 0)
+        std::thread([pid] { int st; waitpid(pid, &st, 0); }).detach();
+}
+
 void MacEngine::performSystem(int a) {   // actQ
     switch (a) {
     case 2:  chord(8, mk::C); break;                     // Copy
@@ -1466,8 +1495,8 @@ void MacEngine::performSystem(int a) {   // actQ
     case 17: mediaKey(nx::Play); break;
     case 18: mediaKey(nx::Next); break;
     case 19: mediaKey(nx::Previous); break;
-    case 20: chord(1, mk::UpArrow); break;               // Task View = Mission Control (Ctrl+Up)
-    case 21: chord(0, mk::F11); break;                   // Show desktop (F11)
+    case 20: dockExpose(false); break;                   // Mission Control
+    case 21: dockExpose(true); break;                    // Show desktop
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)
     case 24: chord(8, mk::Tab); break;                   // Cmd+Tab tapped once = the last app

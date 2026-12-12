@@ -70,6 +70,7 @@ public:
     bool start(const EngineEvents& ev, std::wstring* error) override;
     void stop() override;
     Capabilities caps() const override;
+    std::vector<int> unavailableActions() const override;
     std::wstring platformName() const override { return L"Linux"; }
     void settingsChanged() override { refreshSnapshot(); reapplyFront(); applyTrackpad(); }
     void setMaster(bool on) override {
@@ -268,6 +269,13 @@ void LinuxEngine::stop() {
 static bool gnomeDesktop() {
     const char* d = std::getenv("XDG_CURRENT_DESKTOP");
     return d && std::strstr(d, "GNOME");
+}
+
+// Mirrors the no-op cases in actions.cpp.
+std::vector<int> LinuxEngine::unavailableActions() const {
+    std::vector<int> v = { 40, 41, ACT_SPEEDCYCLE, ACT_AUDIOOUT };
+    if (hypr::available()) { v.push_back(29); v.push_back(46); }
+    return v;
 }
 
 void LinuxEngine::applyTrackpad(bool force) {
