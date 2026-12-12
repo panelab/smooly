@@ -40,7 +40,11 @@ static QString defaultBtnName(const BtnMap& m, bool mac) {
     if (m.mods & 1) s += mac ? QStringLiteral("⌃ ") : QStringLiteral("Ctrl + ");
     if (m.mods & 4) s += mac ? QStringLiteral("⌥ ") : QStringLiteral("Alt + ");
     if (m.mods & 2) s += mac ? QStringLiteral("⇧ ") : QStringLiteral("Shift + ");
+#ifdef __linux__
+    if (m.mods & 8) s += QStringLiteral("Super + ");
+#else
     if (m.mods & 8) s += mac ? QStringLiteral("⌘ ") : QStringLiteral("Win + ");
+#endif
     s += btnBaseName(m.button);
     if (m.with) s += QStringLiteral(" while ") + btnBaseName(m.with) + QStringLiteral(" is held");
     return s;
@@ -294,12 +298,12 @@ void ButtonsModel::addCaptured(int code) {
     code &= 0xFFF;
     int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
     if (btn < 1 || btn > 9) return;
-    // Messages are "title\nexplanation"; the title may bold a part with <b>.
+    // Messages are "kind|title\nexplanation" (kind ok / info / warn); the title may bold a part with <b>.
     const QString keysHint = b_->isMac() ? QStringLiteral("Hold ⌘, ⌥, ⌃ or ⇧ while you click it, or try another button")
                                          : b_->platform() == QLatin1String("Linux") ? QStringLiteral("Hold Ctrl, Shift, Alt or Super while you click it, or try another button")
                                          : QStringLiteral("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
-    if (btn == 1 && !mods && !with) { if (!flags) emit message(QStringLiteral("<b>Primary button</b> can't be used\n") + keysHint); return; }
-    if (btn == 2 && !mods && !with) { if (!flags) emit message(QStringLiteral("<b>Secondary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 1 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|<b>Primary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 2 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|<b>Secondary button</b> can't be used\n") + keysHint); return; }
     if (btn == 6 || btn == 7) { capCommit(code, T_CLICK); return; }   // a tilt has no release or drag
     if (!flags) {                                       // a press
         if (capClickTimer_.isActive() && capCode_ == code) capClicks_++;
@@ -336,7 +340,7 @@ void ButtonsModel::capCommit(int code, int slot) {
         for (size_t i = 0; i < g_maps.size(); i++) if (g_maps[i].button == btn && g_maps[i].mods == mods && g_maps[i].with == with) mi = (int)i;
         const bool fresh = mi < 0;
         if (fresh) {
-            if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
+            if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("warn|<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
             BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
             g_maps.push_back(nm); mi = (int)g_maps.size() - 1;
         }
@@ -350,9 +354,9 @@ void ButtonsModel::capCommit(int code, int slot) {
             had = m.act[slot] != 0;
             if (!had) m.act[slot] = slot == T_HOLD ? 20 : slot == T_DBL ? 25 : 6;
         }
-        if (slot == T_CLICK) msg = fresh ? QString() : QStringLiteral("<b>%1</b> is already in the list\nDouble-click, hold, drag or scroll in the field to add more").arg(name);
-        else if (had) msg = QStringLiteral("<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
-        else msg = QStringLiteral("Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
+        if (slot == T_CLICK) msg = fresh ? QStringLiteral("ok|Added <b>%1</b>\nPick what its click does below, or double-click, hold or drag in the field for more").arg(name) : QStringLiteral("info|<b>%1</b> is already in the list\nDouble-click, hold, drag or scroll in the field to add more").arg(name);
+        else if (had) msg = QStringLiteral("info|<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
+        else msg = QStringLiteral("ok|Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
     }
     rebuild(); b_->touched();
     if (!msg.isEmpty()) emit message(msg);

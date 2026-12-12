@@ -32,6 +32,8 @@ QtObject {
     readonly property color accentText: "#ffffff"
     readonly property color selected:  dark ? "#3a3a3a" : "#d6d6d6"
     readonly property color danger:    dark ? "#ff6961" : "#d70015"
+    readonly property color caution:   dark ? "#ff9f0a" : "#c75c00"   // "can't do that" notices
+    readonly property color success:   dark ? "#32d74b" : "#1a8a34"
 
     // Type scale, whole pixels only so hinted text stays crisp: body 13 everywhere (the macOS
     // standard), captions 11 on macOS like its own settings and 12 elsewhere, where Segoe UI

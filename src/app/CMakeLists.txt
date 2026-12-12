@@ -48,6 +48,7 @@ qt_add_qml_module(smooly
     icons/apps.svg icons/bug.svg icons/check.svg icons/chevrons.svg icons/gear.svg icons/github.svg icons/globe.svg
     icons/heart.svg icons/info.svg icons/mail.svg icons/more.svg icons/mouse.svg icons/plus.svg
     icons/pointer.svg icons/refresh.svg icons/scroll.svg icons/smooly.svg icons/tray.svg
+    icons/warn.svg icons/infoi.svg
 )
 
 # Linux desktops have no one UI font (and many fall back to DejaVu Sans), so smooly ships
