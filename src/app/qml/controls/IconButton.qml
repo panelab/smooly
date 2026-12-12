@@ -26,6 +26,6 @@ Rectangle {
         sourceSize: Qt.size(12 * Screen.devicePixelRatio, 12 * Screen.devicePixelRatio)
         source: root.icon !== "" ? Theme.icon(root.icon, hover.hovered ? Theme.window : Theme.text) : ""
     }
-    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+    HoverHandler { id: hover }
     TapHandler { onTapped: root.clicked() }
 }

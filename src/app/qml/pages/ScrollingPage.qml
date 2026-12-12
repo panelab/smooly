@@ -17,7 +17,7 @@ Page {
         SliderRow {
             key: "glide"; text: "Glide"; from: 40; to: 250; stepSize: 5
             enabled: S.smoothness > 0
-            format: function (v) { return Math.round(v) + " %" }
+            format: function (v) { return Math.round(v) + "%" }
             caption: "Stretches or shortens how long a glide coasts."
         }
     }

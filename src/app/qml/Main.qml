@@ -5,43 +5,38 @@ import QtQuick.Window
 import Smooly
 
 // The settings window: a toolbar of pages along the top, one page below it. The window
-// takes the height of the page it shows (up to most of the screen; beyond that the page
-// scrolls). Pages are built the first time they are opened.
+// keeps one size across pages (no jump on every tab); a longer page scrolls. Pages are
+// built the first time they are opened.
 ApplicationWindow {
     id: win
     title: "smooly"
     width: 580
+    height: Math.min(640, Screen.desktopAvailableHeight - 80)
     minimumWidth: 520
-    minimumHeight: 360
+    minimumHeight: 380
     color: Theme.window
     visible: false
 
+    // The Pointer page only appears where smooly has pointer settings to offer (on macOS
+    // pointer speed is the system's, so the tab would hold one line of text).
+    readonly property bool pointerPage: App.caps.pointerSpeed || App.caps.pointerCurve || App.caps.shake || App.caps.cursorThemes || App.platform === "Windows"
     readonly property var pages: [
         { name: "General",   icon: "gear",    src: "pages/GeneralPage.qml" },
         { name: "Buttons",   icon: "mouse",   src: "pages/ButtonsPage.qml" },
-        { name: "Scrolling", icon: "scroll",  src: "pages/ScrollingPage.qml" },
-        { name: "Pointer",   icon: "pointer", src: "pages/PointerPage.qml" },
+        { name: "Scrolling", icon: "scroll",  src: "pages/ScrollingPage.qml" }
+    ].concat(pointerPage ? [{ name: "Pointer", icon: "pointer", src: "pages/PointerPage.qml" }] : []).concat([
         { name: "Apps",      icon: "apps",    src: "pages/AppsPage.qml" },
         { name: "About",     icon: "info",    src: "pages/AboutPage.qml" }
-    ]
+    ])
     property int page: App.engineError !== "" ? 0 : 2
     property var built: [false, false, false, false, false, false]
-
-    function fitHeight() {
-        const ld = stack.children[win.page]
-        if (!ld || !ld.item) return
-        const want = toolbar.height + ld.item.implicitHeight
-        const cap = Screen.desktopAvailableHeight * 0.85
-        win.height = Math.max(win.minimumHeight, Math.min(want, cap))
-    }
-    function growHeight() {
-        const ld = stack.children[win.page]
-        if (!ld || !ld.item) return
-        const want = Math.min(toolbar.height + ld.item.implicitHeight, Screen.desktopAvailableHeight * 0.85)
-        if (want > win.height) win.height = want
-    }
-    onPageChanged: { let b = built.slice(); b[page] = true; built = b; Qt.callLater(fitHeight) }
-    Component.onCompleted: { let b = built.slice(); b[page] = true; built = b; Qt.callLater(fitHeight) }
+    function show(i) { let b = built.slice(); b[i] = true; built = b }
+    // Once the first page is on screen, the rest are built in the background, a slice
+    // between frames, so the first visit to any tab shows a finished page at once.
+    property bool preload: false
+    Timer { interval: 250; running: win.visible && !win.preload; onTriggered: win.preload = true }
+    onPageChanged: show(page)
+    Component.onCompleted: show(page)
 
     // Buttons are captured only while the pointer is over the "+" field on the Buttons page.
     onActiveChanged: if (!active) App.capturing = false
@@ -102,20 +97,18 @@ ApplicationWindow {
             model: win.pages.length
             delegate: Loader {
                 required property int index
-                active: win.built[index]
+                active: win.built[index] || win.preload
+                asynchronous: !win.built[index]
                 source: win.pages[index].src
-                onLoaded: if (index === win.page) Qt.callLater(win.fitHeight)
-                // A page that grows (a button added) grows the window; it never shrinks under the pointer.
-                Connections {
-                    target: item
-                    ignoreUnknownSignals: true
-                    function onImplicitHeightChanged() { if (index === win.page) Qt.callLater(win.growHeight) }
-                }
             }
         }
     }
 
     ChoiceMenu { id: choiceMenu }
+    // Screenshot harness only (SMOOLY_SHOT_DIR): the menu as it opens over a pop-up button.
+    Item { id: shotAnchor; x: 154; y: 150; width: 120; height: Theme.controlHeight }
+    function shotMenu() { choiceMenu.openFor(shotAnchor, App.choices("smoothness"), 3, null) }
+    function shotMenuClose() { choiceMenu.close() }
     TextPrompt { id: prompt }
     Confirm { id: confirm }
     Toast { id: toast }

@@ -31,5 +31,5 @@ Rectangle {
         if (packed !== 0) { root.listening = false; root.captured(packed) }
     }
     TapHandler { onTapped: { root.forceActiveFocus(); root.listening = true } }
-    HoverHandler { cursorShape: Qt.PointingHandCursor }
+    HoverHandler { }
 }

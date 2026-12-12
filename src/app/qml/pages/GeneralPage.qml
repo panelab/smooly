@@ -33,10 +33,10 @@ Page {
             Caption {
                 Layout.fillWidth: true
                 text: App.platform === "Windows" ? "Turn it off to give your mouse straight back. Shortcut: Ctrl+Alt+Shift+S"
-                                                 : "Turn it off to give your mouse straight back. From a shell or a shortcut: smooly --toggle"
+                                                 : "Turn it off to give your mouse straight back. From a shell or a shortcut: smooly&nbsp;‑‑toggle"
             }
         }
-        Switch2 { checked: !!S.enabled; onToggled: function (on) { S.enabled = on ? 1 : 0 } }
+        Switch2 { Accessible.name: "Enable smooly"; checked: !!S.enabled; onToggled: function (on) { S.enabled = on ? 1 : 0 } }
     }
     Divider {}
 

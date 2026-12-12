@@ -25,6 +25,10 @@ Item {
         root.toggled(on)
     }
     Keys.onSpacePressed: flip()
+    Accessible.role: Accessible.CheckBox
+    Accessible.name: label.text
+    Accessible.checkable: true
+    Accessible.checked: checked
 
     ColumnLayout {
         id: col
@@ -34,15 +38,25 @@ Item {
             spacing: 8
             Rectangle {
                 id: box
-                implicitWidth: 16; implicitHeight: 16; radius: 4
-                color: root.checked ? Theme.accent : Theme.control
-                border.color: root.checked ? Theme.accent : (root.activeFocus ? Theme.accent : Theme.line)
+                Layout.alignment: Qt.AlignTop
+                Layout.topMargin: 1
+                implicitWidth: 16; implicitHeight: 16; radius: App.isMac ? 4 : 3
+                color: root.checked ? Theme.accent : (press.pressed ? Theme.controlDown : Theme.control)
+                border.color: root.checked ? Theme.accent : Theme.controlLine
                 border.width: 1
-                Text {
+                // Keyboard focus ring, outside the box so it shows on a checked box too.
+                Rectangle {
+                    visible: root.activeFocus
+                    anchors.fill: parent; anchors.margins: -3
+                    radius: parent.radius + 3
+                    color: "transparent"; border.color: Theme.accent; border.width: 2; opacity: 0.6
+                }
+                Image {
                     anchors.centerIn: parent
                     visible: root.checked
-                    text: "✓"; color: Theme.accentText
-                    font.pixelSize: 12; font.bold: true
+                    width: 12; height: 12
+                    sourceSize: Qt.size(12 * Screen.devicePixelRatio, 12 * Screen.devicePixelRatio)
+                    source: Theme.icon("check", Theme.accentText)
                 }
             }
             Text {
@@ -60,9 +74,10 @@ Item {
             text: root.caption
         }
     }
+    // Native checkboxes keep the arrow cursor and toggle on release inside.
     MouseArea {
+        id: press
         anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
         onClicked: { root.forceActiveFocus(); root.flip() }
     }
 }

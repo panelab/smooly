@@ -123,8 +123,19 @@ public:
 
 private:
     void shot(const QString& dir, int page) {
-        if (page == 6 && qEnvironmentVariableIsSet("SMOOLY_BENCH")) { bench(dir); return; }
-        if (page >= 6) {
+        const int n = win_->property("pages").toList().size();   // 5 on macOS (no Pointer page), else 6
+        if (page == n) {                       // one more: the shared pop-up menu, open
+            win_->setProperty("page", 2);
+            QMetaObject::invokeMethod(win_, "shotMenu");
+            QTimer::singleShot(300, this, [this, dir, page] {
+                win_->grabWindow().save(dir + QStringLiteral("/menu.png"));
+                QMetaObject::invokeMethod(win_, "shotMenuClose");
+                QTimer::singleShot(500, this, [this, dir, page] { shot(dir, page + 1); });   // past the close fade
+            });
+            return;
+        }
+        if (page == n + 1 && qEnvironmentVariableIsSet("SMOOLY_BENCH")) { bench(dir); return; }
+        if (page > n) {
             qInfo("frames swapped while idle for 2 s: measuring...");
             auto* n = new int(0);
             auto c = connect(win_, &QQuickWindow::frameSwapped, this, [n] { ++*n; });
