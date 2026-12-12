@@ -78,7 +78,7 @@ int main() {
     {   // release inertia coasts exactly the drag distance of its speed
         ScrollAxis ax;
         bool on = planInertia(ax, 3.0, 4000.0, 1.2);
-        double want = dragDistance(3.0, kDragPanA, kDragPanB, kDragPanVs);
+        double want = dragDistance(3.0, kInertiaA, 1.0, kInertiaVs);
         Run r = play(ax, 120);
         CHECK(on, "inertia didn't start at 3 units/ms");
         CHECK(std::abs(r.total - want) <= 1.0, "inertia: total %d, want %.1f", r.total, want);

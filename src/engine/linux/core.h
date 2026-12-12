@@ -135,6 +135,7 @@ private:
     double holdRepNext_ = 0;
     int heldBtn_ = 0, heldKey_ = 0;             // a mouse button / modifier key a press keeps down
     int dragTotal_ = 0, dragAccX_ = 0, dragAccY_ = 0;
+    int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;
     long trailX_ = 0, trailY_ = 0;

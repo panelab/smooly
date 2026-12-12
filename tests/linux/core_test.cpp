@@ -285,10 +285,24 @@ static void testButtons() {
         FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
         core.setCapture(true);
         h.modState = 2;
-        core.onReport(button(BTN_EXTRA, 1), 0); core.onReport(button(BTN_EXTRA, 0), 10);
+        core.onReport(button(BTN_EXTRA, 1), 0);
         CHECK_EQ(h.captures, 1);
         CHECK_EQ(h.lastCapture, 5 | (2 << 4));
+        core.onReport(button(BTN_EXTRA, 0), 10);             // the release follows, flagged
+        CHECK_EQ(h.captures, 2);
+        CHECK_EQ(h.lastCapture, 5 | (2 << 4) | kCapUp);
         CHECK(h.keys.empty());
+        core.onReport(button(BTN_MIDDLE, 1), 12);            // drag and wheel during a captured press
+        core.onReport(wheel(120), 13); core.onReport(wheel(120), 14);
+        CHECK_EQ(h.lastCapture, 3 | (2 << 4) | kCapScroll);
+        int c0 = h.captures;
+        core.onReport(motion(20, 0), 15);
+        CHECK_EQ(h.lastCapture, 3 | (2 << 4) | kCapDrag);
+        CHECK_EQ(h.captures, c0 + 1);                        // once per press
+        core.onReport(motion(20, 0), 16);
+        CHECK_EQ(h.captures, c0 + 1);
+        core.onReport(button(BTN_MIDDLE, 0), 17);
+        CHECK_EQ(h.lastCapture, 3 | (2 << 4) | kCapUp);
         core.onReport(hwheel(-120), 20);
         CHECK_EQ(h.lastCapture, 6);
     }

@@ -138,6 +138,21 @@ static void slotKeys(int t, int i, std::wstring& ka, std::wstring& kk, std::wstr
 static std::wstring K(const wchar_t* p, int i) { return p + std::to_wstring(i); }
 
 // ---- load ----------------------------------------------------------------------------
+void DefaultMaps(std::vector<BtnMap>& maps) {
+    maps.clear();
+    BtnMap b3; b3.button = 3; b3.drag = 7;   // Gesture: the click stays a middle click
+    b3.act[T_GU] = 20;
+#ifdef __APPLE__
+    b3.act[T_GD] = ACT_APPWINDOWS;
+#else
+    b3.act[T_GD] = 21;
+#endif
+    b3.act[T_GL] = 23; b3.act[T_GR] = 22;   // the hand pushes the desktop away, as on a trackpad
+    maps.push_back(b3);
+    BtnMap b4; b4.button = 4; maps.push_back(b4);
+    BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1; maps.push_back(b5);
+}
+
 static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, bool main) {
     auto I = [&](const wchar_t* sec, const std::wstring& k, int def) { return f.getInt(sec, k.c_str(), def); };
     // Up to 0.3.0 "enabled" was the Scrolling page's smooth-scroll switch. It is the master
@@ -152,6 +167,10 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.shiftHoriz = clampIdx(I(L"scroll", L"shiftHoriz", 1), 3, 1);
     c.hspeed     = clampIdx(I(L"scroll", L"hspeed",     1), 4, 1);
     c.reverseH   = I(L"scroll", L"reverseH",   0);
+    c.tpDir      = clampIdx(I(L"scroll", L"tpDir", 0), 3, 0);
+    c.tpSpeed    = I(L"scroll", L"tpSpeed", 100);
+    if (c.tpSpeed < 25) c.tpSpeed = 25; else if (c.tpSpeed > 300) c.tpSpeed = 300;
+    c.tpMods     = I(L"scroll", L"tpMods", 1) ? 1 : 0;
     // Speed and acceleration became sliders; the old preset index seeds them once.
     c.speedPx    = I(L"scroll", L"speedPx", (int)kStepBySpeed[clampIdx(c.speed, 5, 1)]);
     c.accelAmt   = I(L"scroll", L"accelAmt", (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5));
@@ -190,10 +209,8 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
 
     maps.clear();
     int n = I(L"buttons", L"count", -1);
-    if (n < 0 && main) {                      // first run: seed smooly-style defaults so it works out of the box
-        BtnMap b4; b4.button = 4; maps.push_back(b4);   // Back: native click
-        BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1;   // Forward: hold+scroll = Zoom, hold+drag = Scroll (pan)
-        maps.push_back(b5);
+    if (n < 0 && main) {                      // first run: seed sensible defaults so it works out of the box
+        DefaultMaps(maps);
         return;
     }
     if (n > kMaxMaps) n = kMaxMaps;
@@ -301,6 +318,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     auto W = [&](const wchar_t* k, int v) { f.setInt(L"scroll", k, v); };
     W(L"scrollOn", c.scrollOn);     W(L"smoothness", c.smoothness);
     W(L"reverseH", c.reverseH);     W(L"tilt", c.tilt);
+    W(L"tpDir", c.tpDir);           W(L"tpSpeed", c.tpSpeed);     W(L"tpMods", c.tpMods);
     W(L"speedPx", c.speedPx);       W(L"accelAmt", c.accelAmt);   W(L"accelRamp", c.accelRamp);
     W(L"glide", c.glide);           W(L"turbo", c.turbo);         W(L"precise", c.precise);
     W(L"speed",   c.speed);         W(L"accel",      c.accel);

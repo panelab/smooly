@@ -30,6 +30,10 @@ struct Capabilities {
     bool deviceRules    = false;   // device: rules (a profile per mouse)
     bool autoUpdate     = false;   // the engine can check GitHub for a newer release itself
     bool wholeNotch     = false;   // "Scroll in whole notches" app mode
+    bool trackpadDir    = false;   // trackpad scroll direction (tpDir), separate from the mouse's
+    bool trackpadSpeed  = false;   // trackpad scroll speed (tpSpeed)
+    bool trackpadMods   = false;   // Ctrl / Alt + scroll actions on the trackpad (tpMods)
+    std::wstring trackpadHint;     // where the platform's own trackpad settings are, when smooly can't
     std::wstring appRuleHint;      // what an app pattern is called here ("program.exe", "window class")
 };
 
@@ -44,7 +48,10 @@ struct EngineEvents {
     // An offer the user can accept by clicking the notification: add `pattern` to the
     // Apps list with `mode` (kExclModes index, kExclWholeNotch, ...).
     std::function<void(const std::wstring& text, const std::wstring& pattern, int mode)> suggest;
-    std::function<void(int code)> captured;     // capture mode: button | mods<<4 | with<<8
+    // Capture mode: button | mods<<4 | with<<8 on the press, then the same code with one of
+    // the kCap* flags as that press goes on: dragged (once), wheel turned (once), let go.
+    // The Buttons page reads the gesture from these (click, double, hold, drag, scroll).
+    std::function<void(int code)> captured;
     std::function<void()> seen;                 // a managed button went down (live tester)
     std::function<void(const std::wstring& app)> frontApp;   // the app in front changed (tray "Ignore ...")
     std::function<void()> settingsChangedByEngine;           // e.g. "Cycle pointer speed", "Pause smooly" fired
@@ -75,7 +82,13 @@ public:
     virtual std::vector<DeviceInfo> mice() = 0;
     virtual std::vector<std::wstring> runningApps() = 0;   // candidates for the Apps list
     virtual std::wstring frontApp() = 0;                   // last app in front (not smooly itself)
+    virtual std::wstring frontAppName() { return frontApp(); }   // the same app, as the menu shows it
     virtual std::vector<std::wstring> cursorThemes() { return {}; }
+    // kButtonActions entries this platform can't perform: hidden from the action menus, so
+    // nothing offered there silently does nothing.
+    virtual std::vector<int> unavailableActions() const { return {}; }
+    virtual std::vector<int> unavailableDragActions() const { return {}; }     // kDragActions
+    virtual std::vector<int> unavailableScrollActions() const { return {}; }   // kScrollActions
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
 
     virtual bool isStartupOn() = 0;                        // launch at login

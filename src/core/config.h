@@ -17,6 +17,9 @@ struct Config {
     int precise      = 30;  // Precise modifier distance multiplier, hundredths (10..80)
     int reverse      = 0;   // natural (reversed) vertical direction
     int reverseH     = 0;   // reverse the horizontal (tilt / thumb wheel) direction on its own
+    int tpDir        = 0;   // trackpad direction: index into kTpDirNames (0 = leave the system's)
+    int tpSpeed      = 100; // trackpad scroll speed, percent (25..300; where the platform allows)
+    int tpMods       = 1;   // Ctrl / Alt + scroll actions apply to the trackpad too (where allowed)
     int tilt         = 0;   // tilt / thumb wheel: index into kTiltActions
     int horizontal   = 1;   // smooth the horizontal (tilt) wheel too
     int shiftHoriz   = 1;   // Shift + vertical wheel scrolls horizontally
@@ -162,16 +165,25 @@ static const wchar_t* const kButtonActions[] = {
     L"Arrow up", L"Arrow down", L"Arrow left", L"Arrow right",
     L"Cycle pointer speed", L"Find the cursor", L"Precision mode on / off", L"Pause smooly",
     L"Run command (hidden)", L"Mute microphone", L"Next audio output", L"Brightness up", L"Brightness down",
-    L"Auto-click while held", L"Macro",
+    L"Auto-click while held", L"Macro", L"App windows", L"Look up & Quick Look",
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,
              ACT_SPEEDCYCLE = 55, ACT_FIND = 56, ACT_PRECISION = 57, ACT_PAUSE = 58, ACT_RUN = 59,
              ACT_MICMUTE = 60, ACT_AUDIOOUT = 61, ACT_BRIGHTUP = 62, ACT_BRIGHTDN = 63,
-             ACT_AUTOCLICK = 64, ACT_MACRO = 65,
+             ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
              ACT_NATIVE_LEFT = 100, ACT_NATIVE_RIGHT = 101 };
 static inline bool actTakesText(int a)  { return a == ACT_TEXT || a == ACT_OPEN || a == ACT_RUN || a == ACT_MACRO; }
+// Capture mode (Buttons page "+" field): flags on EngineEvents::captured codes after the press.
+enum : int { kCapUp = 0x1000, kCapScroll = 0x2000, kCapDrag = 0x4000 };
+static const int kCapDragPx = 12;   // travel during a captured press that makes it a drag
 static inline bool actIsModifier(int a) { return a >= ACT_HOLD_CTRL && a <= ACT_HOLD_WIN; }
+// Actions a held button keeps repeating, the way the key itself would autorepeat: volume,
+// undo / redo, zoom, paging and arrows, brightness. Others fire once per hold unless the
+// button's "Repeat Hold while held" option is on.
+static inline bool actRepeats(int a) {
+    return a == 14 || a == 15 || a == 34 || a == 35 || a == 37 || a == 38 || (a >= 47 && a <= 54) || a == 62 || a == 63;
+}
 
 // Action while the button is held and the wheel is turned (Click and Scroll).
 //   0 None · 1 Horizontal scroll · 2 Zoom (Ctrl+wheel) · 3 Fast (swift) scroll · 4 Volume · 5 Switch tabs · 6 Switch desktop
@@ -184,9 +196,12 @@ static const int kNumScrollActions = 12;
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
 //   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
-static const wchar_t* const kDragActions[15] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
-                                                 L"Rotate (touch)", L"Shapes (draw, then let go)" };
-static const int kNumDragActions = 15;
+static const wchar_t* const kDragActions[16] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
+                                                 L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View" };
+static const int kNumDragActions = 16;
+// 15 Desktops & Task View: drag sideways to change desktop (the hand pushes it away, as a
+// trackpad swipe does; each kDeskPx of travel is one desktop), up once for Task View /
+// Mission Control, down once for App windows (macOS) or Show desktop.
 static const double kRotateDegPerPx    = 0.5;   // Rotate drag: degrees per pixel of sideways travel
 static const double kRotateDegPerNotch = 15.0;  // Rotate scroll: degrees per wheel notch
 
@@ -213,6 +228,7 @@ static const int kGestureToAction[] = {
 // modifier's own meaning intact — Ctrl+wheel keeps zooming, Alt+wheel keeps whatever the
 // app does with it — because overriding those by default would break muscle memory.
 //   0 Native · 1 Turbo · 2 Precise · 3 Horizontal · 4 Page by page · 5 Smooth zoom
+static const wchar_t* const kTpDirNames[3] = { L"Leave as is", L"Natural (content follows your fingers)", L"Traditional (like a mouse wheel)" };
 static const wchar_t* const kModActions[6] = { L"Native (app decides)", L"Turbo: scroll far", L"Precise: scroll slowly", L"Scroll sideways", L"Page by page", L"Smooth zoom" };
 static const int kNumModActions = 6;
 // Shift + wheel: 0 off · 1 vertical wheel the app flips (browsers, Office) · 2 send a real horizontal wheel
@@ -227,7 +243,7 @@ static const int kDeskPx     = 180; // horizontal drag per desktop switch
 static const int kNavPx      = 120; // horizontal drag per back/forward navigation
 static const int kSwiftMul   = 4;   // Fast (swift) scroll distance multiplier
 
-// Drag-to-scroll (pan/grab) feel — routes through the smooth engine, smooly-style.
+// Drag-to-scroll (pan/grab) feel — routes through the smooth engine.
 static const double kDragPanUnits  = 2.2;   // wheel units emitted per pixel of drag (~content vs hand speed)
 static const double kDragGlideMs   = 16.0;  // SHORT cruise while dragging — tight tracking, no lag balloon
 static const double kInertiaMinVel = 1.2;   // min release speed (units/ms) to start a coast

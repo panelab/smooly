@@ -232,7 +232,8 @@ bool Core::onPress(int b, double now) {
     const int mods = h_.mods();
     const int with = heldOther(b);
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
-        h_.captured(b | (mods << 4) | (with << 8));
+        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capMoved_ = 0; capWheeled_ = false;
+        h_.captured(capCode_);
         h_.seen();
         swallowUp_ |= 1u << b;
         return true;
@@ -249,7 +250,7 @@ bool Core::onPress(int b, double now) {
     pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
     pHoldAct_ = m->act[T_HOLD]; pHoldCombo_ = m->key[T_HOLD]; pDrag_ = m->drag;
     if (actTakesText(pHoldAct_)) pHoldText_ = m->txt[T_HOLD]; else pHoldText_.clear();
-    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0;
+    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0 || actRepeats(m->act[T_HOLD]);
     pPrecision_ = false; holdRepNext_ = 0;
     h_.seen();
     kick_ = true;
@@ -282,6 +283,7 @@ bool Core::onRelease(int b, double now) {
     }
     downMask_ &= ~(1u << b);
     if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
+    if (b == capBtn_) { capBtn_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
     if (swallowUp_ & (1u << b)) { swallowUp_ &= ~(1u << b); return true; }
     if (pBtn_ != b) return false;
     pBtn_ = 0;
@@ -349,6 +351,10 @@ bool Core::onRelease(int b, double now) {
 }
 
 void Core::onMotion(int& dx, int& dy, double now) {
+    if (capBtn_ && capMoved_ >= 0) {                          // a captured press that travels is Click and Drag
+        capMoved_ += iabs(dx) + iabs(dy);
+        if (capMoved_ >= kCapDragPx) { capMoved_ = -1; h_.captured(capCode_ | kCapDrag); }
+    }
     if (pBtn_) {                                              // a managed button is held
         if (pPrecision_) {                                    // Precision: a smaller delta, the remainder kept
             double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
@@ -404,6 +410,17 @@ void Core::onMotion(int& dx, int& dy, double now) {
             break;
         }
         case 4: if (first) fire(20, 0, {}); break;            // Task View / overview
+        case 15: {                                            // Workspaces & Overview
+            dragAccX_ += inv * dx; dragAccY_ += inv * dy;
+            const int dp = (int)(kDeskPx * deskMul());
+            if (dragAccX_ >= dp) { dragAccX_ = 0; dragAccY_ = 0; fire(22, 0, {}); }   // push right: the workspace to the left
+            else if (dragAccX_ <= -dp) { dragAccX_ = 0; dragAccY_ = 0; fire(23, 0, {}); }
+            else if (!gestFired_ && std::abs(dragAccY_) >= dp * 0.6 && std::abs(dragAccY_) > 2 * std::abs(dragAccX_)) {
+                fire(dragAccY_ < 0 ? 20 : 21, 0, {});           // up: overview · down: show desktop
+                gestFired_ = true; dragAccY_ = 0;
+            }
+            break;
+        }
         case 5: {                                             // navigate back / forward
             dragAccX_ += inv * dx;
             const int np = (int)(kNavPx * deskMul());
@@ -472,6 +489,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
     if (!delta) return;
     moveSinceNotch_ = 0.0;
     const Config& c = s_;
+    if (capBtn_) { if (!capWheeled_) { capWheeled_ = true; h_.captured(capCode_ | kCapScroll); } return; }   // Click and Scroll
     if (capture_ && horiz) { h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
     const int mods = h_.mods();
     const bool ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
@@ -713,10 +731,10 @@ double Core::tick(double now, double dtMs) {
     }
     if (!scrollBusy && !autoOn_ && (accV_ != 0.0 || accH_ != 0.0)) {
         // The glide ended: pay out what rounding held back (whole-notch apps get the
-        // nearest notch), so N notches always add up to exactly N steps.
+        // nearest notch), so N notches always add up to exactly N steps. Half a notch counts even when float dust leaves it at 59.99999.
         if (whole) {
-            if (std::fabs(accV_) >= 60.0) wheelOut(false, accV_ > 0 ? 120 : -120);
-            if (std::fabs(accH_) >= 60.0) wheelOut(true,  accH_ > 0 ? 120 : -120);
+            if (std::fabs(accV_) >= 60.0 - 1e-6) wheelOut(false, accV_ > 0 ? 120 : -120);
+            if (std::fabs(accH_) >= 60.0 - 1e-6) wheelOut(true,  accH_ > 0 ? 120 : -120);
         } else {
             wheelOut(false, (int)std::lround(accV_));
             wheelOut(true,  (int)std::lround(accH_));

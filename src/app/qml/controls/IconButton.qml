@@ -12,6 +12,7 @@ Rectangle {
     color: hover.hovered ? Theme.text2 : Theme.selected
     Accessible.name: tip
     Accessible.role: Accessible.Button
+    Accessible.onPressAction: root.clicked()
     Text {
         anchors.centerIn: parent
         visible: root.icon === ""
@@ -26,6 +27,6 @@ Rectangle {
         sourceSize: Qt.size(12 * Screen.devicePixelRatio, 12 * Screen.devicePixelRatio)
         source: root.icon !== "" ? Theme.icon(root.icon, hover.hovered ? Theme.window : Theme.text) : ""
     }
-    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+    HoverHandler { id: hover }
     TapHandler { onTapped: root.clicked() }
 }

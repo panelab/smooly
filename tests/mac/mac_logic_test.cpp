@@ -176,6 +176,27 @@ int main() {
         CHECK(gestSlot(g, 30, -30) == T_GUR && gestSlot(g, 30, 30) == T_GR && gestSlot(g, -2, -40) == T_GU && gestSlot(g, -40, 1) == T_GL, "gesture slots");
     }
 
+    {   // Trackpad: direction, speed with carried fractions, sideways.
+        CHECK(!trackpadFlip(0, true) && !trackpadFlip(0, false), "leave as is never flips");
+        CHECK(trackpadFlip(1, false) && !trackpadFlip(1, true), "natural flips only a traditional system");
+        CHECK(trackpadFlip(2, true) && !trackpadFlip(2, false), "traditional flips only a natural system");
+        TrackpadShaper sh;
+        TrackpadIn in; in.fy = 1.5; in.ly = 1; in.py = 7;
+        TrackpadOut o = sh.apply(in, true, 1.0, false);
+        CHECK(o.fy == -1.5 && o.ly == -1 && o.py == -7 && o.px == 0, "flip at 1x is exact");
+        long sum = 0;
+        TrackpadIn one; one.py = 1;
+        for (int i = 0; i < 10; i++) sum += sh.apply(one, false, 1.5, false).py;
+        CHECK(sum == 15, "1.5x over ten 1-point events adds up to 15 (got %ld)", sum);
+        sh.reset(); sum = 0;
+        TrackpadIn neg; neg.py = -3;
+        for (int i = 0; i < 4; i++) sum += sh.apply(neg, false, 0.5, false).py;
+        CHECK(sum == -6, "0.5x of -12 is -6 (got %ld)", sum);
+        TrackpadIn v; v.fy = 2; v.py = 10;
+        o = sh.apply(v, false, 1.0, true);
+        CHECK(o.fy == 0 && o.py == 0 && o.fx == 2 && o.px == 10, "sideways moves vertical onto the horizontal axis");
+    }
+
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

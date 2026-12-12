@@ -61,11 +61,13 @@ int main() {
     // ---- first run seeds the default buttons
     LoadConfig();
     CHECK(g_firstRun);
-    CHECK(g_maps.size() == 2 && g_maps[0].button == 4 && g_maps[1].button == 5 && g_maps[1].scroll == 2);
+    CHECK(g_maps.size() == 3 && g_maps[0].button == 3 && g_maps[0].drag == 7 && g_maps[0].act[T_GU] == 20
+          && g_maps[1].button == 4 && g_maps[2].button == 5 && g_maps[2].scroll == 2);
     CHECK(g_profiles.size() == 1);
 
     // ---- round trip of every kind of field
     g_cfg.smoothness = 5; g_cfg.speedPx = 333; g_cfg.reverse = 1; g_cfg.modAlt = 4;
+    g_cfg.tpDir = 2; g_cfg.tpSpeed = 175; g_cfg.tpMods = 0;
     g_cfg.theme = L"macOS Dark"; g_cfg.exclude = { L"valorant.exe", L"class:SunAwtFrame" };
     g_cfg.exclMode = { 0, kExclWholeNotch }; g_cfg.exclProf = { 0, 0 };
     BtnMap m; m.button = 3; m.mods = 1; m.name = L"Wheel"; m.act[T_CLICK] = ACT_SHORTCUT; m.key[T_CLICK] = (1 << 8) | 'T';
@@ -76,10 +78,12 @@ int main() {
     LoadConfig();
     CHECK(g_cfg.smoothness == 5 && g_cfg.speedPx == 333 && g_cfg.reverse == 1 && g_cfg.modAlt == 4);
     CHECK(g_cfg.theme == L"macOS Dark");
+    CHECK(g_cfg.tpDir == 2 && g_cfg.tpSpeed == 175 && g_cfg.tpMods == 0);   // trackpad settings
     CHECK(g_cfg.exclude.size() == 2 && g_cfg.exclMode[1] == kExclWholeNotch);
-    CHECK(g_maps.size() == 3);
-    if (g_maps.size() == 3) {
-        const BtnMap& r = g_maps[2];
+    CHECK(g_maps.size() == 4);
+    if (g_maps.size() == 4) {
+        CHECK(g_maps[0].act[T_GL] == 23 && g_maps[0].act[T_GR] == 22);   // default gestures survive a round trip
+        const BtnMap& r = g_maps[3];
         CHECK(r.button == 3 && r.mods == 1 && r.name == L"Wheel");
         CHECK(r.act[T_CLICK] == ACT_SHORTCUT && r.key[T_CLICK] == ((1 << 8) | 'T'));
         CHECK(r.act[T_SH0 + 3] == 4 && r.txt[T_HOLD] == L"hello" && r.drag == 7 && r.rep == 1);

@@ -36,7 +36,7 @@ class ButtonsModel : public QAbstractListModel {
     Q_PROPERTY(int buttonCount READ buttonCount NOTIFY structureChanged)
 public:
     enum Roles { KindRole = Qt::UserRole + 1, MapRole, SlotRole, TitleRole, ValueRole, ValueTextRole,
-                 ListRole, DetailRole, NeedsKeyRole, NeedsTextRole, TextRole, FirstRole, LastRole };
+                 ListRole, DetailRole, NeedsKeyRole, NeedsTextRole, TextRole, FirstRole, LastRole, RepeatRole };
     explicit ButtonsModel(Backend* b);
     int rowCount(const QModelIndex& = {}) const override { return (int)rows_.size(); }
     QVariant data(const QModelIndex& idx, int role) const override;
@@ -57,7 +57,7 @@ public:
     Q_INVOKABLE void restoreDefaults();
 
     void rebuild();
-    void addCaptured(int code);                                 // button | mods<<4 | with<<8
+    Q_INVOKABLE void addCaptured(int code);                     // button | mods<<4 | with<<8
 signals:
     void structureChanged();
     void message(const QString& text);
@@ -67,6 +67,12 @@ private:
     Backend* b_;
     void applyRows(std::vector<Row> rows, int mapShift);
     void changedRow(int map, int slot);
+    // The gesture being performed in the "+" field: the press, how many clicks so far, and
+    // whether it is still down. Clicks wait out the double-click window; a long press is
+    // Press and Hold; travel or the wheel while down is Click and Drag / Click and Scroll.
+    int capCode_ = 0, capClicks_ = 0; bool capDown_ = false;
+    QTimer capClickTimer_, capHoldTimer_;
+    void capCommit(int code, int slot);
 };
 
 class AppsModel : public QAbstractListModel {
@@ -101,6 +107,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString cursorTheme READ cursorTheme WRITE setCursorTheme NOTIFY cursorThemeChanged)
     Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
+    // Height of the macOS title bar the toolbar is drawn under (0 where there is a separate one).
+    Q_PROPERTY(int titleBarInset READ titleBarInset NOTIFY titleBarInsetChanged)
     Q_PROPERTY(int lastSeen READ lastSeen NOTIFY seen)
     Q_PROPERTY(QObject* buttons READ buttons CONSTANT)
     Q_PROPERTY(QObject* apps READ apps CONSTANT)
@@ -125,14 +133,21 @@ public:
     int activeProfile() const;
     QString cursorTheme() const;
     void setCursorTheme(const QString& t);
-    QString frontApp() const { return frontApp_; }
+    QString frontApp() const { return frontApp_; }            // the key Apps rules match
+    QString frontAppName() const { return frontAppName_; }    // what the tray menu shows
     bool capturing() const { return capturing_; }
     void setCapturing(bool on);
     int lastSeen() const { return lastSeen_; }
+    int titleBarInset() const { return titleBarInset_; }
+    void setTitleBarInset(int px) { if (px != titleBarInset_) { titleBarInset_ = px; emit titleBarInsetChanged(); } }
     QObject* buttons() const { return buttons_; }
     QObject* apps() const { return apps_; }
 
     Q_INVOKABLE QStringList choices(const QString& key) const;
+    QString actionLabel(int action) const;   // a kButtonActions entry, in this platform's words
+    QString scrollLabel(int action) const;   // kScrollActions
+    QString dragLabel(int action) const;     // kDragActions
+    QString platformWords(const QString& s) const;
     Q_INVOKABLE QStringList cursorThemes() const;
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;
@@ -165,6 +180,7 @@ signals:
     void cursorThemeChanged();
     void frontAppChanged();
     void capturingChanged();
+    void titleBarInsetChanged();
     void seen();
     void notify(const QString& text);                          // the tray shows it
     void showSettingsRequested();
@@ -178,9 +194,10 @@ private:
     ButtonsModel* buttons_ = nullptr;
     AppsModel* apps_ = nullptr;
     QVariantMap caps_;
-    QString engineError_, frontApp_;
+    QString engineError_, frontApp_, frontAppName_;
     bool capturing_ = false;
     int lastSeen_ = 0;
+    int titleBarInset_ = 0;
     QTimer saveTimer_;
     std::wstring suggestPattern_; int suggestMode_ = 0;
     void saveNow();

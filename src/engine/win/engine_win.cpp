@@ -140,7 +140,7 @@ static std::atomic<bool> g_actReady{false};
 static std::atomic<int>      g_pBtn{0};        // button code of the active press (0 = none)
 static std::atomic<LONGLONG> g_pDownAt{0};
 static std::atomic<bool>     g_pHoldFired{false};
-static std::atomic<bool>     g_pPressFired{false};  // click already fired on the press (smooly rule, see WM_*BUTTONDOWN)
+static std::atomic<bool>     g_pPressFired{false};  // click already fired on the press (see WM_*BUTTONDOWN)
 static std::atomic<bool>     g_pScrolled{false};
 static std::atomic<int>      g_pHoldAction{0}; // hold action of the active press
 static std::atomic<int>      g_pHoldCombo{0};  // hold key-combo (if hold action = shortcut)
@@ -153,13 +153,13 @@ static std::atomic<int>      g_pendAction{0};  // deferred single-click action
 static std::atomic<int>      g_pendCombo{0};
 static std::wstring          g_pendText;       // deferred single-click text (guarded)
 static std::atomic<LONGLONG> g_pendDeadline{0};
-static std::atomic<int>      g_dragCmd{0};     // 1 desktop-left · 2 desktop-right · 3 Task View · 4 Back · 5 Forward
+static std::atomic<int>      g_dragCmd{0};     // 1 desktop-left · 2 desktop-right · 3 Task View · 4 Back · 5 Forward · 6 Show desktop
 static std::atomic<bool>     g_grabWant{false};    // hook: a Grab (hand-pan) drag is active
 static std::atomic<bool>     g_grabApplied{false}; // anim: the hand cursor is currently installed
 static void ApplyGrabCursor();     // install a Figma-style grab hand as every cursor (anim thread)
 static void ReleaseGrabCursor();   // restore the theme cursors when the grab ends
 static int      g_lastClickBtn = 0; static LONGLONG g_lastClickAt = 0;   // click cycle (hook only)
-static int      g_clickLevel   = 0;                 // smooly click level: 1 single, 2 double, 3 triple (hook only)
+static int      g_clickLevel   = 0;                 // click level: 1 single, 2 double, 3 triple (hook only)
 static LONG     g_dragLastX = 0, g_dragLastY = 0; static int g_dragTotal = 0, g_dragAccX = 0;  // drag (hook only)
 static LONGLONG g_dragLastT = 0; static double g_dragVX = 0, g_dragVY = 0;  // drag velocity for inertia (hook only, units/ms)
 static LONG     g_gestDx = 0, g_gestDy = 0;         // gesture net displacement while a Gesture button is held (hook only)
@@ -376,6 +376,48 @@ static void SyncStartup() {
     }
     SetStartup(true);
 }
+
+// ---- precision touchpad direction --------------------------------------------------
+// Windows doesn't route precision-touchpad scrolling through the wheel hook (modern apps
+// get it as DirectManipulation), so smooly can't reshape it. It sets Windows' own
+// "Scrolling direction" instead, through SPI_GET/SETTOUCHPADPARAMETERS (Windows 11 22H2
+// and later). Declared here so it builds with any SDK; layout per TOUCHPAD_PARAMETERS v1.
+namespace tp {
+struct Params {
+    UINT versionNumber;
+    UINT maxSupportedContacts;
+    INT  legacyTouchpadFeatures;
+    BOOL touchpadPresent : 1, legacyTouchpadPresent : 1, externalMousePresent : 1, touchpadEnabled : 1,
+         touchpadActive : 1, feedbackSupported : 1, clickForceSupported : 1, reserved1 : 25;
+    BOOL allowActiveWhenMousePresent : 1, feedbackEnabled : 1, tapEnabled : 1, tapAndDragEnabled : 1,
+         twoFingerTapEnabled : 1, rightClickZoneEnabled : 1, mouseAccelSettingHonored : 1, panEnabled : 1,
+         zoomEnabled : 1, scrollDirectionReversed : 1, reserved2 : 22;
+    INT  sensitivityLevel;
+    UINT cursorSpeed, feedbackIntensity, clickForceSensitivity, rightClickZoneWidth, rightClickZoneHeight;
+};
+static_assert(sizeof(Params) == 44, "TOUCHPAD_PARAMETERS v1 is 44 bytes");
+const UINT kGet = 0x00AE, kSet = 0x00AF;   // SPI_GETTOUCHPADPARAMETERS / SPI_SETTOUCHPADPARAMETERS
+
+static bool read(Params* p) {
+    ZeroMemory(p, sizeof *p);
+    p->versionNumber = 1;
+    return SystemParametersInfoW(kGet, sizeof *p, p, 0) && p->touchpadPresent;
+}
+// Is there a precision touchpad whose direction smooly can set?
+static bool available() { Params p; return read(&p); }
+// tpDir: 0 leave alone, 1 natural (content follows the fingers), 2 traditional.
+// Windows' default, "Down motion scrolls up", is natural; scrollDirectionReversed is the
+// other choice ("Down motion scrolls down").
+static void apply(int tpDir) {
+    if (tpDir == 0) return;
+    Params p;
+    if (!read(&p)) return;
+    const BOOL reversed = tpDir == 2;
+    if (p.scrollDirectionReversed == reversed) return;
+    p.scrollDirectionReversed = reversed;
+    SystemParametersInfoW(kSet, sizeof p, &p, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+}
+} // namespace tp
 
 static void ApplyPointerSpeed(int speed) {   // 1..20, the OS pointer sensitivity
     if (speed < 1) speed = 1; else if (speed > 20) speed = 20;
@@ -1164,7 +1206,27 @@ static void noteSeen(int code) {
 // settings window's capture box. Hook thread only.
 //   returns -1 = not handled here · 0 = pass the event on · 1 = swallow it
 static unsigned g_capUp = 0;           // bit b: button b's press was captured, swallow its release
+static int  g_capBtn = 0, g_capCode = 0, g_capMoved = 0;   // the captured press, watched for drag / wheel / release
+static bool g_capWheeled = false;
+static POINT g_capPt = {};
 static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp) {
+    if (g_capBtn) {
+        if (wParam == WM_MOUSEMOVE) {             // travels far enough: Click and Drag (the pointer still moves)
+            if (g_capMoved >= 0 && std::abs(ms->pt.x - g_capPt.x) + std::abs(ms->pt.y - g_capPt.y) >= kCapDragPx) {
+                g_capMoved = -1; PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapDrag), 0);
+            }
+            return -1;
+        }
+        if (wParam == WM_MOUSEWHEEL) {            // the wheel turned: Click and Scroll
+            if (!g_capWheeled) { g_capWheeled = true; PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapScroll), 0); }
+            return 1;
+        }
+        if (isUp && btn == g_capBtn) {
+            g_capBtn = 0; g_capUp &= ~(1u << btn);
+            PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapUp), 0);
+            return 1;
+        }
+    }
     if (isUp && btn && (g_capUp & (1u << btn))) { g_capUp &= ~(1u << btn); return 1; }
     if (!g_capture.load() || !g_wnd) return -1;
     if (wParam == WM_MOUSEHWHEEL) {
@@ -1193,7 +1255,8 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
         return 0;
     }
     g_capUp |= 1u << btn;
-    PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(btn | (mods << 4) | (with << 8)), 0);
+    g_capBtn = btn; g_capCode = btn | (mods << 4) | (with << 8); g_capMoved = 0; g_capWheeled = false; g_capPt = ms->pt;
+    PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)g_capCode, 0);
     return 1;
 }
 static void trailPush(LONG x, LONG y) {
@@ -1336,7 +1399,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (isDown) noteSeen(btn | (modMask() << 4));
     // Capture mode first: it has to see presses even while smooly is paused or the
     // button is remapped, like the old capture box did.
-    if (isDown || isUp || wParam == WM_MOUSEHWHEEL) {
+    if (isDown || isUp || wParam == WM_MOUSEHWHEEL || (g_capBtn && (wParam == WM_MOUSEMOVE || wParam == WM_MOUSEWHEEL))) {
         int c = captureHook(wParam, ms, btn, isDown, isUp);
         if (c == 1) return 1;
         if (c == 0) return PASS;
@@ -1461,6 +1524,15 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         else if (g_dragAccX <= -np) { g_dragCmd.store(4); g_dragAccX = 0; wakeAnim(); }  // left -> back
                     }
                     else if (da == 4 && first) { g_dragCmd.store(3); wakeAnim(); }     // Task View
+                    else if (da == 15) {           // Desktops & Task View
+                        g_dragAccX += inv * dx; g_dragAccY += inv * dy;
+                        const int dp = (int)(kDeskPx * deskMul());
+                        if (g_dragAccX >= dp) { g_dragCmd.store(1); g_dragAccX = 0; g_dragAccY = 0; wakeAnim(); }        // push right: desktop to the left
+                        else if (g_dragAccX <= -dp) { g_dragCmd.store(2); g_dragAccX = 0; g_dragAccY = 0; wakeAnim(); }
+                        else if (!g_gestFired && std::abs(g_dragAccY) >= dp * 0.6 && std::abs(g_dragAccY) > 2 * std::abs(g_dragAccX)) {
+                            g_dragCmd.store(g_dragAccY < 0 ? 3 : 6); g_gestFired = true; g_dragAccY = 0; wakeAnim();   // up: Task View · down: Show desktop
+                        }
+                    }
                     else if (da == 13) {           // Rotate: sideways travel turns a two-finger touch
                         if (first) { g_rotCX.store(g_pressX); g_rotCY.store(g_pressY); }
                         int q = (int)std::lround(inv * dx * kRotateDegPerPx * 100.0);
@@ -1560,7 +1632,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_pHoldFired.store(false); g_pScrolled.store(false); g_pDragged.store(false); g_pPressFired.store(false);
                 g_pHoldAction.store(m->act[T_HOLD]); g_pHoldCombo.store(m->key[T_HOLD]); g_pDragAction.store(m->drag);
                 g_pHoldText = m->txt[T_HOLD];
-                g_pHoldMs.store(holdMsFor(m)); g_pHoldRep.store(m->rep != 0);
+                g_pHoldMs.store(holdMsFor(m)); g_pHoldRep.store(m->rep != 0 || actRepeats(m->act[T_HOLD]));
                 managed = true;
                 // Fire a click as early as possible:
                 //   · a higher click level exists  -> must wait out the double-click window
@@ -2445,6 +2517,7 @@ static void AnimationLoop() {
             else if (dc == 3) PerformKeyCombo((8 << 8) | VK_TAB);     // Task View
             else if (dc == 4) PerformButtonAction(4);                // Back
             else if (dc == 5) PerformButtonAction(5);                // Forward
+            else if (dc == 6) PerformButtonAction(21);               // Show desktop
         }
         if (ULONGLONG cd = g_copyDeadline.load())                       // C + drag-select = auto-copy (deferred)
             if (GetTickCount64() >= cd) { g_copyDeadline.store(0); PerformButtonAction(2); }
@@ -2674,8 +2747,7 @@ static void AnimationLoop() {
 
         // Pace to an *absolute* frame deadline so events go out evenly spaced —
         // sleeping a fixed amount after variable work makes the period drift.
-        // Pace to the refresh rate of the screen the cursor is on (it drives its
-        // animation from the display link for the same reason): a fixed 120 Hz beats
+        // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
         // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
         // just makes the app repaint twice per frame for nothing.
         if (nextDue == 0) frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor());
@@ -3386,6 +3458,7 @@ static void OnSettingsChanged() {
     if (cur.logi != was.logi || cur.smartShift != was.smartShift || has9 != g_appliedHas9) logi::Apply();
     g_appliedHas9 = has9;
     if (cur.startup != was.startup) SetStartup(cur.startup != 0);
+    if (cur.tpDir != was.tpDir) tp::apply(cur.tpDir);
     const bool apps = cur.exclude != was.exclude || cur.exclMode != was.exclMode
                    || cur.exclProf != was.exclProf || cur.onlyListed != was.onlyListed;
     g_applied = cur;
@@ -3645,6 +3718,7 @@ public:
         }
         if (startup) SyncStartup();            // keep the registry pointing at a copy that exists
         RestoreCursors();                      // clear any leftover big cursor from a prior hard-kill
+        { int d; { std::lock_guard<std::mutex> lock(g_mutex); d = g_cfg.tpDir; } tp::apply(d); }
         ReapplyTheme();                        // re-assert theme + size (also fixes paths if the exe moved)
         ApplyPointerAll();
 
@@ -3717,11 +3791,14 @@ public:
         g_ev = smooly::EngineEvents();
     }
 
+    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP }; }   // macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
         c.touchRotate = c.windowRules = c.deviceRules = c.autoUpdate = c.wholeNotch = true;
         c.appRuleHint = L"program.exe";
+        c.trackpadDir = tp::available();   // a precision touchpad on Windows 11 22H2+
+        c.trackpadHint = L"Touchpad speed and gestures are in Settings › Bluetooth & devices › Touchpad.";
         return c;
     }
     std::wstring platformName() const override { return L"Windows"; }

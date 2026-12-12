@@ -17,11 +17,17 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFontDatabase>
 #include <QImage>
 #include <QTimer>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 #ifdef Q_OS_LINUX
 namespace smooly { void migrateLegacyLinuxConfig(); }   // src/engine/linux: imports the old smooly-linux config.toml once
 #endif
@@ -39,6 +45,36 @@ static bool forwardToRunning(const QString& cmd) {
     s.write(cmd.toUtf8() + '\n');
     s.waitForBytesWritten(300);
     return true;
+}
+
+// The window's font, set once before the first window is built (a tray-only session never
+// pays for it). Each platform gets its own UI face: the system font on macOS, Segoe UI
+// (Variable on Windows 11) on Windows, and the bundled Inter on Linux, where the default is
+// often DejaVu Sans. SMOOLY_FONT=<family> overrides it.
+static void applyUiFont() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    QFont f = QApplication::font();
+    QString family = qEnvironmentVariable("SMOOLY_FONT");
+#if defined(Q_OS_MACOS)
+    if (family.isEmpty()) f = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+#elif defined(Q_OS_WIN)
+    if (family.isEmpty())
+        family = QFontDatabase::hasFamily(QStringLiteral("Segoe UI Variable Text")) ? QStringLiteral("Segoe UI Variable Text")
+                                                                                    : QStringLiteral("Segoe UI");
+#else
+    if (family.isEmpty()) {
+        QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/Inter-Regular.ttf"));
+        if (QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/Inter-SemiBold.ttf")) >= 0) family = QStringLiteral("Inter");
+    }
+#endif
+    if (!family.isEmpty()) f.setFamilies({family});
+    f.setPixelSize(13);
+    QApplication::setFont(f);
+    // Text drawn by the platform's rasteriser (hinted, like every other app) rather than
+    // Qt Quick's distance fields, which look soft at 11-13 px.
+    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 }
 
 class App : public QObject {
@@ -66,6 +102,7 @@ public:
     void showWindow() {
         unload_.stop();
         if (!qml_) {
+            applyUiFont();
             qml_ = new QQmlApplicationEngine(this);
             qml_->addImageProvider(QStringLiteral("icon"), new IconProvider);
             qml_->rootContext()->setContextProperty(QStringLiteral("App"), b_);
@@ -74,6 +111,23 @@ public:
             if (qml_->rootObjects().isEmpty()) return;
             win_ = qobject_cast<QQuickWindow*>(qml_->rootObjects().first());
             if (win_) {
+#if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+                // One band, the modern macOS way: the toolbar runs up under the traffic lights.
+                win_->setFlags(win_->flags() | Qt::ExpandedClientAreaHint | Qt::NoTitleBarBackgroundHint);
+                auto inset = [this] { if (win_) b_->setTitleBarInset(win_->safeAreaMargins().top()); };
+                connect(win_, &QWindow::safeAreaMarginsChanged, this, inset);
+                inset();
+#endif
+#ifdef Q_OS_WIN
+                // Title bar follows the app's light / dark look (Windows 10 2004+ and 11).
+                auto frame = [this] {
+                    if (!win_) return;
+                    BOOL on = b_->dark() ? TRUE : FALSE;
+                    DwmSetWindowAttribute(reinterpret_cast<HWND>(win_->winId()), 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &on, sizeof on);
+                };
+                connect(b_, &Backend::darkChanged, win_, frame);
+                frame();
+#endif
                 connect(win_, &QQuickWindow::visibleChanged, this, [this](bool v) {
                     if (!v) { b_->setCapturing(false); b_->setWindowInFront(false); if (tray_) unload_.start(); }
                 });
@@ -91,8 +145,19 @@ public:
 
 private:
     void shot(const QString& dir, int page) {
-        if (page == 6 && qEnvironmentVariableIsSet("SMOOLY_BENCH")) { bench(dir); return; }
-        if (page >= 6) {
+        const int n = win_->property("pages").toList().size();   // 5 on macOS (no Pointer page), else 6
+        if (page == n) {                       // one more: the shared pop-up menu, open
+            win_->setProperty("page", 2);
+            QMetaObject::invokeMethod(win_, "shotMenu");
+            QTimer::singleShot(300, this, [this, dir, page] {
+                win_->grabWindow().save(dir + QStringLiteral("/menu.png"));
+                QMetaObject::invokeMethod(win_, "shotMenuClose");
+                QTimer::singleShot(500, this, [this, dir, page] { shot(dir, page + 1); });   // past the close fade
+            });
+            return;
+        }
+        if (page == n + 1 && qEnvironmentVariableIsSet("SMOOLY_BENCH")) { bench(dir); return; }
+        if (page > n) {
             qInfo("frames swapped while idle for 2 s: measuring...");
             auto* n = new int(0);
             auto c = connect(win_, &QQuickWindow::frameSwapped, this, [n] { ++*n; });
@@ -227,7 +292,7 @@ private:
         enabled_->setChecked(on);
         QString fa = b_->frontApp();
         ignore_->setVisible(!fa.isEmpty());
-        ignore_->setText(QStringLiteral("Ignore %1").arg(fa));
+        ignore_->setText(QStringLiteral("Ignore %1").arg(b_->frontAppName()));
         QString tip = QStringLiteral("smooly");
         if (!on) tip += QStringLiteral(" (paused)");
         else if (b_->activeProfile() > 0) tip += QStringLiteral(": ") + b_->profiles().value(b_->activeProfile()) + QStringLiteral(" profile");
@@ -261,6 +326,13 @@ int main(int argc, char* argv[]) {
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication app(argc, argv);
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg")));
+#if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // A forced theme (SMOOLY_THEME) also sets the window's appearance, so the title bar
+    // and traffic lights match the app instead of the system.
+    const QByteArray theme = qgetenv("SMOOLY_THEME");
+    if (theme == "dark" || theme == "light")
+        QGuiApplication::styleHints()->setColorScheme(theme == "dark" ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+#endif
 
     QCommandLineParser p;
     p.addHelpOption(); p.addVersionOption();

@@ -23,7 +23,8 @@ static const Field kFields[] = {
     { "glide", &Config::glide, 40, 250 },         { "accelAmt", &Config::accelAmt, 0, 40 },
     { "accelRamp", &Config::accelRamp, 2, 12 },   { "turbo", &Config::turbo, 15, 80 },
     { "precise", &Config::precise, 10, 80 },      { "reverse", &Config::reverse, 0, 1 },
-    { "reverseH", &Config::reverseH, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
+    { "reverseH", &Config::reverseH, 0, 1 },      { "tpDir", &Config::tpDir, 0, 2 },
+    { "tpSpeed", &Config::tpSpeed, 25, 300 },     { "tpMods", &Config::tpMods, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
     { "horizontal", &Config::horizontal, 0, 1 },  { "shiftHoriz", &Config::shiftHoriz, 0, 2 },
     { "hspeed", &Config::hspeed, 0, 3 },          { "modCtrl", &Config::modCtrl, 0, kNumModActions - 1 },
     { "modAlt", &Config::modAlt, 0, kNumModActions - 1 }, { "gestures", &Config::gestures, 0, 1 },
@@ -89,6 +90,8 @@ Backend::Backend(QObject* parent) : QObject(parent) {
         { "shake", c.shake }, { "logitech", c.logitech }, { "touchRotate", c.touchRotate },
         { "windowRules", c.windowRules }, { "deviceRules", c.deviceRules }, { "autoUpdate", c.autoUpdate },
         { "wholeNotch", c.wholeNotch }, { "appRuleHint", W(c.appRuleHint) },
+        { "trackpadDir", c.trackpadDir }, { "trackpadSpeed", c.trackpadSpeed }, { "trackpadMods", c.trackpadMods },
+        { "trackpadHint", W(c.trackpadHint) },
     };
     // Edits coalesce: a slider drag writes g_cfg every step (the engine sees it live), but
     // the file is written once, 400 ms after the last change, off the GUI thread.
@@ -118,8 +121,8 @@ bool Backend::startEngine() {
     ev.captured = [this, post](int code) { post([this, code] { buttons_->addCaptured(code); }); };
     ev.seen = [this, post] { post([this] { lastSeen_++; emit seen(); }); };
     ev.frontApp = [this, post](const std::wstring& a) {
-        QString s = W(a);
-        post([this, s] { if (s != frontApp_) { frontApp_ = s; emit frontAppChanged(); } });
+        QString s = W(a), n = W(engine_->frontAppName());
+        post([this, s, n] { if (s != frontApp_) { frontApp_ = s; frontAppName_ = n; emit frontAppChanged(); } });
     };
     ev.settingsChangedByEngine = [this, post] { post([this] { onEngineSettingsChanged(); }); };
     ev.profileChanged = [this, post] { post([this] { onEngineSettingsChanged(); }); };
@@ -188,6 +191,7 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "shiftHoriz") return list(kShiftModes);
     if (key == "hspeed") return list(kHSpeedNames);
     if (key == "modCtrl" || key == "modAlt") return list(kModActions);
+    if (key == "tpDir") return list(kTpDirNames);
     if (key == "shakeSens") return list(kShakeSensNames);
     if (key == "shakeSize") return list(kShakeSizeNames);
     if (key == "size") return list(kSizeNames);
@@ -205,15 +209,61 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "altDrag") return list(kAltDragNames);
     if (key == "smartShift") return list(kSmartShiftNames);
     if (key == "buttonActions") {
-        QStringList l; for (int i = 0; i < kNumButtonActions; i++) l << QString::fromWCharArray(kButtonActions[i]);
-        if (isMac()) { l[39] = QStringLiteral("Close window"); l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("Spotlight"); l[20] = QStringLiteral("Mission Control"); l[13] = QStringLiteral("Hold Command"); }
-        else if (platform() == "Linux") { l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("App launcher"); l[20] = QStringLiteral("Overview"); l[13] = QStringLiteral("Hold Super"); }
+        // Index = action id. An action this platform can't do is an empty entry, which the
+        // menu hides (the ids of everything after it stay put).
+        QStringList l; for (int i = 0; i < kNumButtonActions; i++) l << actionLabel(i);
+        for (int a : engine_->unavailableActions()) if (a >= 0 && a < l.size()) l[a] = QString();
         return l;
     }
-    if (key == "scrollActions") return list(kScrollActions);
-    if (key == "dragActions") return list(kDragActions);
+    if (key == "scrollActions") {
+        QStringList l; for (int i = 0; i < kNumScrollActions; i++) l << scrollLabel(i);
+        for (int a : engine_->unavailableScrollActions()) if (a > 0 && a < l.size()) l[a] = QString();
+        return l;
+    }
+    if (key == "dragActions") {
+        QStringList l; for (int i = 0; i < kNumDragActions; i++) l << dragLabel(i);
+        for (int a : engine_->unavailableDragActions()) if (a > 0 && a < l.size()) l[a] = QString();
+        return l;
+    }
     return {};
 }
+
+QString Backend::actionLabel(int a) const {
+    struct L { int id; const char* name; };
+    static const L mac[] = {
+        { 10, "Hold Control" }, { 12, "Hold Option" }, { 13, "Hold Command" },
+        { 20, "Mission Control" }, { 22, "Space to the left" }, { 23, "Space to the right" },
+        { 30, "Full screen on / off" }, { 31, "Screenshot (selection)" }, { 32, "Lock screen" },
+        { 41, "Emoji & Symbols" }, { 45, "Spotlight" }, { 66, "App Exposé (app windows)" }, { 67, "Look up & Quick Look" },
+    };
+    static const L linux_[] = {
+        { 12, "Hold Alt" }, { 13, "Hold Super" }, { 20, "Overview" }, { 22, "Workspace left" },
+        { 23, "Workspace right" }, { 32, "Lock screen" }, { 45, "App launcher" },
+    };
+    a = clampIdx(a, kNumButtonActions, 0);
+    const QString p = platform();
+    if (isMac()) { for (auto& e : mac) if (e.id == a) return QString::fromUtf8(e.name); }
+    else if (p == QLatin1String("Linux")) { for (auto& e : linux_) if (e.id == a) return QString::fromUtf8(e.name); }
+    return platformWords(QString::fromWCharArray(kButtonActions[a]));
+}
+
+// The few names the shared action lists borrow from Windows, in this platform's words.
+QString Backend::platformWords(const QString& s) const {
+    if (isMac()) {
+        if (s == QLatin1String("Task View")) return QStringLiteral("Mission Control");
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch Space");
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Spaces & Mission Control");
+        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+    } else if (platform() == QLatin1String("Linux")) {
+        if (s == QLatin1String("Task View")) return QStringLiteral("Overview");
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch workspace");
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Workspaces & Overview");
+        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+    }
+    return s;
+}
+QString Backend::scrollLabel(int a) const { return platformWords(QString::fromWCharArray(kScrollActions[clampIdx(a, kNumScrollActions, 0)])); }
+QString Backend::dragLabel(int a) const { return platformWords(QString::fromWCharArray(kDragActions[clampIdx(a, kNumDragActions, 0)])); }
 
 QStringList Backend::cursorThemes() const {
     QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t); return l;

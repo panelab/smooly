@@ -16,29 +16,35 @@ struct ScrollAxis {
 // then brings it to a stop below speed vs.
 struct Curve { double baseMs, a, b, vs; };
 
-// ---- scroll physics: the smooly "HybridCurve" model ------------------
+// ---- scroll physics: cruise, then drag ---------------------------------------
 // A notch first CRUISES at a constant speed (a linear "base curve"), then hands off
 // to a physical DRAG curve v'(t) = -a·v(t)^b that decays to a stop. The cruise gives
 // an immediate, controlled response; the drag tail is what makes the glide read as
 // real momentum rather than a timed animation landing on a mark.
 //
-// Constants come from ScrollConfig.swift (px/s), converted to smooly's
-// units/ms (120 wheel units = one notch, ~2 units per pixel):
-//        a_ms = a_px · 500^(b-1) / 1000        v_ms = v_px · 0.002
-// e.g. most-used pair (dragCoefficient 15, dragExponent 1.05) -> a_ms 0.0205.
-//   index: 0 Off · 1 Low · 2 Medium · 3 High · 4 Very High · 5 Buttery
-static const double kBaseMsBySmoothness[6] = { 0.0, 90.0,   140.0,  190.0,  220.0,   260.0   };
-static const double kDragExp[6]            = { 1.0, 1.05,   1.05,   1.00,   0.90,    0.70    };
-static const double kDragCoef[6]           = { 0.0, 0.0205, 0.0205, 0.0170, 0.01343, 0.00620 };
-// Speed below which the curve counts as stopped (units/ms). A sub-linear exponent
-// decays very slowly at the tail, so the gentler levels need this floor to settle.
-static const double kDragStop[6]           = { 0.0, 0.15,   0.10,   0.06,   0.06,    0.06    };
+// Each preset is two times, in ms: how long a notch cruises, and the friction time
+// constant tau of the tail. smooly's tail is plain exponential friction (b = 1,
+// v' = -v/tau, so a = 1/tau): after the cruise the speed falls by a factor e every tau
+// ms until it drops under the stop speed. Longer presets cruise longer and coast on
+// lighter friction. Units are smooly's own: 120 wheel units = one notch.
+//   index:                                     0 Off  1 Low   2 Medium 3 High  4 Very High 5 Buttery
+static const double kBaseMsBySmoothness[6] = { 0.0,   80.0,   120.0,   170.0,  210.0,      250.0  };
+static const double kTauMs[6]              = { 1.0,   45.0,   60.0,    75.0,   100.0,      140.0  };
+static const double kDragExp[6]            = { 1.0,   1.0,    1.0,     1.0,    1.0,        1.0    };
+static const double kDragCoef[6]           = { 0.0,   1.0 / kTauMs[1], 1.0 / kTauMs[2], 1.0 / kTauMs[3], 1.0 / kTauMs[4], 1.0 / kTauMs[5] };
+// Speed below which a glide counts as stopped (units/ms). Smoother presets settle later,
+// so their last pixels arrive more gently.
+static const double kDragStop[6]           = { 0.0,   0.15,   0.10,    0.06,   0.05,       0.04   };
 
 // Drag-to-scroll (pan/grab) uses the same machinery with a much heavier drag, so the
 // content stays glued to the hand instead of floating behind it.
 static const double kDragPanA  = 0.08;
 static const double kDragPanB  = 1.0;
 static const double kDragPanVs = 0.30;
+// Letting go mid-drag coasts on a far lighter drag (about a 300 ms decay, like a trackpad
+// fling); the pan's own curve would stop it within a few frames.
+static const double kInertiaA  = 1.0 / 300.0;
+static const double kInertiaVs = 0.05;
 
 // The curve for a smoothness preset (1..5), stretched by `glide` (1.0 = as tuned):
 // a longer glide cruises longer and decays more slowly, a shorter one the reverse.
@@ -107,7 +113,7 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
 // physics decide how far it coasts. Returns false when too slow to coast at all.
 inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
     if (vel > -minVel && vel < minVel) return false;
-    ax.a = kDragPanA; ax.b = kDragPanB; ax.vs = kDragPanVs;
+    ax.a = kInertiaA; ax.b = 1.0; ax.vs = kInertiaVs;
     ax.cruise = 0.0;
     double d = dragDistance(std::fabs(vel), ax.a, ax.b, ax.vs);
     if (d > cap) d = cap;

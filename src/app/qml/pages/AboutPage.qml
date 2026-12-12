@@ -14,7 +14,7 @@ Page {
     }
     Label2 { Layout.alignment: Qt.AlignHCenter; text: "smooly"; font.pixelSize: 20; font.weight: Font.DemiBold }
     Caption { Layout.alignment: Qt.AlignHCenter; text: "Version " + App.version + " for " + App.platform }
-    Caption { Layout.alignment: Qt.AlignHCenter; text: "Made by Nischal Dahal. Free and open source." }
+    Caption { Layout.alignment: Qt.AlignHCenter; text: "Made by Nischal Dahal (broisnees). Free and open source." }
     Divider { Layout.topMargin: 8 }
 
     GridLayout {
@@ -35,6 +35,11 @@ Page {
     Caption {
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignHCenter
-        text: "Icons and cursor art credited in cursors/ATTRIBUTION.txt."
+        // The bundled cursors (GPL-3.0) and fonts (OFL) require their licence notices to be reachable.
+        textFormat: Text.StyledText
+        linkColor: Theme.accent
+        text: "<a href=\"https://github.com/panelab/smooly/blob/master/cursors/ATTRIBUTION.txt\">Open-source licences</a>"
+        onLinkActivated: (link) => App.openUrl(link)
+        HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
     }
 }

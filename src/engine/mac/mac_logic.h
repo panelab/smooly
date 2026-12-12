@@ -18,7 +18,7 @@ namespace smooly { namespace mac {
 
 // Wheel units (120 = one notch, the unit physics.h works in) to pixels. The physics was
 // tuned at ~2 units per pixel (see physics.h), so a native 120-unit notch is 60 px and the
-// default Speed (150) is 75 px a notch, close to what smooly scrolls.
+// default Speed (150) is 75 px a notch.
 static const double kPxPerUnit = 0.5;
 
 // CGScrollPhase values (kCGScrollPhaseBegan / Changed / Ended); keycheck.cpp asserts them.
@@ -65,7 +65,7 @@ struct NotchOut {
         int n = (int)(acc / 120.0);
         acc -= n * 120.0;
         if (!busy) {                                        // ended between notches: round it
-            if (std::fabs(acc) >= 60.0) n += acc > 0 ? 1 : -1;
+            if (std::fabs(acc) >= 60.0 - 1e-6) n += acc > 0 ? 1 : -1;
             acc = 0.0;
         }
         return n;
@@ -98,6 +98,43 @@ inline int gestSlot(const BtnMap& m, double dx, double dy) {
     if ((oct & 1) && m.act[k8[oct]]) return k8[oct];
     if (std::fabs(dx) >= std::fabs(dy)) return dx > 0 ? T_GR : T_GL;
     return dy > 0 ? T_GD : T_GU;
+}
+
+// ---- trackpad -------------------------------------------------------------------------
+// A trackpad (or Magic Mouse) gesture is already smooth: smooly never re-times it, it only
+// reshapes each event. Direction, speed and the Ctrl / Alt + scroll actions apply per event:
+//   flip   reverse both axes (the gesture's direction differs from what the user picked)
+//   scale  speed x Turbo / Precise
+//   swap   "Scroll sideways": vertical movement goes out horizontal
+// Integer fields (lines, points) lose fractions when scaled, so the remainder carries over
+// from event to event and resets when a new gesture begins.
+struct TrackpadIn  { double fy = 0, fx = 0; long ly = 0, lx = 0, py = 0, px = 0; };
+struct TrackpadOut { double fy = 0, fx = 0; long ly = 0, lx = 0, py = 0, px = 0; };
+struct TrackpadShaper {
+    double remLy = 0, remLx = 0, remPy = 0, remPx = 0;
+    void reset() { remLy = remLx = remPy = remPx = 0; }
+    static long carry(double v, double& rem) { double t = v + rem; long n = (long)std::trunc(t); rem = t - n; return n; }
+    TrackpadOut apply(const TrackpadIn& in, bool flip, double scale, bool swap) {
+        const double s = flip ? -scale : scale;
+        double fy = in.fy * s, fx = in.fx * s;
+        double ly = in.ly * s, lx = in.lx * s, py = in.py * s, px = in.px * s;
+        if (swap) {   // up/down becomes left/right; any sideways part stays sideways
+            fx += fy; fy = 0; lx += ly; ly = 0; px += py; py = 0;
+        }
+        TrackpadOut o;
+        o.fy = fy; o.fx = fx;
+        if (scale == 1.0 && !swap) {   // exact: no rounding when only the direction changes
+            o.ly = (long)ly; o.lx = (long)lx; o.py = (long)py; o.px = (long)px;
+        } else {
+            o.ly = carry(ly, remLy); o.lx = carry(lx, remLx); o.py = carry(py, remPy); o.px = carry(px, remPx);
+        }
+        return o;
+    }
+};
+// Whether a gesture needs flipping: the user's pick against what macOS does by itself
+// (event.isDirectionInvertedFromDevice is true under the system's Natural scrolling).
+inline bool trackpadFlip(int tpDir, bool systemNatural) {
+    return (tpDir == 1 && !systemNatural) || (tpDir == 2 && systemNatural);
 }
 
 }} // namespace smooly::mac

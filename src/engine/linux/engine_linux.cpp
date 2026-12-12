@@ -70,8 +70,12 @@ public:
     bool start(const EngineEvents& ev, std::wstring* error) override;
     void stop() override;
     Capabilities caps() const override;
+    std::vector<int> unavailableActions() const override;
+    // Move / Resize window belong to the compositor (Super + drag); Rotate needs touch injection.
+    std::vector<int> unavailableDragActions() const override { return { 11, 12, 13 }; }
+    std::vector<int> unavailableScrollActions() const override { return { 11 }; }
     std::wstring platformName() const override { return L"Linux"; }
-    void settingsChanged() override { refreshSnapshot(); reapplyFront(); }
+    void settingsChanged() override { refreshSnapshot(); reapplyFront(); applyTrackpad(); }
     void setMaster(bool on) override {
         (void)on;                  // the app has already set g_cfg.enabled
         refreshSnapshot();
@@ -152,6 +156,11 @@ private:
     std::string frontCls_, frontTitle_;          // what is in front now (UTF-8)
     std::wstring lastApp_;                       // last app in front that isn't smooly
     std::string desktop_;
+    // Touchpads stay with libinput and the compositor (smooly grabs mice only), so their
+    // direction and speed are set through the desktop: Hyprland's keywords or GNOME's
+    // gsettings. What was last applied, so a settings change only touches what changed.
+    int tpDirApplied_ = 0, tpSpeedApplied_ = 100;
+    void applyTrackpad(bool force = false);
 
     // ---- pieces ----
     bool addDevice(const std::string& path);
@@ -216,6 +225,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
         return false;
     }
     running_ = true;
+    applyTrackpad(true);
     worker_ = std::thread([this] { workerLoop(); });
     frame_ = std::thread([this] { frameLoop(); });
     input_ = std::thread([this] { inputLoop(); });
@@ -259,12 +269,49 @@ void LinuxEngine::stop() {
     curDevProf_ = -1;
 }
 
+static bool gnomeDesktop() {
+    const char* d = std::getenv("XDG_CURRENT_DESKTOP");
+    return d && std::strstr(d, "GNOME");
+}
+
+// Mirrors the no-op cases in actions.cpp.
+std::vector<int> LinuxEngine::unavailableActions() const {
+    std::vector<int> v = { 40, 41, ACT_SPEEDCYCLE, ACT_AUDIOOUT, ACT_APPWINDOWS, ACT_LOOKUP };
+    if (hypr::available()) { v.push_back(29); v.push_back(46); }
+    return v;
+}
+
+void LinuxEngine::applyTrackpad(bool force) {
+    int dir, speed;
+    { std::lock_guard<std::mutex> l(g_mutex); dir = g_cfg.tpDir; speed = g_cfg.tpSpeed; }
+    const bool hypr = hypr::available();
+    if (dir != tpDirApplied_ || (force && dir != 0)) {
+        tpDirApplied_ = dir;
+        if (dir != 0) {
+            const bool natural = dir == 1;
+            if (hypr) hypr::keyword("input:touchpad:natural_scroll", natural ? "true" : "false");
+            else if (gnomeDesktop())
+                spawnDetached({ "gsettings", "set", "org.gnome.desktop.peripherals.touchpad", "natural-scroll", natural ? "true" : "false" });
+        }
+    }
+    if (hypr && (speed != tpSpeedApplied_ || (force && speed != 100))) {
+        tpSpeedApplied_ = speed;
+        char v[32]; std::snprintf(v, sizeof v, "%.2f", speed / 100.0);
+        hypr::keyword("input:touchpad:scroll_factor", v);
+    }
+}
+
 Capabilities LinuxEngine::caps() const {
     Capabilities c;
+    // Asked before start(), so detect the desktop here rather than from start()'s state.
+    const bool hypr = hypr::available();
+    c.trackpadDir = hypr || gnomeDesktop();
+    c.trackpadSpeed = hypr;
+    c.trackpadHint = L"Other touchpad settings are in your desktop's settings (Touchpad, or Input Devices on KDE).";
     c.pointerSpeed = false;      // libinput / the compositor own pointer speed
     c.pointerCurve = true;       // we own the device: the curve just scales its deltas
     c.cursorThemes = false;      // XCursor themes are the desktop's
-    c.shake = hyprland_;         // the zoom effect needs Hyprland's IPC
+    c.shake = hypr;              // the zoom effect needs Hyprland's IPC
     c.logitech = false;
     c.touchRotate = false;
     c.windowRules = true;

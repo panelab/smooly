@@ -36,7 +36,7 @@ Popup {
 
     contentItem: ColumnLayout {
         spacing: 10
-        Text { id: titleText; color: Theme.text; font.pixelSize: Theme.fontSize + 1; font.weight: Font.DemiBold }
+        Text { id: titleText; color: Theme.text; font.pixelSize: Theme.title; font.weight: Font.DemiBold }
         Caption { id: hint; Layout.fillWidth: true }
         TextField {
             id: field

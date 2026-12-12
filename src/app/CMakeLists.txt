@@ -45,10 +45,18 @@ qt_add_qml_module(smooly
     qml/pages/PointerPage.qml
     qml/pages/ScrollingPage.qml
   RESOURCES
-    icons/apps.svg icons/bug.svg icons/chevrons.svg icons/gear.svg icons/github.svg icons/globe.svg
+    icons/apps.svg icons/bug.svg icons/check.svg icons/chevrons.svg icons/gear.svg icons/github.svg icons/globe.svg
     icons/heart.svg icons/info.svg icons/mail.svg icons/more.svg icons/mouse.svg icons/plus.svg
     icons/pointer.svg icons/refresh.svg icons/scroll.svg icons/smooly.svg icons/tray.svg
+    icons/warn.svg icons/infoi.svg
 )
+
+# Linux desktops have no one UI font (and many fall back to DejaVu Sans), so smooly ships
+# Inter there. Windows uses Segoe UI and macOS the system font; they don't carry the 830 KB.
+if(UNIX AND NOT APPLE)
+  qt_add_resources(smooly fonts PREFIX /fonts BASE fonts
+    FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
+endif()
 
 target_link_libraries(smooly PRIVATE
   ${SMOOLY_ENGINE} smooly_core
@@ -56,15 +64,32 @@ target_link_libraries(smooly PRIVATE
 
 if(WIN32)
   set_target_properties(smooly PROPERTIES WIN32_EXECUTABLE TRUE)
+  target_link_libraries(smooly PRIVATE dwmapi)
   target_sources(smooly PRIVATE ${PROJECT_SOURCE_DIR}/packaging/windows/smooly.rc)
 elseif(APPLE)
+  set(SMOOLY_ICNS ${PROJECT_SOURCE_DIR}/packaging/macos/smooly.icns)
+  set_source_files_properties(${SMOOLY_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  target_sources(smooly PRIVATE ${SMOOLY_ICNS})
   set_target_properties(smooly PROPERTIES
+    MACOSX_BUNDLE_ICON_FILE smooly.icns
     MACOSX_BUNDLE TRUE
     OUTPUT_NAME smooly
     MACOSX_BUNDLE_INFO_PLIST ${PROJECT_SOURCE_DIR}/src/engine/mac/Info.plist.in
     MACOSX_BUNDLE_GUI_IDENTIFIER com.smooly.app
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+  # macOS ties the Accessibility permission to the code signature. The linker's ad-hoc
+  # signature changes with every build, so each rebuild looks like a new app and the
+  # old "allowed" switch no longer applies. Signing with a real identity (an "Apple
+  # Development" certificate is enough; see `security find-identity -v -p codesigning`)
+  # keeps the permission across rebuilds.
+  set(SMOOLY_CODESIGN_IDENTITY "" CACHE STRING "macOS: identity to sign smooly.app with after each build (empty = ad-hoc)")
+  if(SMOOLY_CODESIGN_IDENTITY)
+    add_custom_command(TARGET smooly POST_BUILD
+      COMMAND codesign --force --deep --sign "${SMOOLY_CODESIGN_IDENTITY}" "$<TARGET_BUNDLE_DIR:smooly>"
+      COMMENT "Signing smooly.app as ${SMOOLY_CODESIGN_IDENTITY}"
+      VERBATIM)
+  endif()
 endif()
 
 include(GNUInstallDirs)
