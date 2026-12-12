@@ -928,6 +928,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         }
         m_dragLastT = t;
         { std::lock_guard<std::mutex> l(g_mutex);
+          if (first) { stopAxis(m_axV); stopAxis(m_axH); }   // grabbing again catches a coast
           m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false;
           queueScroll(m_axV, uv, kInertiaCap, kDragGlideMs);
           queueScroll(m_axH, uh, kInertiaCap, kDragGlideMs); }
@@ -1383,7 +1384,8 @@ CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
         bool go;
         { std::lock_guard<std::mutex> l(g_mutex);
           go = planInertia(m_axV, m_dragVY, kInertiaCap, kInertiaMinVel);
-          go = planInertia(m_axH, m_dragVX, kInertiaCap, kInertiaMinVel) || go; }
+          go = planInertia(m_axH, m_dragVX, kInertiaCap, kInertiaMinVel) || go;
+          if (go) { m_glideWheel = true; m_glideMods = 0; } }   // a click or a modifier stops the coast, like a wheel glide
         if (go) kick();
     }
     int act[4] = {}, cmb[4] = {}; std::wstring txt[4]; int dms;

@@ -41,6 +41,10 @@ static const double kDragStop[6]           = { 0.0,   0.15,   0.10,    0.06,   0
 static const double kDragPanA  = 0.08;
 static const double kDragPanB  = 1.0;
 static const double kDragPanVs = 0.30;
+// Letting go mid-drag coasts on a far lighter drag (about a 300 ms decay, like a trackpad
+// fling); the pan's own curve would stop it within a few frames.
+static const double kInertiaA  = 1.0 / 300.0;
+static const double kInertiaVs = 0.05;
 
 // The curve for a smoothness preset (1..5), stretched by `glide` (1.0 = as tuned):
 // a longer glide cruises longer and decays more slowly, a shorter one the reverse.
@@ -109,7 +113,7 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
 // physics decide how far it coasts. Returns false when too slow to coast at all.
 inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
     if (vel > -minVel && vel < minVel) return false;
-    ax.a = kDragPanA; ax.b = kDragPanB; ax.vs = kDragPanVs;
+    ax.a = kInertiaA; ax.b = 1.0; ax.vs = kInertiaVs;
     ax.cruise = 0.0;
     double d = dragDistance(std::fabs(vel), ax.a, ax.b, ax.vs);
     if (d > cap) d = cap;
