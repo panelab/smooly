@@ -189,16 +189,20 @@ static inline bool actRepeats(int a) {
 //   0 None · 1 Horizontal scroll · 2 Zoom (Ctrl+wheel) · 3 Fast (swift) scroll · 4 Volume · 5 Switch tabs · 6 Switch desktop
 //   7 Brightness · 8 Switch apps (Alt+Tab held until the button is let go) · 9 Undo / redo · 10 per-notch actions (T_SUP / T_SDN)
 //   11 Rotate (a two-finger touch rotation, for apps that take touch gestures)
-static const wchar_t* const kScrollActions[12] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
-                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)" };
-static const int kNumScrollActions = 12;
+//   12 Pinch zoom (a trackpad pinch, eased; macOS)
+static const wchar_t* const kScrollActions[13] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
+                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)",
+                                                   L"Pinch zoom" };
+static const int kNumScrollActions = 13;
 // Action while the button is held and the mouse is dragged (Click and Drag).
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
 //   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
-static const wchar_t* const kDragActions[16] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
-                                                 L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View" };
-static const int kNumDragActions = 16;
+//   16 Pinch zoom (drag up / down = a trackpad pinch; macOS)
+static const wchar_t* const kDragActions[17] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
+                                                 L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View",
+                                                 L"Pinch zoom (drag up/down)" };
+static const int kNumDragActions = 17;
 // 15 Desktops & Task View: drag sideways to change desktop (the hand pushes it away, as a
 // trackpad swipe does; each kDeskPx of travel is one desktop), up once for Task View /
 // Mission Control, down once for App windows (macOS) or Show desktop.

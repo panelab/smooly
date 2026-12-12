@@ -1,7 +1,7 @@
 // keycheck.cpp: compile-time proof that the constants mirrored in mac_keys.h
 // (kept Apple-free so the tests build on Linux) match the macOS SDK. No code, no symbols.
 // Carbon.h stays out of engine_mac.mm on purpose: it declares many old global names.
-// The scroll-phase values of mac_logic.h are checked in engine_mac.mm.
+
 #include <Carbon/Carbon.h>                 // kVK_* (HIToolbox/Events.h)
 #include <IOKit/hidsystem/ev_keymap.h>     // NX_KEYTYPE_*
 #include "mac_keys.h"

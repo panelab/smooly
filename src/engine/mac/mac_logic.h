@@ -1,8 +1,8 @@
 // mac_logic.h: the macOS engine's decisions that need no Apple API, kept apart so
 // tests/mac can build and run them anywhere (no Apple headers in here).
 //
-//   GlideOut   one animation frame of physics output (wheel units) -> whole pixels and the
-//              gesture scroll phase to stamp on the synthetic continuous scroll event
+//   GlideOut   one animation frame of physics output (wheel units) -> whole pixels
+//   GestureEase a pinch or rotation from wheel notches or a drag, eased over the frames
 //   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
 //   FramePacer when each frame of a glide goes out, against the display's vsync
 //   pickMap    which BtnMap a press belongs to
@@ -23,37 +23,31 @@ namespace smooly { namespace mac {
 // default Speed (150) is 75 px a notch.
 static const double kPxPerUnit = 0.5;
 
-// CGScrollPhase values (kCGScrollPhaseBegan / Changed / Ended); keycheck.cpp asserts them.
-enum : int { kPhaseNone = 0, kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4 };
-
-// CGMomentumScrollPhase values (kCGMomentumScrollPhaseBegin / Continue / End).
-enum : int { kMomentumNone = 0, kMomentumBegin = 1, kMomentumContinue = 2, kMomentumEnd = 3 };
+// Phases of a synthetic magnify / rotate gesture (IOHIDEventPhase bits).
+enum : int { kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4 };
 
 struct FrameOut {
-    int  dy = 0, dx = 0;       // pixels to post this frame (0, 0 = no movement event)
-    int  phase = kPhaseNone;   // gesture phase of the movement event, or
-    int  momentum = kMomentumNone;   // its momentum phase (one of the two is set when it moves)
-    int  pre = 0;              // before the movement: 1 post a zero-delta gesture Ended,
-                               // 2 post a zero-delta momentum End
-    bool end = false;          // after it: post a zero-delta end event,
-    bool endMomentum = false;  // a momentum End when set, else a gesture Ended
+    int dy = 0, dx = 0;        // pixels to post this frame (0, 0 = no event)
 };
 
 // Turns one frame of a glide into what to post, carrying sub-pixel remainders so the
 // pixels add up to exactly the distance planned.
 //
-// The events are phased the way a trackpad flick is: one gesture frame (Began, then Ended)
-// and the rest as momentum (Begin, Continue, End) whenever `coast` is set, which the engine
-// does for everything a wheel sets off. A button dragging the content (pan, autoscroll) is a
-// hand on the page: gesture phase (Began, Changed) until it lets go, then momentum.
-// Apps let a gesture drag a page past its end for as long as it pushes, but give momentum
-// one small bounce and then ignore it. Sent as all-gesture, a fast spin at the top of a
-// page dragged the whole page off screen.
+// The events go out as plain continuous pixels: no scroll phase, no momentum phase, what a
+// wheel that already scrolls smoothly sends. Phases make an app treat the scroll as a
+// finger on a trackpad, and measured on macOS 27 that is wrong for everything smooly sends:
+//   gesture phase (Began, Changed, Ended)   an AppKit scroll view keeps the whole gesture on
+//       the axis it started on (a diagonal pan of 160 px across moved 0 px across), and
+//       every app lets it drag a page past its end for as long as it pushes.
+//   momentum phase                          an AppKit scroll view does not take momentum
+//       pixels from the events at all: it runs its own from the speed of the gesture before
+//       it. After a one frame gesture it has no speed and the glide is lost (TextEdit:
+//       3,278 px of wheel glide posted, the text did not move).
+//   no phase                                every pixel is taken as sent, on both axes at
+//       once, and a page stops dead at its end.
 struct GlideOut {
     double accV = 0.0, accH = 0.0;
-    bool   active = false;     // a Began / Begin went out and its end has not
-    bool   coasting = false;   // active, and in the momentum part
-    FrameOut step(double unitsV, double unitsH, bool busy, bool coast = false) {
+    FrameOut step(double unitsV, double unitsH, bool busy) {
         FrameOut o;
         accV += unitsV * kPxPerUnit;
         accH += unitsH * kPxPerUnit;
@@ -64,18 +58,59 @@ struct GlideOut {
             o.dy = (int)std::lround(accV); o.dx = (int)std::lround(accH);
             accV = accH = 0.0;
         }
-        if (o.dy || o.dx) {
-            if (!active)                { o.phase = kPhaseBegan; active = true; coasting = false; }
-            else if (!coasting && coast) { o.pre = 1; o.momentum = kMomentumBegin; coasting = true; }
-            else if (coasting && coast)   o.momentum = kMomentumContinue;
-            else if (coasting)          { o.pre = 2; o.phase = kPhaseBegan; coasting = false; }
-            else                          o.phase = kPhaseChanged;
-        }
-        if (!busy && active) { o.end = true; o.endMomentum = coasting; active = false; coasting = false; }
         return o;
     }
-    void reset() { accV = accH = 0.0; active = false; coasting = false; }
+    void reset() { accV = accH = 0.0; }
 };
+
+// ---- pinch and rotate ---------------------------------------------------------------------
+// A trackpad pinch (or rotation) made from wheel notches or a drag: each notch or pixel of
+// travel adds to what is owed, and every frame sends a share of it, so the zoom eases out
+// instead of jumping a notch at a time. One gesture is Began, a Changed per frame with
+// that frame's share, then Ended:
+//   wheel   Ended once everything owed is out and no notch has come for `endMs`
+//   drag    stays open while the button is held (`held`), however long the hand rests,
+//           and ends when it is let go (the engine then passes held = false, endMs = 0)
+// The share is exponential: 1 - exp(-dt / tau) of what is owed, so the first frame after a
+// notch moves most and the same notch looks the same at any refresh rate.
+static const double kPinchPerNotch = 0.15;    // magnification a wheel notch adds (1.0 = twice the size)
+static const double kPinchPerPx    = 0.005;   // and a pixel of drag
+static const double kGestWheelTau  = 45.0;    // ms: a notch is 90% out after 100 ms
+static const double kGestDragTau   = 18.0;    // ms: a drag follows the hand closely
+static const double kGestQuietMs   = 300.0;   // a wheel gesture ends this long after its last notch: notches turned
+                                              // one by one stay one gesture (an app settles the zoom when one ends)
+struct GestureEase {
+    double rem = 0.0;        // owed, not yet sent
+    double quiet = 0.0;      // ms since the last input
+    bool   active = false;   // a Began went out and its Ended has not
+    struct Out {
+        bool   begin = false;   // post Began before the value
+        double value = 0.0;     // this frame's share (0 = no Changed event)
+        bool   end = false;     // post Ended after it
+        bool   going = false;   // another frame is needed
+    };
+    // `add` is what came in since the last frame, in the gesture's own unit; `eps` is the
+    // amount too small to be worth a frame of its own (it goes out with the frame before).
+    Out step(double add, double dt, double tau, bool held, double endMs, double eps) {
+        Out o;
+        if (add != 0.0) { rem += add; quiet = 0.0; } else quiet += dt;
+        if (rem != 0.0) {
+            if (!active) { active = true; o.begin = true; }
+            double v = rem * (1.0 - std::exp(-dt / tau));
+            if (std::fabs(rem - v) < eps) v = rem;
+            rem -= v; o.value = v;
+        }
+        if (active && rem == 0.0 && !held && quiet >= endMs) { o.end = true; active = false; }
+        o.going = rem != 0.0 || (active && !held);
+        return o;
+    }
+    void reset() { rem = 0.0; quiet = 0.0; active = false; }
+};
+
+// A button with both a Click and Scroll and a Click and Drag action does one of them per
+// press: once the wheel has turned, the hand's small movements while it turns are not a
+// drag. A drag already under way keeps going.
+inline bool dragLive(bool wheelUsed, bool dragging) { return dragging || !wheelUsed; }
 
 // "Scroll in whole notches": the glide's timing, but sent as whole line events (one line
 // event per 120 units), for apps that move a full step for any wheel event.

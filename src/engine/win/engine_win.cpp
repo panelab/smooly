@@ -3793,6 +3793,8 @@ public:
     }
 
     std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP }; }   // macOS only
+    std::vector<int> unavailableDragActions() const override { return { 16 }; }     // Pinch zoom: macOS only
+    std::vector<int> unavailableScrollActions() const override { return { 12 }; }   // Pinch zoom: macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
