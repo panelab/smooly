@@ -6,6 +6,8 @@
 #include "mac_logic.h"
 #include <cmath>
 #include <cstdio>
+#include <string>
+#include <algorithm>
 #include <vector>
 
 using namespace smooly::mac;
@@ -13,7 +15,7 @@ using namespace smooly::mac;
 static int g_fail = 0, g_checks = 0;
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { std::printf("FAIL %s:%d  ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); g_fail++; } } while (0)
 
-struct Played { int dy = 0, dx = 0, events = 0, frames = 0; std::vector<int> phases; bool endedOnce = false; };
+struct Played { int dy = 0, dx = 0, events = 0, frames = 0, maxStep = 0; };
 
 // Play queued glides to rest at `hz` the way frameTick does: step both axes, hand the
 // units to GlideOut, record what would be posted.
@@ -29,18 +31,11 @@ static Played play(ScrollAxis& v, ScrollAxis& h, GlideOut& out, double hz,
         double ev = stepAxis(v, dt), eh = stepAxis(h, dt);
         bool busy = v.rem != 0.0 || h.rem != 0.0 || next < notchesAt.size();
         FrameOut o = out.step(ev, eh, busy);
-        if (o.dy || o.dx) { p.dy += o.dy; p.dx += o.dx; p.events++; p.phases.push_back(o.phase); }
-        if (o.end) { p.phases.push_back(kPhaseEnded); CHECK(!p.endedOnce, "Ended twice"); p.endedOnce = true; }
+        if (o.dy || o.dx) { p.dy += o.dy; p.dx += o.dx; p.events++; if (std::abs(o.dy) > p.maxStep) p.maxStep = std::abs(o.dy); }
         p.frames++; t += dt;
         if (!busy) break;
     }
     return p;
-}
-
-static bool phasesWellFormed(const std::vector<int>& ph) {
-    if (ph.size() < 2 || ph.front() != kPhaseBegan || ph.back() != kPhaseEnded) return false;
-    for (size_t i = 1; i + 1 < ph.size(); i++) if (ph[i] != kPhaseChanged) return false;
-    return true;
 }
 
 int main() {
@@ -76,7 +71,7 @@ int main() {
     CHECK(winVkFromName(L"ctrl") == 0x11 && winVkFromName(L"Cmd") == 0x5B && winVkFromName(L"f5") == 0x74
           && winVkFromName(L"t") == 'T' && winVkFromName(L"enter") == 0x0D && winVkFromName(L"=") == 0xBB && winVkFromName(L"nope") == 0, "macro names");
 
-    // ---- wheel units -> pixels, phases ----------------------------------------------
+    // ---- wheel units -> pixels ------------------------------------------------------
     const double hzs[] = { 60.0, 120.0, 144.0, 240.0 };
     for (int s = 1; s <= 5; s++) {
         Curve c = curveFor(s, 1.0);
@@ -88,20 +83,18 @@ int main() {
                 int want = (int)std::lround(units * kPxPerUnit);
                 CHECK(p.dy == want, "smooth %d @%.0fHz %.0f units: %d px, want %d", s, hz, units, p.dy, want);
                 CHECK(p.dx == 0, "no sideways leak");
-                CHECK(phasesWellFormed(p.phases), "phases smooth %d @%.0fHz", s, hz);
-                CHECK(!out.active, "idle after the glide");
-                // Pixels per event stay small: no lumps (largest step under a fifth of the notch).
+                CHECK(out.accV == 0.0 && out.accH == 0.0, "nothing left over after the glide");
+                // Pixels per event stay small: no lumps.
                 CHECK(p.events >= 4, "a notch is spread over frames (%d events)", p.events);
             }
         }
     }
-    {   // a burst of notches: one gesture, exact total
+    {   // a burst of notches: exact total
         Curve c = curveFor(3, 1.0);
         ScrollAxis v, h; GlideOut out;
         std::vector<std::pair<int, double>> burst = { { 0, 150 }, { 6, 150 }, { 12, 150 }, { 18, 150 } };
         Played p = play(v, h, out, 120.0, burst, &c);
         CHECK(p.dy == 300, "burst total %d, want 300", p.dy);
-        CHECK(phasesWellFormed(p.phases), "burst is one Began..Ended gesture");
         std::printf("burst of 4 notches @120Hz: %d px in %d events over %d frames (%.0f ms)\n", p.dy, p.events, p.frames, p.frames * 1000.0 / 120.0);
     }
     {   // horizontal axis carries its own sign
@@ -110,73 +103,54 @@ int main() {
         planScroll(h, -240, 2160, c);
         Played p = play(v, h, out, 60.0);
         CHECK(p.dx == -120 && p.dy == 0, "horizontal %d,%d", p.dx, p.dy);
-        CHECK(phasesWellFormed(p.phases), "horizontal phases");
     }
-    {   // a glide cut short (stopAxis) still ends its gesture
+    {   // a glide cut short (stopAxis): the fraction in hand goes out, then nothing
         Curve c = curveFor(3, 1.0);
         ScrollAxis v, h; GlideOut out;
         planScroll(v, 600, 5400, c);
-        int began = 0, ended = 0;
-        for (int f = 0; f < 5; f++) { FrameOut o = out.step(stepAxis(v, 8.33), 0, true); if (o.phase == kPhaseBegan) began++; }
+        int got = 0; double fed = 0;
+        for (int f = 0; f < 5; f++) { double e = stepAxis(v, 8.33); fed += e; got += out.step(e, 0, true).dy; }
         stopAxis(v);
-        FrameOut o = out.step(stepAxis(v, 8.33), 0, false);
-        if (o.end) ended++;
-        CHECK(began == 1 && ended == 1 && !out.active, "cut glide: began %d ended %d", began, ended);
+        got += out.step(stepAxis(v, 8.33), 0, false).dy;
+        CHECK(std::fabs(got - fed * kPxPerUnit) <= 0.5 + 1e-9, "cut glide: %d px of %.2f", got, fed * kPxPerUnit);
+        FrameOut z = out.step(0, 0, false);
+        CHECK(!z.dy && !z.dx, "nothing after the end");
     }
-    {   // a wheel glide is a flick: one gesture frame, then momentum
-        // Every stream must read: (Began Changed* Ended (Begin Continue* End)?)+ with exact pixels.
-        auto run = [](double hz, const std::vector<std::pair<int, double>>& notches, int smooth, const char* what) {
-            Curve c = curveFor(smooth, 1.9);
-            ScrollAxis v, h; GlideOut out; const double dt = 1000.0 / hz;
-            std::vector<char> ev; int px = 0, gesturePx = 0, momentumPx = 0; double want = 0; size_t next = 0;
-            for (int f = 0; f < 40000; f++) {
-                while (next < notches.size() && notches[next].first <= f) { planScroll(v, notches[next].second, 1e9, c); want += notches[next].second; next++; }
-                double e = stepAxis(v, dt);
-                bool busy = v.rem != 0.0 || next < notches.size();
-                const bool coast = true;   // what the engine passes for a wheel
-                FrameOut o = out.step(e, 0, busy, coast);
-                if (o.pre == 1) ev.push_back('E'); else if (o.pre == 2) ev.push_back('e');
-                if (o.dy) {
-                    px += o.dy;
-                    CHECK((o.phase != 0) != (o.momentum != 0), "%s: a movement carries exactly one phase", what);
-                    if (o.momentum) momentumPx += o.dy; else gesturePx += o.dy;
-                    ev.push_back(o.phase == kPhaseBegan ? 'B' : o.phase == kPhaseChanged ? 'C' : o.momentum == kMomentumBegin ? 'b' : o.momentum == kMomentumContinue ? 'c' : '?');
-                }
-                if (o.end) ev.push_back(o.endMomentum ? 'e' : 'E');
-                if (!busy) break;
-            }
-            // Grammar: state 0 idle, 1 gesture, 2 after gesture end (momentum may begin), 3 momentum.
-            int st = 0; bool ok = true;
-            for (char ch : ev) {
-                if (ch == 'B')      { ok &= st == 0 || st == 2; st = 1; }
-                else if (ch == 'C') { ok &= st == 1; }
-                else if (ch == 'E') { ok &= st == 1; st = 2; }
-                else if (ch == 'b') { ok &= st == 2; st = 3; }
-                else if (ch == 'c') { ok &= st == 3; }
-                else if (ch == 'e') { ok &= st == 3; st = 0; }
-                else ok = false;
-            }
-            CHECK(ok && (st == 0 || st == 2), "%s: phases out of order", what);
-            CHECK(!out.active && !out.coasting, "%s: idle after the glide", what);
-            CHECK(px == (int)std::lround(want * kPxPerUnit), "%s: %d px, want %.0f", what, px, want * kPxPerUnit);
-            std::printf("%s @%.0fHz: %d px = %d gesture + %d momentum (%.0f%% coasts)\n", what, hz, px, gesturePx, momentumPx, 100.0 * momentumPx / (px ? px : 1));
-            CHECK(gesturePx <= px / 4 + 40, "%s: %d of %d px went out as gesture", what, gesturePx, px);
-            return momentumPx;
-        };
+    {   // a fast spin: every pixel planned goes out, whatever the refresh rate
         for (double hz : { 60.0, 120.0 }) {
-            CHECK(run(hz, { { 0, 230 } }, 5, "one notch") > 0, "a notch's tail is momentum");
-            std::vector<std::pair<int, double>> spin; for (int i = 0; i < 30; i++) spin.push_back({ i * 4, 230.0 * 6 });
-            CHECK(run(hz, spin, 5, "fast spin") > 0, "a spin's tail is momentum");
-            run(hz, { { 0, 230 }, { 60, 230 }, { 120, 230 } }, 5, "notches arriving mid-coast");
-            run(hz, { { 0, 150 } }, 1, "one notch, Low");
+            Curve c = curveFor(5, 1.9);
+            ScrollAxis v, h; GlideOut out;
+            std::vector<std::pair<int, double>> spin; double want = 0;
+            for (int i = 0; i < 30; i++) { spin.push_back({ i * 4, 230.0 * 6 }); }
+            Played p; { const double dt = 1000.0 / hz; size_t next = 0;
+                for (int f = 0; f < 40000; f++) {
+                    while (next < spin.size() && spin[next].first <= f) { planScroll(v, spin[next].second, 1e9, c); want += spin[next].second; next++; }
+                    const double e = stepAxis(v, dt); const bool busy = v.rem != 0.0 || next < spin.size();
+                    p.dy += out.step(e, 0, busy).dy;
+                    if (!busy) break;
+                } }
+            CHECK(p.dy == (int)std::lround(want * kPxPerUnit), "fast spin @%.0fHz: %d px, want %.0f", hz, p.dy, want * kPxPerUnit);
         }
     }
-    {   // tiny glide: one moving frame is Began, then Ended
+    {   // both axes at once: a diagonal pan keeps its direction in every frame
+        ScrollAxis v, h; GlideOut out; int gy = 0, gx = 0, both = 0, moving = 0;
+        Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
+        for (int f = 0; f < 120; f++) {
+            if (f < 60) { planScroll(v, -8.8, kInertiaCap, pan); planScroll(h, 6.6, kInertiaCap, pan); }
+            const double ev = stepAxis(v, 8.33), eh = stepAxis(h, 8.33);
+            FrameOut o = out.step(ev, eh, v.rem != 0.0 || h.rem != 0.0 || f < 60);
+            gy += o.dy; gx += o.dx;
+            if (o.dy || o.dx) { moving++; if (o.dy && o.dx) both++; }
+        }
+        CHECK(gy == -264 && gx == 198, "diagonal pan %d,%d, want -264,198", gy, gx);
+        CHECK(both >= moving - 2, "diagonal pan: %d of %d frames move on both axes", both, moving);
+    }
+    {   // tiny glide: one moving frame, rounded
         GlideOut out;
         FrameOut o = out.step(3.0, 0, false);
-        CHECK(o.dy == 2 && o.phase == kPhaseBegan && o.end, "tiny: dy %d phase %d end %d", o.dy, o.phase, (int)o.end);
+        CHECK(o.dy == 2 && o.dx == 0, "tiny: dy %d", o.dy);
         FrameOut z = out.step(0, 0, false);
-        CHECK(!z.dy && !z.end && z.phase == kPhaseNone, "nothing after the end");
+        CHECK(!z.dy && !z.dx, "nothing after the end");
     }
     {   // pan drag: many small feeds, exact total
         ScrollAxis v, h; GlideOut out; double fed = 0; int got = 0;
@@ -188,6 +162,82 @@ int main() {
         }
         CHECK(got == (int)std::lround(fed * kPxPerUnit), "pan total %d, want %ld", got, std::lround(fed * kPxPerUnit));
     }
+
+    // ---- pinch / rotate ---------------------------------------------------------------
+    // Plays GestureEase the way the frame loop does. Events: B Began, C Changed, E Ended.
+    struct Pinch { std::string ev; double sum = 0, maxStep = 0, first = 0; int frames = 0, endFrame = -1; std::vector<double> vals; };
+    auto pinch = [](double hz, const std::vector<std::pair<int, double>>& adds, double tau, int heldUntil, double endMs, int maxFrames = 4000) {
+        GestureEase g; Pinch p; const double dt = 1000.0 / hz; size_t next = 0; bool started = false;
+        for (int f = 0; f < maxFrames; f++) {
+            double add = 0; while (next < adds.size() && adds[next].first <= f) add += adds[next++].second;
+            const bool held = f < heldUntil;
+            if (!started && add == 0.0) continue;          // the loop is not running before the first input
+            started = true;
+            const GestureEase::Out o = g.step(add, dt, tau, held, held ? endMs : (heldUntil > 0 ? 0.0 : endMs), 0.0005);
+            if (o.begin) p.ev += 'B';
+            if (o.value != 0.0) { p.ev += 'C'; p.sum += o.value; p.vals.push_back(o.value); if (std::fabs(o.value) > p.maxStep) p.maxStep = std::fabs(o.value); if (p.first == 0.0) p.first = o.value; }
+            if (o.end) { p.ev += 'E'; p.endFrame = f; }
+            p.frames++;
+            if (!o.going && next >= adds.size() && !held) break;
+            if (!o.going && held && f + 1 < heldUntil && next >= adds.size()) { f = heldUntil - 1; }   // the loop sleeps until the release
+        }
+        CHECK(!g.active && g.rem == 0.0, "pinch: at rest when done");
+        return p;
+    };
+    auto wellFormed = [](const std::string& ev) {   // (B C+ E)+
+        int st = 0;
+        for (char c : ev) {
+            if (c == 'B') { if (st != 0) return false; st = 1; }
+            else if (c == 'C') { if (st != 1 && st != 2) return false; st = 2; }
+            else if (c == 'E') { if (st != 2) return false; st = 0; }
+        }
+        return st == 0 && !ev.empty();
+    };
+    for (double hz : { 60.0, 100.0, 120.0, 240.0 }) {
+        {   // one wheel notch: one gesture, the whole notch, eased out, ended soon after
+            Pinch p = pinch(hz, { { 0, kPinchPerNotch } }, kGestWheelTau, 0, kGestQuietMs);
+            CHECK(wellFormed(p.ev) && std::count(p.ev.begin(), p.ev.end(), 'B') == 1, "notch @%.0f: %s", hz, p.ev.c_str());
+            CHECK(std::fabs(p.sum - kPinchPerNotch) < 1e-12, "notch @%.0f: sum %.6f", hz, p.sum);
+            bool falling = true; for (size_t i = 1; i + 1 < p.vals.size(); i++) if (p.vals[i] > p.vals[i - 1] + 1e-12) falling = false;
+            CHECK(falling, "notch @%.0f: each frame moves less than the one before", hz);
+            CHECK(p.ev[0] == 'B' && p.ev[1] == 'C', "notch @%.0f: the first frame already moves", hz);
+            CHECK(p.maxStep < kPinchPerNotch * 0.35, "notch @%.0f: no lump (largest frame %.4f)", hz, p.maxStep);
+            const double endMs = p.endFrame * 1000.0 / hz;
+            CHECK(endMs >= kGestQuietMs - 1000.0 / hz && endMs < kGestQuietMs + 2000.0 / hz, "notch @%.0f: ended after %.0f ms", hz, endMs);
+            if (hz == 120.0) std::printf("pinch, one notch @120Hz: %zu Changed events, first %.4f, ended after %.0f ms\n", p.vals.size(), p.first, endMs);
+        }
+        {   // notches in a row are one gesture; a pause makes two
+            Pinch a = pinch(hz, { { 0, kPinchPerNotch }, { (int)(0.06 * hz), kPinchPerNotch }, { (int)(0.33 * hz), -kPinchPerNotch } }, kGestWheelTau, 0, kGestQuietMs);
+            CHECK(wellFormed(a.ev) && std::count(a.ev.begin(), a.ev.end(), 'B') == 1, "run @%.0f: one gesture (%s)", hz, a.ev.c_str());
+            CHECK(std::fabs(a.sum - kPinchPerNotch) < 1e-12, "run @%.0f: sum %.6f", hz, a.sum);
+            Pinch b = pinch(hz, { { 0, kPinchPerNotch }, { (int)(1.0 * hz), kPinchPerNotch } }, kGestWheelTau, 0, kGestQuietMs);
+            CHECK(wellFormed(b.ev) && std::count(b.ev.begin(), b.ev.end(), 'B') == 2, "pause @%.0f: two gestures", hz);
+            CHECK(std::fabs(b.sum - 2 * kPinchPerNotch) < 1e-12, "pause @%.0f: sum %.6f", hz, b.sum);
+        }
+        {   // a drag: open while held, however long the hand rests, ended by the release
+            std::vector<std::pair<int, double>> drag; for (int i = 0; i < 30; i++) drag.push_back({ i, 3 * kPinchPerPx });
+            const int release = (int)(3.0 * hz);
+            Pinch p = pinch(hz, drag, kGestDragTau, release, 0.0);
+            CHECK(wellFormed(p.ev) && std::count(p.ev.begin(), p.ev.end(), 'B') == 1, "drag @%.0f: one gesture", hz);
+            CHECK(std::fabs(p.sum - 90 * kPinchPerPx) < 1e-12, "drag @%.0f: sum %.6f", hz, p.sum);
+            CHECK(p.endFrame == release, "drag @%.0f: ended on the release frame (%d, want %d)", hz, p.endFrame, release);
+            CHECK(p.frames < (int)(1.0 * hz), "drag @%.0f: no frames while the hand rests (%d ran)", hz, p.frames);
+        }
+    }
+    {   // the same notch reaches the same point in the same time at any refresh rate
+        auto outAfter = [](double hz, double ms) { GestureEase g; double s = 0; const double dt = 1000.0 / hz; bool first = true;
+            for (double t = 0; t < ms - 1e-9; t += dt) { s += g.step(first ? 1.0 : 0.0, dt, kGestWheelTau, false, kGestQuietMs, 0.0).value; first = false; } return s; };
+        CHECK(std::fabs(outAfter(60.0, 100.0) - outAfter(240.0, 100.0)) < 1e-9, "ease is rate independent");
+        CHECK(outAfter(120.0, 100.0) > 0.88, "a notch is mostly out after 100 ms (%.3f)", outAfter(120.0, 100.0));
+    }
+    {   // let go mid-ease (wheel): what is owed still goes out, then it ends without the wait
+        GestureEase g; std::string ev; double sum = 0; int n = 0;
+        GestureEase::Out o = g.step(kPinchPerNotch, 8.33, kGestWheelTau, false, kGestQuietMs, 0.0005); sum += o.value;
+        for (; n < 200 && g.active; n++) { o = g.step(0, 8.33, kGestWheelTau, false, 0.0, 0.0005); sum += o.value; }
+        CHECK(o.end && !o.going && std::fabs(sum - kPinchPerNotch) < 1e-12, "let go: sum %.6f", sum);
+        CHECK(n * 8.33 < 400.0, "let go: done in %.0f ms", n * 8.33);
+    }
+    CHECK(dragLive(false, false) && dragLive(false, true) && dragLive(true, true) && !dragLive(true, false), "a press that scrolled does not start a drag");
 
     // ---- whole notches ----------------------------------------------------------------
     for (double hz : hzs) {

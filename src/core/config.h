@@ -166,12 +166,14 @@ static const wchar_t* const kButtonActions[] = {
     L"Cycle pointer speed", L"Find the cursor", L"Precision mode on / off", L"Pause smooly",
     L"Run command (hidden)", L"Mute microphone", L"Next audio output", L"Brightness up", L"Brightness down",
     L"Auto-click while held", L"Macro", L"App windows", L"Look up & Quick Look",
+    L"Smart zoom",
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,
              ACT_SPEEDCYCLE = 55, ACT_FIND = 56, ACT_PRECISION = 57, ACT_PAUSE = 58, ACT_RUN = 59,
              ACT_MICMUTE = 60, ACT_AUDIOOUT = 61, ACT_BRIGHTUP = 62, ACT_BRIGHTDN = 63,
              ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
+             ACT_SMARTZOOM = 68,   // a trackpad's two-finger double tap: zoom to what is under the pointer (macOS)
              ACT_NATIVE_LEFT = 100, ACT_NATIVE_RIGHT = 101 };
 static inline bool actTakesText(int a)  { return a == ACT_TEXT || a == ACT_OPEN || a == ACT_RUN || a == ACT_MACRO; }
 // Capture mode (Buttons page "+" field): flags on EngineEvents::captured codes after the press.
@@ -189,16 +191,20 @@ static inline bool actRepeats(int a) {
 //   0 None · 1 Horizontal scroll · 2 Zoom (Ctrl+wheel) · 3 Fast (swift) scroll · 4 Volume · 5 Switch tabs · 6 Switch desktop
 //   7 Brightness · 8 Switch apps (Alt+Tab held until the button is let go) · 9 Undo / redo · 10 per-notch actions (T_SUP / T_SDN)
 //   11 Rotate (a two-finger touch rotation, for apps that take touch gestures)
-static const wchar_t* const kScrollActions[12] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
-                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)" };
-static const int kNumScrollActions = 12;
+//   12 Pinch zoom (a trackpad pinch, eased; macOS)
+static const wchar_t* const kScrollActions[13] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
+                                                   L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)",
+                                                   L"Pinch zoom" };
+static const int kNumScrollActions = 13;
 // Action while the button is held and the mouse is dragged (Click and Drag).
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
 //   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
-static const wchar_t* const kDragActions[16] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
-                                                 L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View" };
-static const int kNumDragActions = 16;
+//   16 Pinch zoom (drag up / down = a trackpad pinch; macOS)
+static const wchar_t* const kDragActions[17] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
+                                                 L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View",
+                                                 L"Pinch zoom (drag up/down)" };
+static const int kNumDragActions = 17;
 // 15 Desktops & Task View: drag sideways to change desktop (the hand pushes it away, as a
 // trackpad swipe does; each kDeskPx of travel is one desktop), up once for Task View /
 // Mission Control, down once for App windows (macOS) or Show desktop.

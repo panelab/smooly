@@ -5,9 +5,10 @@
 //              and is enabled only while something needs it (a held Click + Drag button, or
 //              "moving stops the glide" during a glide), so idle pointer motion never wakes us.
 //   scrolling  real wheel notches are swallowed and replayed as pixel-based continuous scroll
-//              events with gesture phases, paced by a dispatch timer at the display refresh
-//              rate that exists only while something moves (idle = no timer, no wakeups).
+//              events, one per refresh of the display, by a frame loop that exists only
+//              while something moves (idle = no timer, no wakeups).
 //              Trackpads and Magic Mice (continuous / phased events) pass through untouched.
+//   gestures   pinch and rotate are trackpad gesture events made in the same frame loop.
 //   actions    keyboard / media / mouse events are posted from a serial dispatch queue, never
 //              from the tap callback, so a slow post can't time the tap out.
 //   rules      the app in front comes from NSWorkspace notifications (no polling); the app a
@@ -54,10 +55,6 @@
 #include "shapes.h"
 #include "mac_keys.h"
 #include "mac_logic.h"
-
-static_assert(smooly::mac::kPhaseBegan == (int)kCGScrollPhaseBegan, "phase");
-static_assert(smooly::mac::kPhaseChanged == (int)kCGScrollPhaseChanged, "phase");
-static_assert(smooly::mac::kPhaseEnded == (int)kCGScrollPhaseEnded, "phase");
 
 // A display link's target (macOS 14+): passes each vsync's time and period on. See "frames".
 @interface SmoolyVsyncTarget : NSObject {
@@ -261,16 +258,71 @@ static void typeText(const std::wstring& s) {
         i += n;
     }
 }
-static void postScroll(CGScrollEventUnit unit, int dy, int dx, int phase, CGEventFlags fl, int momentum = 0) {
+// Pixel events are continuous and carry no phase (GlideOut in mac_logic.h says why).
+static void postScroll(CGScrollEventUnit unit, int dy, int dx, CGEventFlags fl) {
     CGEventRef e = CGEventCreateScrollWheelEvent2(evSource(), unit, 2, dy, dx, 0);
     if (!e) return;
-    if (unit == kCGScrollEventUnitPixel) {
-        CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
-        CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, phase);
-        CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
-    }
+    if (unit == kCGScrollEventUnitPixel) CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
     CGEventSetFlags(e, fl);
     post(e);
+}
+
+// ---- trackpad gestures ---------------------------------------------------------------
+// A pinch or a rotation is a gesture event (type 29) whose subtype says which; AppKit hands
+// it to the view as magnifyWithEvent: / rotateWithEvent:, the same as from a trackpad.
+// These fields have no public names. Checked against a trackpad's own events on macOS 27.
+enum : int { kGestMagnify = 8, kGestRotate = 5, kGestSmartZoom = 22 };   // the subtype: an IOHIDEventType
+static const CGEventType  kEvGesture       = (CGEventType)29;
+static const CGEventField kGestFieldType   = (CGEventField)110;
+static const CGEventField kGestFieldValue  = (CGEventField)113;   // magnification, or degrees (counterclockwise)
+static const CGEventField kGestFieldPhase  = (CGEventField)132;
+static const CGEventField kEvFieldWindow   = (CGEventField)51;    // the window the event is for
+// The window server sends a trackpad's gesture to the window under the pointer, but a posted
+// one to the app in front, whatever the pointer is over. So the gesture is posted straight
+// to the process that owns the window under the pointer, with the window and the place in
+// it filled in as the window server would have (AppKit drops a gesture it cannot place in
+// a window). The place has no public setter; without it the gesture goes to the app in front.
+struct GestTarget { pid_t pid = 0; long win = 0; double x = 0, y = 0; };   // x, y: the window's top left
+static GestTarget windowUnderPointer() {
+    GestTarget t;
+    @autoreleasepool {
+        const CGPoint p = cursorPos();
+        const double h = CGDisplayBounds(CGMainDisplayID()).size.height;
+        const long win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, h)) belowWindowWithWindowNumber:0];
+        if (win <= 0) return t;
+        if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {
+            if (CFArrayGetCount(a) > 0) {
+                CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(a, 0);
+                CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(d, kCGWindowOwnerPID);
+                CFDictionaryRef b = (CFDictionaryRef)CFDictionaryGetValue(d, kCGWindowBounds);
+                CGRect r = CGRectZero; int pid = 0;
+                if (n && b && CFNumberGetValue(n, kCFNumberIntType, &pid) && CGRectMakeWithDictionaryRepresentation(b, &r)) {
+                    t.pid = pid; t.win = win; t.x = r.origin.x; t.y = r.origin.y;
+                }
+            }
+            CFRelease(a);
+        }
+    }
+    return t;
+}
+static void postGesture(int type, double value, int phase, const GestTarget& t) {
+    using SetWinLoc = void (*)(CGEventRef, CGPoint);
+    static const SetWinLoc setWinLoc = reinterpret_cast<SetWinLoc>(dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation"));
+    CGEventRef e = CGEventCreate(evSource());
+    if (!e) return;
+    CGEventSetType(e, kEvGesture);
+    CGEventSetIntegerValueField(e, kGestFieldType, type);
+    CGEventSetIntegerValueField(e, kGestFieldPhase, phase);
+    CGEventSetDoubleValueField(e, kGestFieldValue, value);
+    CGEventSetIntegerValueField(e, kCGEventSourceUserData, kTag);
+    const CGPoint p = cursorPos();
+    CGEventSetLocation(e, p);
+    if (t.pid > 0 && t.pid != getpid() && setWinLoc) {
+        CGEventSetIntegerValueField(e, kEvFieldWindow, t.win);
+        setWinLoc(e, CGPointMake(p.x - t.x, p.y - t.y));
+        CGEventPostToPid(t.pid, e);
+    } else CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
 }
 
 // ---- processes ---------------------------------------------------------------------
@@ -417,6 +469,7 @@ public:
         c.deviceRules = true;
         c.wholeNotch  = true;
         c.trackpadDir = c.trackpadSpeed = c.trackpadMods = true;   // the tap reshapes trackpad events
+        c.touchRotate = true;                                      // as a trackpad rotation gesture
         c.appRuleHint = L"bundle id (com.apple.Safari)";
         return c;
     }
@@ -434,9 +487,8 @@ public:
     std::vector<int> unavailableActions() const override {
         return { 40, 42, 43, 44, 46, ACT_SPEEDCYCLE, ACT_FIND, ACT_PRECISION, ACT_MICMUTE, ACT_AUDIOOUT };
     }
-    // Precision (needs pointer warping), Move / Resize window, Rotate (touch injection).
-    std::vector<int> unavailableDragActions() const override { return { 6, 11, 12, 13 }; }
-    std::vector<int> unavailableScrollActions() const override { return { 11 }; }   // Rotate
+    // Precision (needs pointer warping), Move / Resize window.
+    std::vector<int> unavailableDragActions() const override { return { 6, 11, 12 }; }
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
     bool isStartupOn() override;
@@ -474,6 +526,8 @@ private:
     void togglePause();
     // --- frames
     void queueScroll(ScrollAxis& ax, double dist, double cap, double rOverride = 0.0, const Curve* c = nullptr);
+    void queueGesture(int kind, double amount, int hold);
+    void endGesture();                         // the button behind a pinch / rotation was let go
     void kick();
     void startFrames();                        // frameQ
     void stopFrames(bool again = true);        // frameQ
@@ -548,6 +602,9 @@ private:
     std::atomic<bool> m_frameOn{false};
     double   m_lastFrame = 0.0;              // frameQ
     GlideOut m_out;                          // frameQ
+    GestureEase m_gest;                      // frameQ: the pinch or rotation in flight
+    int        m_gestLive = 0;               // frameQ: its kind (kGestMagnify / kGestRotate)
+    GestTarget m_gestTo;                     // frameQ: the window it began over
     NotchOut m_nv, m_nh;                     // frameQ
 
     // scroll physics (g_mutex)
@@ -556,6 +613,11 @@ private:
     int          m_glideMods = 0;
     CGEventFlags m_glideFlags = 0;
     bool         m_glideWhole = false;
+    // pinch / rotate (g_mutex): what the wheel or the drag has added since the last frame
+    enum : int { kGestWheel = 0, kGestHeld, kGestLetGo };
+    double       m_gestAdd = 0.0;
+    int          m_gestKind = 0;             // kGestMagnify / kGestRotate
+    int          m_gestHold = kGestWheel;    // wheel: ends by itself · a held drag: stays open · let go: ends now
     // wheel bookkeeping (tap thread)
     double m_lastV = 0, m_lastH = 0, m_burstV = 0, m_burstH = 0;
     TrackpadShaper m_tp;                     // tap thread: trackpad gestures in flight
@@ -589,6 +651,7 @@ private:
     long     m_trailX = 0, m_trailY = 0;
     std::vector<ShapePt> m_shape;
     int      m_wheelAcc = 0;
+    bool     m_gestPress = false;            // this press made a pinch or a rotation
     std::atomic<bool> m_appSwOn{false};
     // autoscroll: offset of the (frozen) pointer from its anchor
     std::atomic<bool> m_autoOn{false};
@@ -725,7 +788,7 @@ void MacEngine::stop() {
     if (m_src) { CFRelease(m_src); m_src = nullptr; }
     if (m_moveSrc) { CFRelease(m_moveSrc); m_moveSrc = nullptr; }
     // Let go of everything: the press, the glide, held keys and buttons, the pointer.
-    { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; }
+    { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; m_gestAdd = 0.0; }
     m_autoOn.store(false); m_autoClickLatch.store(false); m_autoClickHeld.store(false);
     { std::lock_guard<std::mutex> l(m_pm); m_pBtn.store(0); m_pressGen++; }
     m_pendGen++;
@@ -735,8 +798,8 @@ void MacEngine::stop() {
     dispatch_sync(m_frameQ, ^{
         stopFrames(false);
         if (m_cv) { CVDisplayLinkRelease(m_cv); m_cv = nullptr; m_cvDisplay.store(0); }
-        if (m_out.active) postScroll(kCGScrollEventUnitPixel, 0, 0, m_out.coasting ? 0 : kPhaseEnded, 0, m_out.coasting ? kMomentumEnd : 0);
-        m_out.reset(); m_nv = NotchOut{}; m_nh = NotchOut{};
+        if (m_gest.active) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+        m_gest.reset(); m_out.reset(); m_nv = NotchOut{}; m_nh = NotchOut{};
         m_frameOn.store(false);
     });
     vsyncThreadStop();
@@ -945,10 +1008,10 @@ void MacEngine::updateMoveTap() {
 }
 
 // Click + Drag modes that keep the pointer still while they act (the hand drives them).
-static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 14 || da == 15; }
+static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 13 || da == 14 || da == 15 || da == 16; }
 // Modes macOS can do. 6 Precision would need pointer warping, 11 / 12 window moves need
-// the Accessibility window API per drag, 13 Rotate needs touch injection: none of those.
-static bool dragSupported(int da) { return da >= 1 && da <= 15 && da != 6 && da != 11 && da != 12 && da != 13; }
+// the Accessibility window API per drag: not those.
+static bool dragSupported(int da) { return da >= 1 && da <= 16 && da != 6 && da != 11 && da != 12; }
 
 void MacEngine::freeze(bool on) {
     if (on == m_frozen) return;
@@ -990,6 +1053,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
 
     const int da = m_pDragAct.load();
     if (!dragSupported(da)) return ev;
+    if (!dragLive(m_pScrolled.load(), m_pDragged.load())) return ev;   // this press is a Click and Scroll
     int zone, gpx, inv; double pu, dmul;
     {
         std::lock_guard<std::mutex> l(g_mutex);
@@ -1081,6 +1145,14 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
             fire(da == 9 ? (n > 0 ? 37 : 38) : (n > 0 ? 14 : 15), 0, L"");
         break;
     }
+    case 16:   // Pinch zoom: the hand's vertical travel is the pinch, up = closer
+        m_gestPress = true;
+        if (dy) queueGesture(kGestMagnify, -inv * dy * kPinchPerPx, kGestHeld);
+        break;
+    case 13:   // Rotate: sideways travel turns the content, right = clockwise
+        m_gestPress = true;
+        if (dx) queueGesture(kGestRotate, -inv * dx * kRotateDegPerPx, kGestHeld);
+        break;
     default: break;   // 7 / 14 work above
     }
     return dragFreezes(da) ? NULL : ev;
@@ -1101,6 +1173,22 @@ void MacEngine::queueScroll(ScrollAxis& ax, double dist, double cap, double rOve
     Curve cv = rOverride > 0.0 ? Curve{ rOverride, kDragPanA, kDragPanB, kDragPanVs }
              : c ? *c : curveFor(g_cfg.smoothness, g_cfg.glide / 100.0);
     planScroll(ax, dist, cap, cv);
+}
+
+// Adds to the pinch (magnification) or rotation (degrees, counterclockwise) the frame loop
+// is easing out. Changing kind mid-gesture drops what the old one still owed.
+void MacEngine::queueGesture(int kind, double amount, int hold) {
+    {
+        std::lock_guard<std::mutex> l(g_mutex);
+        if (kind != m_gestKind) { m_gestKind = kind; m_gestAdd = 0.0; }
+        m_gestAdd += amount;
+        m_gestHold = hold;
+    }
+    kick();
+}
+void MacEngine::endGesture() {
+    { std::lock_guard<std::mutex> l(g_mutex); m_gestHold = kGestLetGo; }
+    kick();   // a frame sends the Ended
 }
 
 CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase) {
@@ -1234,6 +1322,8 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
             }
         }
         if (sa == 1 || sa == 3) kick();
+        else if (sa == 12) { m_gestPress = true; queueGesture(kGestMagnify, ds * kPinchPerNotch, kGestWheel); }      // pinch: wheel up = closer
+        else if (sa == 11) { m_gestPress = true; queueGesture(kGestRotate, ds * kRotateDegPerNotch, kGestWheel); }   // wheel down turns clockwise
         else if (sa == 2) fire(ds > 0 ? 37 : 38, 0, L"");                 // zoom in / out
         else if (sa == 4) fire(ds > 0 ? 14 : 15, 0, L"");                 // volume
         else if (sa == 5) fire(ds > 0 ? kActPrevTab : kActNextTab, 0, L"");   // wheel up = previous tab
@@ -1255,7 +1345,6 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
               if (const BtnMap* m = mapAt(smi)) { int sl = ds > 0 ? T_SUP : T_SDN; a = m->act[sl]; k = m->key[sl]; t = m->txt[sl]; } }
             if (a) fire(a, k, t);
         }
-        // 11 Rotate (touch): macOS has no public touch injection.
         return NULL;
     }
 
@@ -1368,6 +1457,7 @@ void MacEngine::dropPressEffects() {   // tap thread: end what the active press 
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
     if (m_frozen) freeze(false);
+    if (m_gestPress) { m_gestPress = false; endGesture(); }
     dispatch_async(m_actQ, ^{ releaseHeld(); });
 }
 
@@ -1455,6 +1545,7 @@ CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
     }
     const int da = m_pDragAct.exchange(0);
     bool dragged = m_pDragged.load(); const bool scrolled = m_pScrolled.load();
+    if (m_gestPress) { m_gestPress = false; endGesture(); }   // a pinch or rotation ends with its button
     if (m_frozen) freeze(false);
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
@@ -1668,6 +1759,7 @@ void MacEngine::performSystem(int a) {   // actQ
     case ACT_LOOKUP:   // Quick Look in Finder (Space), Look Up anywhere else (Ctrl+Cmd+D)
         if (frontApp() == L"com.apple.finder") chord(0, mk::Space); else chord(8 | 1, mk::D);
         break;
+    case ACT_SMARTZOOM: postGesture(kGestSmartZoom, 0.0, 0, windowUnderPointer()); break;   // one event, no phase
     case ACT_APPWINDOWS: dockNotify(CFSTR("com.apple.expose.front.awake"), "2"); break;   // App Exposé
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)
@@ -1799,7 +1891,7 @@ void MacEngine::stopFrames(bool again) {   // frameQ
     if (!again) return;
     // A notch queued between the last frame and the flag going down would otherwise wait.
     bool busy;
-    { std::lock_guard<std::mutex> l(g_mutex); busy = m_axV.rem != 0.0 || m_axH.rem != 0.0; }
+    { std::lock_guard<std::mutex> l(g_mutex); busy = m_axV.rem != 0.0 || m_axH.rem != 0.0 || m_gestAdd != 0.0; }
     if (busy || m_autoOn.load()) kick();
 }
 
@@ -1962,9 +2054,9 @@ void MacEngine::timerTick() {   // frameQ
     if (!frameStep(dt)) stopFrames();
 }
 
-// One frame: step the physics by dt and post what moved. False = the glide is over.
+// One frame: step the physics by dt and post what moved. False = nothing is left to do.
 bool MacEngine::frameStep(double dt) {   // frameQ
-    double ev, eh; bool busy, whole, coast; CGEventFlags fl; int autoSpeed;
+    double ev, eh, gadd; bool busy, whole; CGEventFlags fl; int autoSpeed, gkind, ghold;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         ev = stepAxis(m_axV, dt);
@@ -1974,6 +2066,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         fl = m_glideWheel ? m_glideFlags : 0;
         if (!busy) m_glideWheel = false;
         autoSpeed = clampIdx(g_cfg.autoSpeed, 3, 1);
+        gadd = m_gestAdd; m_gestAdd = 0.0; gkind = m_gestKind; ghold = m_gestHold;
     }
     const bool autoOn = m_autoOn.load();
     if (autoOn) {   // Autoscroll: speed proportional to how far past the dead zone the hand went
@@ -1991,18 +2084,30 @@ bool MacEngine::frameStep(double dt) {   // frameQ
     if (!whole) m_nv.acc = m_nh.acc = 0.0;   // a whole-notch glide cut short leaves nothing behind
     if (whole && !autoOn) {
         int nv = m_nv.take(ev, busy), nh = m_nh.take(eh, busy);
-        if (nv || nh) postScroll(kCGScrollEventUnitLine, nv, nh, 0, fl);
+        if (nv || nh) postScroll(kCGScrollEventUnitLine, nv, nh, fl);
     } else {
-        // A hand is on the content only while a button drags it (pan, autoscroll): that is a
-        // gesture. Everything a wheel sets off is a flick: one Began frame, then momentum.
-        coast = !autoOn && m_pDragAct.load() == 0;
-        FrameOut o = m_out.step(ev, eh, going, coast);
-        if (o.pre == 1)      postScroll(kCGScrollEventUnitPixel, 0, 0, kPhaseEnded, fl);
-        else if (o.pre == 2) postScroll(kCGScrollEventUnitPixel, 0, 0, 0, fl, kMomentumEnd);
-        if (o.dy || o.dx) postScroll(kCGScrollEventUnitPixel, o.dy, o.dx, o.phase, fl, o.momentum);
-        if (o.end) postScroll(kCGScrollEventUnitPixel, 0, 0, o.endMomentum ? 0 : kPhaseEnded, fl, o.endMomentum ? kMomentumEnd : 0);
+        FrameOut o = m_out.step(ev, eh, going);
+        if (o.dy || o.dx) postScroll(kCGScrollEventUnitPixel, o.dy, o.dx, fl);
     }
-    return going;
+    // Pinch / rotate: this frame's share of what the wheel or the drag has asked for.
+    bool gesturing = false;
+    if (gadd != 0.0 || m_gest.active) {
+        if (m_gest.active && gkind != m_gestLive) {   // the other kind takes over
+            postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+            m_gest.reset();
+        }
+        const bool rot = gkind == kGestRotate;
+        const GestureEase::Out g = m_gest.step(gadd, dt, ghold == kGestWheel ? kGestWheelTau : kGestDragTau, ghold == kGestHeld,
+                                               ghold == kGestWheel ? kGestQuietMs : 0.0, rot ? 0.05 : 0.0005);
+        if (g.begin) {
+            m_gestLive = gkind; m_gestTo = windowUnderPointer();   // one gesture stays with the window it began over
+            postGesture(m_gestLive, 0.0, kPhaseBegan, m_gestTo);
+        }
+        if (g.value != 0.0) postGesture(m_gestLive, g.value, kPhaseChanged, m_gestTo);
+        if (g.end) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+        gesturing = g.going;
+    }
+    return going || gesturing;
 }
 
 // ======================================================================= settings
