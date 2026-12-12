@@ -1,0 +1,491 @@
+#include "store.h"
+#include "ini.h"
+#include <cwctype>
+#include <cstdio>
+#include <cstdlib>
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
+std::mutex           g_mutex;
+Config               g_cfg;
+std::vector<BtnMap>  g_maps;
+std::vector<Profile> g_profiles;
+int                  g_activeProf = 0;
+int                  g_nextProfId = 1;
+bool                 g_firstRun = false;
+std::atomic<int>     g_exclGen{1};
+ProfileRules         g_rules;
+
+// config.ini as last read or written. Sections smooly doesn't model ([suggested],
+// [warned], [logitech] "seen" keys) live only here and survive every save.
+static Ini g_ini;
+
+// ---- paths ---------------------------------------------------------------------------
+static bool fileExists(const std::wstring& p) {
+#ifdef _WIN32
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st; return ::stat(toUtf8(p).c_str(), &st) == 0;
+#endif
+}
+static void makeDir(const std::wstring& d) {
+#ifdef _WIN32
+    CreateDirectoryW(d.c_str(), nullptr);
+#else
+    // mkdir -p
+    std::string s = toUtf8(d);
+    for (size_t i = 1; i <= s.size(); i++)
+        if (i == s.size() || s[i] == '/') { std::string part = s.substr(0, i); ::mkdir(part.c_str(), 0755); }
+#endif
+}
+static bool copyFile(const std::wstring& from, const std::wstring& to) {
+#ifdef _WIN32
+    return CopyFileW(from.c_str(), to.c_str(), FALSE) != 0;
+#else
+    FILE* a = std::fopen(toUtf8(from).c_str(), "rb"); if (!a) return false;
+    FILE* b = std::fopen(toUtf8(to).c_str(), "wb");   if (!b) { std::fclose(a); return false; }
+    char buf[8192]; size_t n; bool ok = true;
+    while ((n = std::fread(buf, 1, sizeof buf, a)) > 0) if (std::fwrite(buf, 1, n, b) != n) { ok = false; break; }
+    std::fclose(a); ok = std::fclose(b) == 0 && ok;
+    return ok;
+#endif
+}
+static void removeFile(const std::wstring& p) {
+#ifdef _WIN32
+    DeleteFileW(p.c_str());
+#else
+    ::unlink(toUtf8(p).c_str());
+#endif
+}
+static std::wstring envW(const char* name) {
+#ifdef _WIN32
+    wchar_t buf[1024]; std::wstring wn(name, name + strlen(name));
+    DWORD n = GetEnvironmentVariableW(wn.c_str(), buf, 1024);
+    return (n && n < 1024) ? std::wstring(buf, n) : std::wstring();
+#else
+    const char* v = std::getenv(name); return v ? fromUtf8(v) : std::wstring();
+#endif
+}
+
+std::wstring cfgDir() {
+    static std::wstring dir;
+    if (!dir.empty()) return dir;
+    std::wstring home = envW("SMOOLY_HOME");
+    if (!home.empty()) dir = home;
+    else {
+#ifdef _WIN32
+        dir = envW("APPDATA") + L"\\smooly";
+#else
+        std::wstring x = envW("XDG_CONFIG_HOME");
+        dir = (x.empty() ? envW("HOME") + L"/.config" : x) + L"/smooly";
+#endif
+    }
+    makeDir(dir);
+    return dir;
+}
+#ifdef _WIN32
+static const wchar_t kSep = L'\\';
+#else
+static const wchar_t kSep = L'/';
+#endif
+std::wstring cfgPath() { return cfgDir() + kSep + L"config.ini"; }
+std::wstring profPath(int id) {
+    if (id == 0) return cfgPath();
+    return cfgDir() + kSep + L"profile-" + std::to_wstring(id) + L".ini";
+}
+std::wstring profileName(int id) {
+    for (auto& p : g_profiles) if (p.id == id) return p.name;
+    return L"Main";
+}
+
+void copyGlobals(Config& dst, const Config& src) {
+    dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate;
+    dst.theme = src.theme; dst.size = src.size;
+    dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize;
+    dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
+    dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
+    dst.exclude = src.exclude; dst.exclMode = src.exclMode; dst.exclProf = src.exclProf;
+}
+
+bool wildMatch(const wchar_t* p, const wchar_t* s) {
+    const wchar_t* star = nullptr; const wchar_t* ss = s;
+    while (*s) {
+        if (*p == L'?' || towlower((wint_t)*p) == towlower((wint_t)*s)) { p++; s++; continue; }
+        if (*p == L'*') { star = p++; ss = s; continue; }
+        if (star) { p = star + 1; s = ++ss; continue; }
+        return false;
+    }
+    while (*p == L'*') p++;
+    return !*p;
+}
+bool isDeviceRule(const std::wstring& e) { return e.size() > 7 && iequals(e.substr(0, 7), L"device:"); }
+
+// INI keys for the action slots. Click / Double / Triple / Hold keep their pre-1.1 names
+// so older configs load unchanged; the slots added later use a<slot>_<map>.
+static void slotKeys(int t, int i, std::wstring& ka, std::wstring& kk, std::wstring& kt) {
+    static const wchar_t* oa[4] = { L"c", L"d", L"tr", L"h" };
+    static const wchar_t* ok[4] = { L"kc", L"kd", L"kt", L"kh" };
+    static const wchar_t* ot[4] = { L"tc", L"td", L"tt", L"th" };
+    std::wstring n = std::to_wstring(i);
+    if (t < 4) { ka = oa[t] + n; kk = ok[t] + n; kt = ot[t] + n; }
+    else { std::wstring ts = std::to_wstring(t); ka = L"a" + ts + L"_" + n; kk = L"k" + ts + L"_" + n; kt = L"t" + ts + L"_" + n; }
+}
+static std::wstring K(const wchar_t* p, int i) { return p + std::to_wstring(i); }
+
+// ---- load ----------------------------------------------------------------------------
+static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, bool main) {
+    auto I = [&](const wchar_t* sec, const std::wstring& k, int def) { return f.getInt(sec, k.c_str(), def); };
+    // Up to 0.3.0 "enabled" was the Scrolling page's smooth-scroll switch. It is the master
+    // switch now, so an old config carries its value over to scrollOn instead.
+    bool hasScrollOn = f.has(L"scroll", L"scrollOn");
+    c.scrollOn   = hasScrollOn ? I(L"scroll", L"scrollOn", 1) : I(L"scroll", L"enabled", 1);
+    c.smoothness = clampIdx(I(L"scroll", L"smoothness", 3), 6, 3);
+    c.speed      = I(L"scroll", L"speed",      1);
+    c.accel      = I(L"scroll", L"accel",      2);
+    c.reverse    = I(L"scroll", L"reverse",    0);
+    c.horizontal = I(L"scroll", L"horizontal", 1);
+    c.shiftHoriz = clampIdx(I(L"scroll", L"shiftHoriz", 1), 3, 1);
+    c.hspeed     = clampIdx(I(L"scroll", L"hspeed",     1), 4, 1);
+    c.reverseH   = I(L"scroll", L"reverseH",   0);
+    // Speed and acceleration became sliders; the old preset index seeds them once.
+    c.speedPx    = I(L"scroll", L"speedPx", (int)kStepBySpeed[clampIdx(c.speed, 5, 1)]);
+    c.accelAmt   = I(L"scroll", L"accelAmt", (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5));
+    c.accelRamp  = I(L"scroll", L"accelRamp", 5);
+    c.glide      = I(L"scroll", L"glide",   100);
+    c.turbo      = I(L"scroll", L"turbo",    30);
+    c.precise    = I(L"scroll", L"precise",  30);
+    auto lim = [](int& v, int lo, int hi) { if (v < lo) v = lo; if (v > hi) v = hi; };
+    lim(c.speedPx, 30, 600); lim(c.accelAmt, 0, 40); lim(c.accelRamp, 2, 12);
+    lim(c.glide, 40, 250);   lim(c.turbo, 15, 80);   lim(c.precise, 10, 80);
+    // "Smooth the tilt wheel" off used to mean native tilt; that is now a tilt mode.
+    c.tilt       = clampIdx(I(L"scroll", L"tilt", c.horizontal ? 0 : 1), kNumTiltActions, 0);
+    c.ctrlTurbo  = I(L"scroll", L"ctrlTurbo",  0);
+    c.modCtrl    = clampIdx(I(L"scroll", L"modCtrl", c.ctrlTurbo ? 1 : 0), kNumModActions, 0);
+    c.modAlt     = clampIdx(I(L"scroll", L"modAlt",  0), kNumModActions, 0);
+    c.holdDelay  = clampIdx(I(L"buttons2", L"holdDelay", 1), 4, 1);
+    c.dblSpeed   = clampIdx(I(L"buttons2", L"dblSpeed",  1), 4, 1);
+    c.dragZone   = clampIdx(I(L"buttons2", L"dragZone",  1), 4, 1);
+    c.invertDrag = I(L"buttons2", L"invertDrag", 0);
+    c.reverseCS  = I(L"buttons2", L"reverseCS",  0);
+    c.autoSpeed  = clampIdx(I(L"buttons2", L"autoSpeed", 1), 3, 1);
+    c.deskDist   = clampIdx(I(L"buttons2", L"deskDist",  1), 3, 1);
+    c.autoClickHz= clampIdx(I(L"buttons2", L"autoClickHz", 1), 4, 1);
+    c.altDrag    = clampIdx(I(L"buttons2", L"altDrag", 0), 3, 0);
+    c.pointerSpeed = I(L"pointer", L"speed",   0);
+    c.noAccel      = I(L"pointer", L"noAccel", 0);
+    if (c.pointerSpeed < 0 || c.pointerSpeed > 20) c.pointerSpeed = 0;
+    c.stopRev      = I(L"scroll", L"stopRev", 1) ? 1 : 0;
+    c.stopMove     = I(L"scroll", L"stopMove", 0) ? 1 : 0;
+    c.curve        = I(L"pointer", L"curve", 0) ? 1 : 0;
+    c.curveSens    = I(L"pointer", L"curveSens", 10);
+    c.curveAccel   = I(L"pointer", L"curveAccel", 8);
+    c.curveCap     = I(L"pointer", L"curveCap", 30);
+    c.curveOffset  = I(L"pointer", L"curveOffset", 2);
+    lim(c.curveSens, 2, 30); lim(c.curveAccel, 0, 50); lim(c.curveCap, 10, 60); lim(c.curveOffset, 0, 10);
+
+    maps.clear();
+    int n = I(L"buttons", L"count", -1);
+    if (n < 0 && main) {                      // first run: seed MMF-style defaults so it works out of the box
+        BtnMap b4; b4.button = 4; maps.push_back(b4);   // Back: native click
+        BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1;   // Forward: hold+scroll = Zoom, hold+drag = Scroll (pan)
+        maps.push_back(b5);
+        return;
+    }
+    if (n > kMaxMaps) n = kMaxMaps;
+    for (int i = 0; i < n; i++) {
+        BtnMap m;
+        m.button = I(L"buttons", K(L"b", i), 4);
+        m.mods   = I(L"buttons", K(L"m", i), 0) & 15;
+        m.with   = I(L"buttons", K(L"w", i), 0);
+        m.name   = f.getStr(L"buttons", K(L"n", i).c_str()).substr(0, 63);
+        m.scroll = clampIdx(I(L"buttons", K(L"s", i), 0), kNumScrollActions, 0);
+        m.drag   = clampIdx(I(L"buttons", K(L"g", i), 0), kNumDragActions, 0);
+        m.holdDly= clampIdx(I(L"buttons", K(L"hd", i), 0), 5, 0);
+        m.dblSpd = clampIdx(I(L"buttons", K(L"ds", i), 0), 5, 0);
+        m.rep    = I(L"buttons", K(L"rp", i), 0) ? 1 : 0;
+        for (int t = 0; t < T_NUM; t++) {
+            std::wstring ka, kk, kt; slotKeys(t, i, ka, kk, kt);
+            m.act[t] = clampIdx(I(L"buttons", ka, 0), kNumButtonActions, 0);
+            m.key[t] = I(L"buttons", kk, 0);
+            m.txt[t] = f.getStr(L"buttons", kt.c_str()).substr(0, 511);
+        }
+        // Gesture directions used their own short action list before they moved onto
+        // the full one. Translate them the first time this config is read.
+        std::wstring ka, kk, kt; slotKeys(T_GU, i, ka, kk, kt);
+        if (!f.has(L"buttons", ka.c_str())) {
+            static const wchar_t* old[4] = { L"gu", L"gd", L"gl", L"gr" };
+            for (int d = 0; d < 4; d++) {
+                int g = I(L"buttons", K(old[d], i), 0);
+                if (g > 0 && g < (int)(sizeof(kGestureToAction) / sizeof(kGestureToAction[0]))) m.act[T_GU + d] = kGestureToAction[g];
+            }
+        }
+        if (m.button < 1 || m.button > 9) continue;            // 6 / 7 tilt left / right, 8 / 9 Logitech
+        if (m.with == m.button || m.with < 0 || m.with > 5) m.with = 0;
+        if (m.button == 1 && !m.mods && !m.with) continue;     // a plain left click always stays native
+        maps.push_back(m);
+    }
+}
+
+void LoadProfile(const std::wstring& p, Config& c, std::vector<BtnMap>& maps, bool main) {
+    Ini f; f.load(p);
+    loadProfileIni(f, c, maps, main);
+}
+
+void LoadConfig() {
+    std::wstring p = cfgPath();
+    // A crash or power cut mid-save can leave config.ini missing; SaveConfig keeps the
+    // previous good copy next to it, so fall back to that before seeding defaults.
+    if (!fileExists(p) && fileExists(p + L".bak")) copyFile(p + L".bak", p);
+    g_firstRun = !fileExists(p);
+    g_ini = Ini();
+    g_ini.load(p);
+    const Ini& f = g_ini;
+    auto I = [&](const wchar_t* sec, const wchar_t* k, int def) { return f.getInt(sec, k, def); };
+
+    Config c;
+    loadProfileIni(f, c, g_maps, true);
+    bool hasScrollOn = f.has(L"scroll", L"scrollOn");
+    c.enabled    = hasScrollOn ? I(L"scroll", L"enabled", 1) : 1;
+    c.gestures   = I(L"scroll", L"gestures",   0);
+    c.shake      = I(L"scroll", L"shake",      1);
+    c.shakeSens  = clampIdx(I(L"pointer", L"shakeSens", 1), 3, 1);
+    c.shakeSize  = clampIdx(I(L"pointer", L"shakeSize", 1), 3, 1);
+    c.debounce   = clampIdx(I(L"buttons2", L"debounce", 0), 3, 0);
+    c.trail      = I(L"buttons2", L"trail", 1);
+    c.holdPulse  = I(L"buttons2", L"holdPulse", 1);
+    c.onlyListed = I(L"exclude", L"onlyListed", 0);
+    c.logi       = I(L"logitech", L"hidpp", 1) ? 1 : 0;
+    c.smartShift = clampIdx(I(L"logitech", L"smartShift", 0), 6, 0);
+    c.startup    = I(L"scroll", L"startup", 0);   // the engine replaces this with the OS's own answer
+    c.autoUpdate = I(L"scroll", L"autoUpdate", 1);
+    c.theme      = f.getStr(L"cursor", L"theme").substr(0, 127);
+    c.size       = clampIdx(I(L"cursor", L"size", 1), 4, 1);
+    int ex = I(L"exclude", L"count", 0);
+    if (ex > kMaxExclusions) ex = kMaxExclusions;
+    for (int i = 0; i < ex; i++) {
+        std::wstring v = f.getStr(L"exclude", K(L"e", i).c_str());
+        int md = clampIdx(I(L"exclude", K(L"m", i).c_str(), 0), kExclWholeNotch + 1, 0);
+        int pr = I(L"exclude", K(L"p", i).c_str(), 0);
+        if (!v.empty()) { c.exclude.push_back(v); c.exclMode.push_back(md); c.exclProf.push_back(pr); }
+    }
+    g_cfg = c;
+
+    g_profiles.clear();
+    Profile main; main.id = 0; main.name = L"Main"; main.cfg = g_cfg; main.maps = g_maps;
+    g_profiles.push_back(main);
+    g_nextProfId = I(L"profiles", L"nextId", 1);
+    int np = I(L"profiles", L"count", 0);
+    if (np > kMaxProfiles - 1) np = kMaxProfiles - 1;
+    for (int i = 0; i < np; i++) {
+        Profile pr;
+        pr.id = I(L"profiles", K(L"id", i).c_str(), 0);
+        pr.name = f.getStr(L"profiles", K(L"name", i).c_str()).substr(0, 63);
+        if (pr.id <= 0 || pr.name.empty()) continue;
+        LoadProfile(profPath(pr.id), pr.cfg, pr.maps, false);
+        copyGlobals(pr.cfg, g_cfg);
+        if (pr.id >= g_nextProfId) g_nextProfId = pr.id + 1;
+        g_profiles.push_back(pr);
+    }
+    g_activeProf = 0;
+    g_rules = ProfileRules();
+    g_exclGen.fetch_add(1);
+}
+
+// ---- save ----------------------------------------------------------------------------
+static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& maps) {
+    auto W = [&](const wchar_t* k, int v) { f.setInt(L"scroll", k, v); };
+    W(L"scrollOn", c.scrollOn);     W(L"smoothness", c.smoothness);
+    W(L"reverseH", c.reverseH);     W(L"tilt", c.tilt);
+    W(L"speedPx", c.speedPx);       W(L"accelAmt", c.accelAmt);   W(L"accelRamp", c.accelRamp);
+    W(L"glide", c.glide);           W(L"turbo", c.turbo);         W(L"precise", c.precise);
+    W(L"speed",   c.speed);         W(L"accel",      c.accel);
+    W(L"reverse", c.reverse);       W(L"horizontal", c.horizontal);
+    W(L"shiftHoriz", c.shiftHoriz); W(L"hspeed", c.hspeed);
+    W(L"ctrlTurbo", c.ctrlTurbo);
+    W(L"modCtrl", c.modCtrl);       W(L"modAlt", c.modAlt);
+    W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
+    f.setInt(L"pointer", L"speed",   c.pointerSpeed);
+    f.setInt(L"pointer", L"noAccel", c.noAccel);
+    f.setInt(L"pointer", L"curve", c.curve);           f.setInt(L"pointer", L"curveSens", c.curveSens);
+    f.setInt(L"pointer", L"curveAccel", c.curveAccel); f.setInt(L"pointer", L"curveCap", c.curveCap);
+    f.setInt(L"pointer", L"curveOffset", c.curveOffset);
+    f.setInt(L"buttons2", L"holdDelay",  c.holdDelay);
+    f.setInt(L"buttons2", L"dblSpeed",   c.dblSpeed);
+    f.setInt(L"buttons2", L"dragZone",   c.dragZone);
+    f.setInt(L"buttons2", L"invertDrag", c.invertDrag);
+    f.setInt(L"buttons2", L"reverseCS",  c.reverseCS);
+    f.setInt(L"buttons2", L"autoSpeed",  c.autoSpeed);
+    f.setInt(L"buttons2", L"deskDist",   c.deskDist);
+    f.setInt(L"buttons2", L"autoClickHz", c.autoClickHz);
+    f.setInt(L"buttons2", L"altDrag",    c.altDrag);
+    f.removeSection(L"buttons");                                   // clear stale entries
+    f.setInt(L"buttons", L"count", (int)maps.size());
+    for (size_t i = 0; i < maps.size(); i++) {
+        const BtnMap& m = maps[i]; int n = (int)i;
+        f.setInt(L"buttons", K(L"b", n).c_str(), m.button);
+        if (m.mods) f.setInt(L"buttons", K(L"m", n).c_str(), m.mods);
+        if (m.with) f.setInt(L"buttons", K(L"w", n).c_str(), m.with);
+        if (!m.name.empty()) f.setStr(L"buttons", K(L"n", n).c_str(), m.name);
+        f.setInt(L"buttons", K(L"s", n).c_str(), m.scroll);
+        f.setInt(L"buttons", K(L"g", n).c_str(), m.drag);
+        if (m.holdDly) f.setInt(L"buttons", K(L"hd", n).c_str(), m.holdDly);
+        if (m.dblSpd)  f.setInt(L"buttons", K(L"ds", n).c_str(), m.dblSpd);
+        if (m.rep)     f.setInt(L"buttons", K(L"rp", n).c_str(), m.rep);
+        for (int t = 0; t < T_NUM; t++) {
+            std::wstring ka, kk, kt; slotKeys(t, n, ka, kk, kt);
+            if (t < 4 || m.act[t] || t == T_GU) f.setInt(L"buttons", ka.c_str(), m.act[t]);   // T_GU always: marks the new format
+            if (m.key[t]) f.setInt(L"buttons", kk.c_str(), m.key[t]);
+            if (!m.txt[t].empty()) f.setStr(L"buttons", kt.c_str(), m.txt[t]);
+        }
+    }
+}
+
+void SaveProfile(const std::wstring& p, const Config& c, const std::vector<BtnMap>& maps) {
+    Ini f; f.load(p);
+    saveProfileIni(f, c, maps);
+    f.save(p);
+}
+
+PendingSave BuildSave() {
+    PendingSave out;
+    // The live settings belong to the active profile; the global part always goes to config.ini.
+    if (g_activeProf > 0 && g_activeProf < (int)g_profiles.size()) {
+        Profile& pr = g_profiles[g_activeProf];
+        pr.cfg = g_cfg; pr.maps = g_maps;
+        Ini pf; pf.load(profPath(pr.id));            // small file; keeps keys we don't model
+        saveProfileIni(pf, g_cfg, g_maps);
+        out.files.push_back({ profPath(pr.id), pf });
+    } else {
+        if (!g_profiles.empty()) { g_profiles[0].cfg = g_cfg; g_profiles[0].maps = g_maps; }
+        saveProfileIni(g_ini, g_cfg, g_maps);
+    }
+    for (auto& pr : g_profiles) copyGlobals(pr.cfg, g_cfg);
+    Ini& f = g_ini;
+    f.setInt(L"scroll", L"enabled", g_cfg.enabled);
+    f.setInt(L"scroll", L"gestures", g_cfg.gestures);
+    f.setInt(L"scroll", L"shake",   g_cfg.shake);
+    f.setInt(L"scroll", L"startup", g_cfg.startup);
+    f.setInt(L"scroll", L"autoUpdate", g_cfg.autoUpdate);
+    if (!f.has(L"scroll", L"scrollOn")) f.setInt(L"scroll", L"scrollOn", g_profiles.empty() ? g_cfg.scrollOn : g_profiles[0].cfg.scrollOn);
+    f.setStr(L"cursor", L"theme", g_cfg.theme);
+    f.setInt(L"cursor",  L"size",    g_cfg.size);
+    f.setInt(L"pointer",  L"shakeSens",  g_cfg.shakeSens);
+    f.setInt(L"pointer",  L"shakeSize",  g_cfg.shakeSize);
+    f.setInt(L"buttons2", L"debounce",   g_cfg.debounce);
+    f.setInt(L"buttons2", L"trail",      g_cfg.trail);
+    f.setInt(L"buttons2", L"holdPulse",  g_cfg.holdPulse);
+    f.setInt(L"logitech", L"hidpp",      g_cfg.logi);
+    f.setInt(L"logitech", L"smartShift", g_cfg.smartShift);
+    f.removeSection(L"exclude");
+    f.setInt(L"exclude", L"count", (int)g_cfg.exclude.size());
+    f.setInt(L"exclude", L"onlyListed", g_cfg.onlyListed);
+    for (size_t i = 0; i < g_cfg.exclude.size(); i++) {
+        int n = (int)i;
+        f.setStr(L"exclude", K(L"e", n).c_str(), g_cfg.exclude[i]);
+        f.setInt(L"exclude", K(L"m", n).c_str(), i < g_cfg.exclMode.size() ? g_cfg.exclMode[i] : 0);
+        f.setInt(L"exclude", K(L"p", n).c_str(), i < g_cfg.exclProf.size() ? g_cfg.exclProf[i] : 0);
+    }
+    f.removeSection(L"profiles");
+    f.setInt(L"profiles", L"count", (int)g_profiles.size() - 1);
+    f.setInt(L"profiles", L"nextId", g_nextProfId);
+    for (size_t i = 1; i < g_profiles.size(); i++) {
+        f.setInt(L"profiles", K(L"id", (int)i - 1).c_str(), g_profiles[i].id);
+        f.setStr(L"profiles", K(L"name", (int)i - 1).c_str(), g_profiles[i].name);
+    }
+    out.files.push_back({ cfgPath(), g_ini });
+    g_firstRun = false;
+    return out;
+}
+
+void WriteSave(const PendingSave& ps) {
+    static std::mutex writeMx;                       // two writers never interleave on disk
+    std::lock_guard<std::mutex> lk(writeMx);
+    std::wstring p = cfgPath();
+    if (fileExists(p)) copyFile(p, p + L".bak");     // keep the last good copy
+    for (auto& f : ps.files) f.second.save(f.first);
+}
+
+void SaveConfig() { WriteSave(BuildSave()); }
+
+// ---- profiles ------------------------------------------------------------------------
+bool SwapProfile(int k) {
+    if (k < 0 || k >= (int)g_profiles.size()) k = 0;
+    if (k == g_activeProf) return false;
+    g_profiles[g_activeProf].cfg = g_cfg;
+    g_profiles[g_activeProf].maps = g_maps;
+    Config globals = g_cfg;
+    g_cfg = g_profiles[k].cfg; copyGlobals(g_cfg, globals);
+    g_maps = g_profiles[k].maps;
+    g_activeProf = k;
+    return true;
+}
+int CreateProfile(const std::wstring& name) {
+    if ((int)g_profiles.size() >= kMaxProfiles || name.empty()) return -1;
+    Profile np; np.id = g_nextProfId++; np.name = name.substr(0, 63);
+    np.cfg = g_cfg; np.maps = g_maps;
+    g_profiles.push_back(np);
+    SaveProfile(profPath(np.id), np.cfg, np.maps);
+    SaveConfig();
+    return (int)g_profiles.size() - 1;
+}
+void RenameProfile(int k, const std::wstring& name) {
+    if (k <= 0 || k >= (int)g_profiles.size() || name.empty()) return;
+    g_profiles[k].name = name.substr(0, 63);
+    SaveConfig();
+}
+bool DeleteProfile(int k) {
+    if (k <= 0 || k >= (int)g_profiles.size()) return false;
+    if (g_activeProf == k) SwapProfile(0);
+    int id = g_profiles[k].id;
+    for (auto& p : g_cfg.exclProf) if (p == id) p = 0;
+    g_profiles.erase(g_profiles.begin() + k);
+    if (g_activeProf > k) g_activeProf--;
+    if (g_rules.edit == k) g_rules.edit = 0; else if (g_rules.edit > k) g_rules.edit--;
+    if (g_rules.pin == k) g_rules.pin = -1; else if (g_rules.pin > k) g_rules.pin--;
+    g_rules.fg = g_rules.dev = -1;
+    removeFile(profPath(id));
+    SaveConfig();
+    return true;
+}
+
+// ---- flags ---------------------------------------------------------------------------
+bool FlagGet(const wchar_t* sec, const std::wstring& key) { return g_ini.getInt(sec, key.c_str(), 0) != 0; }
+void FlagSet(const wchar_t* sec, const std::wstring& key) {
+    g_ini.setInt(sec, key.c_str(), 1);
+    g_ini.save(cfgPath());
+}
+
+// ---- backup / restore ----------------------------------------------------------------
+static std::wstring stripExt(const std::wstring& f) {
+    size_t dot = f.find_last_of(L'.'), sl = f.find_last_of(L"\\/");
+    return (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) ? f.substr(0, dot) : f;
+}
+bool ExportSettings(const std::wstring& file) {
+    SaveConfig();
+    if (!copyFile(cfgPath(), file)) return false;
+    std::wstring base = stripExt(file);
+    for (size_t i = 1; i < g_profiles.size(); i++)
+        copyFile(profPath(g_profiles[i].id), base + L"-profile-" + std::to_wstring(g_profiles[i].id) + L".ini");
+    return true;
+}
+bool ImportSettings(const std::wstring& file, std::wstring* err) {
+    Ini in;
+    if (!in.load(file)) { if (err) *err = L"Couldn't read the backup file."; return false; }
+    if (!in.hasSection(L"scroll") && !in.hasSection(L"buttons")) { if (err) *err = L"That file isn't a smooly settings backup."; return false; }
+    std::wstring dst = cfgPath();
+    copyFile(dst, dst + L".bak");                     // one undo step
+    if (!copyFile(file, dst)) { if (err) *err = L"Couldn't copy the backup file."; return false; }
+    std::wstring base = stripExt(file);
+    int np = in.getInt(L"profiles", L"count", 0);
+    for (int i = 0; i < np; i++) {
+        int id = in.getInt(L"profiles", K(L"id", i).c_str(), 0);
+        if (id > 0) copyFile(base + L"-profile-" + std::to_wstring(id) + L".ini", profPath(id));
+    }
+    LoadConfig();
+    return true;
+}

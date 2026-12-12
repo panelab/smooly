@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
-#include "../shapes.h"
+#include "../src/core/shapes.h"
 
 static int g_fail = 0;
 static void check(bool ok, const char* what) {
