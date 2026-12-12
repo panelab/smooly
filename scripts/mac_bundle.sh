@@ -22,20 +22,17 @@ if [ -d "$plug/imageformats" ]; then
     find "$plug/imageformats" -type f ! -name 'libqsvg*' -delete
 fi
 
-# QML modules: macdeployqt brings every module the Qt Quick plugins could ever import. smooly
-# imports QtQuick, its Layouts, Window, Templates and the Basic controls; the rest goes.
+# QML plugins: macdeployqt links the modules smooly's QML imports into Resources/qml, but
+# copies every Qt Quick plugin there is into PlugIns/quick (all eight control styles,
+# particles, dialogs...). Keep the ones a module links to.
 qml="$app/Contents/Resources/qml"
-if [ -d "$qml" ]; then
-    for m in QtQuick/Controls/Fusion QtQuick/Controls/Imagine QtQuick/Controls/Material \
-             QtQuick/Controls/Universal QtQuick/Controls/FluentWinUI3 QtQuick/Controls/macOS \
-             QtQuick/Controls/iOS QtQuick/Controls/designer QtQuick/NativeStyle QtQuick/Dialogs \
-             QtQuick/Particles QtQuick/Shapes QtQuick/Effects QtQuick/VectorImage \
-             QtQuick/LocalStorage QtQuick/tooling QtQuick/Timeline QtQuick/Pdf QtQuick/Scene2D \
-             QtQuick/Scene3D QtQuick3D QtQml/XmlListModel QtQml/StateMachine QtTest Qt/labs \
-             QtCore QtNetwork QtMultimedia QtWebEngine QtWebView QtPositioning QtLocation; do
-        rm -rf "${qml:?}/$m"
+if [ -d "$qml" ] && [ -d "$plug/quick" ]; then
+    wanted=$(find "$qml" -type l -name '*.dylib' -exec basename {} \; | sort -u)
+    [ -n "$wanted" ] || { echo "no QML plugin links under $qml: layout changed, not trimming" >&2; exit 1; }
+    for f in "$plug/quick"/*.dylib; do
+        printf '%s\n' "$wanted" | grep -qxF "$(basename "$f")" || rm -f "$f"
     done
-    echo "QML modules kept:"; (cd "$qml" && find . -name qmldir | sed 's|/qmldir$||; s|^\./||' | sort | tr '\n' ' '); echo
+    echo "QML plugins kept: $(printf '%s' "$wanted" | tr '\n' ' ')"
 fi
 
 # Frameworks: keep what something still links to (the app, the plugins and QML modules that
