@@ -265,4 +265,4 @@ ctest --test-dir build --output-on-failure
 ## License
 
 MIT, see [`LICENSE`](LICENSE). Bundles **Bibata** cursors (GPL-3.0 / OFL 1.1); see
-`cursors/ATTRIBUTION.txt`. 
+`cursors/ATTRIBUTION.txt`.

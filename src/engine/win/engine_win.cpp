@@ -140,7 +140,7 @@ static std::atomic<bool> g_actReady{false};
 static std::atomic<int>      g_pBtn{0};        // button code of the active press (0 = none)
 static std::atomic<LONGLONG> g_pDownAt{0};
 static std::atomic<bool>     g_pHoldFired{false};
-static std::atomic<bool>     g_pPressFired{false};  // click already fired on the press (smooly rule, see WM_*BUTTONDOWN)
+static std::atomic<bool>     g_pPressFired{false};  // click already fired on the press (see WM_*BUTTONDOWN)
 static std::atomic<bool>     g_pScrolled{false};
 static std::atomic<int>      g_pHoldAction{0}; // hold action of the active press
 static std::atomic<int>      g_pHoldCombo{0};  // hold key-combo (if hold action = shortcut)
@@ -159,7 +159,7 @@ static std::atomic<bool>     g_grabApplied{false}; // anim: the hand cursor is c
 static void ApplyGrabCursor();     // install a Figma-style grab hand as every cursor (anim thread)
 static void ReleaseGrabCursor();   // restore the theme cursors when the grab ends
 static int      g_lastClickBtn = 0; static LONGLONG g_lastClickAt = 0;   // click cycle (hook only)
-static int      g_clickLevel   = 0;                 // smooly click level: 1 single, 2 double, 3 triple (hook only)
+static int      g_clickLevel   = 0;                 // click level: 1 single, 2 double, 3 triple (hook only)
 static LONG     g_dragLastX = 0, g_dragLastY = 0; static int g_dragTotal = 0, g_dragAccX = 0;  // drag (hook only)
 static LONGLONG g_dragLastT = 0; static double g_dragVX = 0, g_dragVY = 0;  // drag velocity for inertia (hook only, units/ms)
 static LONG     g_gestDx = 0, g_gestDy = 0;         // gesture net displacement while a Gesture button is held (hook only)
@@ -2674,8 +2674,7 @@ static void AnimationLoop() {
 
         // Pace to an *absolute* frame deadline so events go out evenly spaced —
         // sleeping a fixed amount after variable work makes the period drift.
-        // Pace to the refresh rate of the screen the cursor is on (it drives its
-        // animation from the display link for the same reason): a fixed 120 Hz beats
+        // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
         // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
         // just makes the app repaint twice per frame for nothing.
         if (nextDue == 0) frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor());

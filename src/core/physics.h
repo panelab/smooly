@@ -16,16 +16,15 @@ struct ScrollAxis {
 // then brings it to a stop below speed vs.
 struct Curve { double baseMs, a, b, vs; };
 
-// ---- scroll physics: the smooly "HybridCurve" model ------------------
+// ---- scroll physics: cruise, then drag ---------------------------------------
 // A notch first CRUISES at a constant speed (a linear "base curve"), then hands off
 // to a physical DRAG curve v'(t) = -a·v(t)^b that decays to a stop. The cruise gives
 // an immediate, controlled response; the drag tail is what makes the glide read as
 // real momentum rather than a timed animation landing on a mark.
 //
-// Constants come from ScrollConfig.swift (px/s), converted to smooly's
-// units/ms (120 wheel units = one notch, ~2 units per pixel):
+// Constants are tuned in px/s and converted to smooly's units/ms (120 wheel units = one notch, ~2 units per pixel):
 //        a_ms = a_px · 500^(b-1) / 1000        v_ms = v_px · 0.002
-// e.g. most-used pair (dragCoefficient 15, dragExponent 1.05) -> a_ms 0.0205.
+// e.g. drag coefficient 15, exponent 1.05 -> a_ms 0.0205.
 //   index: 0 Off · 1 Low · 2 Medium · 3 High · 4 Very High · 5 Buttery
 static const double kBaseMsBySmoothness[6] = { 0.0, 90.0,   140.0,  190.0,  220.0,   260.0   };
 static const double kDragExp[6]            = { 1.0, 1.05,   1.05,   1.00,   0.90,    0.70    };

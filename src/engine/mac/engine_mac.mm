@@ -1437,8 +1437,8 @@ void MacEngine::performSystem(int a) {   // actQ
 }
 
 // ======================================================================= frames
-// The display the pointer is on sets the frame rate (it drives its animation
-// from the display link for the same reason). Asked once per glide, never per frame.
+// The display the pointer is on sets the frame rate, so a glide matches its refresh.
+// Asked once per glide, never per frame.
 static double refreshHz() {
     CGPoint p = cursorPos();
     CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;

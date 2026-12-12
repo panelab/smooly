@@ -18,7 +18,7 @@ namespace smooly { namespace mac {
 
 // Wheel units (120 = one notch, the unit physics.h works in) to pixels. The physics was
 // tuned at ~2 units per pixel (see physics.h), so a native 120-unit notch is 60 px and the
-// default Speed (150) is 75 px a notch, close to what smooly scrolls.
+// default Speed (150) is 75 px a notch.
 static const double kPxPerUnit = 0.5;
 
 // CGScrollPhase values (kCGScrollPhaseBegan / Changed / Ended); keycheck.cpp asserts them.

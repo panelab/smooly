@@ -190,7 +190,7 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
 
     maps.clear();
     int n = I(L"buttons", L"count", -1);
-    if (n < 0 && main) {                      // first run: seed smooly-style defaults so it works out of the box
+    if (n < 0 && main) {                      // first run: seed sensible defaults so it works out of the box
         BtnMap b4; b4.button = 4; maps.push_back(b4);   // Back: native click
         BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1;   // Forward: hold+scroll = Zoom, hold+drag = Scroll (pan)
         maps.push_back(b5);

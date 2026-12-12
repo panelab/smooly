@@ -227,7 +227,7 @@ static const int kDeskPx     = 180; // horizontal drag per desktop switch
 static const int kNavPx      = 120; // horizontal drag per back/forward navigation
 static const int kSwiftMul   = 4;   // Fast (swift) scroll distance multiplier
 
-// Drag-to-scroll (pan/grab) feel — routes through the smooth engine, smooly-style.
+// Drag-to-scroll (pan/grab) feel — routes through the smooth engine.
 static const double kDragPanUnits  = 2.2;   // wheel units emitted per pixel of drag (~content vs hand speed)
 static const double kDragGlideMs   = 16.0;  // SHORT cruise while dragging — tight tracking, no lag balloon
 static const double kInertiaMinVel = 1.2;   // min release speed (units/ms) to start a coast
