@@ -149,7 +149,7 @@ jobs:
           cache: true
       - name: Build and test
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build libxkbcommon-x11-0 libxcb-cursor0 libfuse2
+          sudo apt-get update && sudo apt-get install -y ninja-build libgl-dev libegl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libfuse2
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build build
           ctest --test-dir build --output-on-failure
