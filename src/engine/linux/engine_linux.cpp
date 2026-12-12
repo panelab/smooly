@@ -273,7 +273,7 @@ static bool gnomeDesktop() {
 
 // Mirrors the no-op cases in actions.cpp.
 std::vector<int> LinuxEngine::unavailableActions() const {
-    std::vector<int> v = { 40, 41, ACT_SPEEDCYCLE, ACT_AUDIOOUT, ACT_APPWINDOWS };
+    std::vector<int> v = { 40, 41, ACT_SPEEDCYCLE, ACT_AUDIOOUT, ACT_APPWINDOWS, ACT_LOOKUP };
     if (hypr::available()) { v.push_back(29); v.push_back(46); }
     return v;
 }

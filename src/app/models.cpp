@@ -276,12 +276,19 @@ void ButtonsModel::restoreDefaults() {
 void ButtonsModel::addCaptured(int code) {
     int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
     if (btn < 1 || btn > 9) return;
-    if (btn == 1 && !mods && !with) { emit message(QStringLiteral("The left button can only be added with a modifier key or another button held.")); return; }
-    if (btn == 2 && !mods && !with) { emit message(QStringLiteral("The right button can only be added with a modifier key or another button held.")); return; }
+    // Messages are "title\nexplanation"; the title may bold a part with <b>.
+    const QString keysHint = b_->isMac() ? QStringLiteral("Hold ⌘, ⌥, ⌃ or ⇧ while you click it, or try another button")
+                                         : b_->platform() == QLatin1String("Linux") ? QStringLiteral("Hold Ctrl, Shift, Alt or Super while you click it, or try another button")
+                                         : QStringLiteral("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
+    if (btn == 1 && !mods && !with) { emit message(QStringLiteral("<b>Primary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 2 && !mods && !with) { emit message(QStringLiteral("<b>Secondary button</b> can't be used\n") + keysHint); return; }
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        for (auto& m : g_maps) if (m.button == btn && m.mods == mods && m.with == with) return;   // already listed
-        if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("That's the most buttons smooly can hold.")); return; }
+        for (auto& m : g_maps) if (m.button == btn && m.mods == mods && m.with == with) {   // already listed
+            emit message(QStringLiteral("<b>%1</b> is already in the list\nIts triggers are below").arg((m.name.empty() ? defaultBtnName(m, b_->isMac()) : W(m.name)).toHtmlEscaped()));
+            return;
+        }
+        if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
         BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
         g_maps.push_back(nm);
     }

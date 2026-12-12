@@ -249,7 +249,7 @@ bool Core::onPress(int b, double now) {
     pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
     pHoldAct_ = m->act[T_HOLD]; pHoldCombo_ = m->key[T_HOLD]; pDrag_ = m->drag;
     if (actTakesText(pHoldAct_)) pHoldText_ = m->txt[T_HOLD]; else pHoldText_.clear();
-    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0;
+    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0 || actRepeats(m->act[T_HOLD]);
     pPrecision_ = false; holdRepNext_ = 0;
     h_.seen();
     kick_ = true;
@@ -404,6 +404,17 @@ void Core::onMotion(int& dx, int& dy, double now) {
             break;
         }
         case 4: if (first) fire(20, 0, {}); break;            // Task View / overview
+        case 15: {                                            // Workspaces & Overview
+            dragAccX_ += inv * dx; dragAccY_ += inv * dy;
+            const int dp = (int)(kDeskPx * deskMul());
+            if (dragAccX_ >= dp) { dragAccX_ = 0; dragAccY_ = 0; fire(22, 0, {}); }   // push right: the workspace to the left
+            else if (dragAccX_ <= -dp) { dragAccX_ = 0; dragAccY_ = 0; fire(23, 0, {}); }
+            else if (!gestFired_ && std::abs(dragAccY_) >= dp * 0.6 && std::abs(dragAccY_) > 2 * std::abs(dragAccX_)) {
+                fire(dragAccY_ < 0 ? 20 : 21, 0, {});           // up: overview · down: show desktop
+                gestFired_ = true; dragAccY_ = 0;
+            }
+            break;
+        }
         case 5: {                                             // navigate back / forward
             dragAccX_ += inv * dx;
             const int np = (int)(kNavPx * deskMul());

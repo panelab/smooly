@@ -821,10 +821,10 @@ void MacEngine::updateMoveTap() {
 }
 
 // Click + Drag modes that keep the pointer still while they act (the hand drives them).
-static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 14; }
+static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 14 || da == 15; }
 // Modes macOS can do. 6 Precision would need pointer warping, 11 / 12 window moves need
 // the Accessibility window API per drag, 13 Rotate needs touch injection: none of those.
-static bool dragSupported(int da) { return da >= 1 && da <= 14 && da != 6 && da != 11 && da != 12 && da != 13; }
+static bool dragSupported(int da) { return da >= 1 && da <= 15 && da != 6 && da != 11 && da != 12 && da != 13; }
 
 void MacEngine::freeze(bool on) {
     if (on == m_frozen) return;
@@ -912,6 +912,17 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         break;
     }
     case 4: if (first) fire(20, 0, L""); break;   // Mission Control
+    case 15: {   // Spaces & Mission Control
+        m_dragAccX += inv * dx; m_dragAccY += inv * dy;
+        const int dp = (int)(kDeskPx * dmul);
+        if (m_dragAccX >= dp) { fire(22, 0, L""); m_dragAccX = 0; m_dragAccY = 0; }        // push right: the Space to the left
+        else if (m_dragAccX <= -dp) { fire(23, 0, L""); m_dragAccX = 0; m_dragAccY = 0; }
+        else if (!m_gestFired && std::abs(m_dragAccY) >= dp * 0.6 && std::abs(m_dragAccY) > 2 * std::abs(m_dragAccX)) {
+            fire(m_dragAccY < 0 ? 20 : ACT_APPWINDOWS, 0, L"");                         // up: Mission Control · down: App Exposé
+            m_gestFired = true; m_dragAccY = 0;
+        }
+        break;
+    }
     case 5: {   // navigate: swipe right = forward
         m_dragAccX += inv * dx;
         const int np = (int)(kNavPx * dmul);
@@ -1255,7 +1266,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
                 m_pBtn.store(btn); m_pressGen++; m_pMap = mi; m_pDownAt = nowMs();
                 m_pHoldFired = false; m_pPressFired = false;
                 m_pHoldAct = holdAct; m_pHoldKey = m->key[T_HOLD]; m_pHoldTxt = m->txt[T_HOLD];
-                m_pHoldMs = holdMs; m_pHoldRep = m->rep != 0;
+                m_pHoldMs = holdMs; m_pHoldRep = m->rep != 0 || actRepeats(m->act[T_HOLD]);
             }
             m_pScrolled.store(false); m_pDragged.store(false); m_pDragAct.store(da);
             managed = true;
@@ -1512,6 +1523,9 @@ void MacEngine::performSystem(int a) {   // actQ
     case 19: mediaKey(nx::Previous); break;
     case 20: dockNotify(CFSTR("com.apple.expose.awake"), nullptr); break;        // Mission Control
     case 21: dockNotify(CFSTR("com.apple.showdesktop.awake"), "1"); break;    // Show desktop
+    case ACT_LOOKUP:   // Quick Look in Finder (Space), Look Up anywhere else (Ctrl+Cmd+D)
+        if (frontApp() == L"com.apple.finder") chord(0, mk::Space); else chord(8 | 1, mk::D);
+        break;
     case ACT_APPWINDOWS: dockNotify(CFSTR("com.apple.expose.front.awake"), "2"); break;   // App Exposé
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)

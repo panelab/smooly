@@ -226,7 +226,7 @@ QString Backend::actionLabel(int a) const {
         { 10, "Hold Control" }, { 12, "Hold Option" }, { 13, "Hold Command" },
         { 20, "Mission Control" }, { 22, "Space to the left" }, { 23, "Space to the right" },
         { 30, "Full screen on / off" }, { 31, "Screenshot (selection)" }, { 32, "Lock screen" },
-        { 41, "Emoji & Symbols" }, { 45, "Spotlight" }, { 66, "App Exposé (app windows)" },
+        { 41, "Emoji & Symbols" }, { 45, "Spotlight" }, { 66, "App Exposé (app windows)" }, { 67, "Look up & Quick Look" },
     };
     static const L linux_[] = {
         { 12, "Hold Alt" }, { 13, "Hold Super" }, { 20, "Overview" }, { 22, "Workspace left" },
@@ -244,10 +244,12 @@ QString Backend::platformWords(const QString& s) const {
     if (isMac()) {
         if (s == QLatin1String("Task View")) return QStringLiteral("Mission Control");
         if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch Space");
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Spaces & Mission Control");
         if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
     } else if (platform() == QLatin1String("Linux")) {
         if (s == QLatin1String("Task View")) return QStringLiteral("Overview");
         if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch workspace");
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Workspaces & Overview");
         if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
     }
     return s;

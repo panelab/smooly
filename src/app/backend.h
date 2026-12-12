@@ -57,7 +57,7 @@ public:
     Q_INVOKABLE void restoreDefaults();
 
     void rebuild();
-    void addCaptured(int code);                                 // button | mods<<4 | with<<8
+    Q_INVOKABLE void addCaptured(int code);                     // button | mods<<4 | with<<8
 signals:
     void structureChanged();
     void message(const QString& text);

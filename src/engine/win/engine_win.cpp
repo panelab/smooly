@@ -153,7 +153,7 @@ static std::atomic<int>      g_pendAction{0};  // deferred single-click action
 static std::atomic<int>      g_pendCombo{0};
 static std::wstring          g_pendText;       // deferred single-click text (guarded)
 static std::atomic<LONGLONG> g_pendDeadline{0};
-static std::atomic<int>      g_dragCmd{0};     // 1 desktop-left · 2 desktop-right · 3 Task View · 4 Back · 5 Forward
+static std::atomic<int>      g_dragCmd{0};     // 1 desktop-left · 2 desktop-right · 3 Task View · 4 Back · 5 Forward · 6 Show desktop
 static std::atomic<bool>     g_grabWant{false};    // hook: a Grab (hand-pan) drag is active
 static std::atomic<bool>     g_grabApplied{false}; // anim: the hand cursor is currently installed
 static void ApplyGrabCursor();     // install a Figma-style grab hand as every cursor (anim thread)
@@ -1503,6 +1503,15 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         else if (g_dragAccX <= -np) { g_dragCmd.store(4); g_dragAccX = 0; wakeAnim(); }  // left -> back
                     }
                     else if (da == 4 && first) { g_dragCmd.store(3); wakeAnim(); }     // Task View
+                    else if (da == 15) {           // Desktops & Task View
+                        g_dragAccX += inv * dx; g_dragAccY += inv * dy;
+                        const int dp = (int)(kDeskPx * deskMul());
+                        if (g_dragAccX >= dp) { g_dragCmd.store(1); g_dragAccX = 0; g_dragAccY = 0; wakeAnim(); }        // push right: desktop to the left
+                        else if (g_dragAccX <= -dp) { g_dragCmd.store(2); g_dragAccX = 0; g_dragAccY = 0; wakeAnim(); }
+                        else if (!g_gestFired && std::abs(g_dragAccY) >= dp * 0.6 && std::abs(g_dragAccY) > 2 * std::abs(g_dragAccX)) {
+                            g_dragCmd.store(g_dragAccY < 0 ? 3 : 6); g_gestFired = true; g_dragAccY = 0; wakeAnim();   // up: Task View · down: Show desktop
+                        }
+                    }
                     else if (da == 13) {           // Rotate: sideways travel turns a two-finger touch
                         if (first) { g_rotCX.store(g_pressX); g_rotCY.store(g_pressY); }
                         int q = (int)std::lround(inv * dx * kRotateDegPerPx * 100.0);
@@ -1602,7 +1611,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_pHoldFired.store(false); g_pScrolled.store(false); g_pDragged.store(false); g_pPressFired.store(false);
                 g_pHoldAction.store(m->act[T_HOLD]); g_pHoldCombo.store(m->key[T_HOLD]); g_pDragAction.store(m->drag);
                 g_pHoldText = m->txt[T_HOLD];
-                g_pHoldMs.store(holdMsFor(m)); g_pHoldRep.store(m->rep != 0);
+                g_pHoldMs.store(holdMsFor(m)); g_pHoldRep.store(m->rep != 0 || actRepeats(m->act[T_HOLD]));
                 managed = true;
                 // Fire a click as early as possible:
                 //   · a higher click level exists  -> must wait out the double-click window
@@ -2487,6 +2496,7 @@ static void AnimationLoop() {
             else if (dc == 3) PerformKeyCombo((8 << 8) | VK_TAB);     // Task View
             else if (dc == 4) PerformButtonAction(4);                // Back
             else if (dc == 5) PerformButtonAction(5);                // Forward
+            else if (dc == 6) PerformButtonAction(21);               // Show desktop
         }
         if (ULONGLONG cd = g_copyDeadline.load())                       // C + drag-select = auto-copy (deferred)
             if (GetTickCount64() >= cd) { g_copyDeadline.store(0); PerformButtonAction(2); }
@@ -3760,7 +3770,7 @@ public:
         g_ev = smooly::EngineEvents();
     }
 
-    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS }; }   // macOS only
+    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP }; }   // macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;

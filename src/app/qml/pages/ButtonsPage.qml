@@ -25,6 +25,13 @@ Page {
             id: capHover
             onHoveredChanged: App.capturing = hovered
         }
+        // A plain left or right click is never captured (it reaches this field like any
+        // click): say why nothing was added rather than doing nothing.
+        TapHandler {
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            acceptedModifiers: Qt.NoModifier
+            onTapped: (pt, button) => App.buttons.addCaptured(button === Qt.RightButton ? 2 : 1)
+        }
         Component.onDestruction: App.capturing = false
     }
     Caption {
