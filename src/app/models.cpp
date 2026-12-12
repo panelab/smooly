@@ -184,7 +184,7 @@ void ButtonsModel::changedRow(int map, int slot) {
     for (int i = 0; i < (int)rows_.size(); i++)
         if (rows_[i].kind == 1 && rows_[i].map == map && rows_[i].slot == slot) {
             QModelIndex ix = index(i);
-            emit dataChanged(ix, ix, { ValueRole, ValueTextRole, NeedsKeyRole, NeedsTextRole, TextRole, DetailRole });
+            emit dataChanged(ix, ix, { ValueRole, ValueTextRole, NeedsKeyRole, NeedsTextRole, TextRole, DetailRole, RepeatRole });
             return;
         }
 }
