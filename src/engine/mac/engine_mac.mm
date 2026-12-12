@@ -985,10 +985,11 @@ CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phas
     in.py = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1);
     in.px = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2);
     const TrackpadOut o = m_tp.apply(in, flip, scale, swap);
-    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, o.fy);
-    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, o.fx);
+    // Line deltas first: setting one also overwrites that axis's fixed-point delta.
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, o.ly);
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2, o.lx);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, o.fy);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, o.fx);
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, o.py);
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, o.px);
     if (modAct != 0) {
