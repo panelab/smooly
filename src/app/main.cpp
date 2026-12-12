@@ -106,6 +106,13 @@ public:
             if (qml_->rootObjects().isEmpty()) return;
             win_ = qobject_cast<QQuickWindow*>(qml_->rootObjects().first());
             if (win_) {
+#if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+                // One band, the modern macOS way: the toolbar runs up under the traffic lights.
+                win_->setFlags(win_->flags() | Qt::ExpandedClientAreaHint | Qt::NoTitleBarBackgroundHint);
+                auto inset = [this] { if (win_) b_->setTitleBarInset(win_->safeAreaMargins().top()); };
+                connect(win_, &QWindow::safeAreaMarginsChanged, this, inset);
+                inset();
+#endif
                 connect(win_, &QQuickWindow::visibleChanged, this, [this](bool v) {
                     if (!v) { b_->setCapturing(false); b_->setWindowInFront(false); if (tray_) unload_.start(); }
                 });

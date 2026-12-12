@@ -101,6 +101,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString cursorTheme READ cursorTheme WRITE setCursorTheme NOTIFY cursorThemeChanged)
     Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
+    // Height of the macOS title bar the toolbar is drawn under (0 where there is a separate one).
+    Q_PROPERTY(int titleBarInset READ titleBarInset NOTIFY titleBarInsetChanged)
     Q_PROPERTY(int lastSeen READ lastSeen NOTIFY seen)
     Q_PROPERTY(QObject* buttons READ buttons CONSTANT)
     Q_PROPERTY(QObject* apps READ apps CONSTANT)
@@ -130,6 +132,8 @@ public:
     bool capturing() const { return capturing_; }
     void setCapturing(bool on);
     int lastSeen() const { return lastSeen_; }
+    int titleBarInset() const { return titleBarInset_; }
+    void setTitleBarInset(int px) { if (px != titleBarInset_) { titleBarInset_ = px; emit titleBarInsetChanged(); } }
     QObject* buttons() const { return buttons_; }
     QObject* apps() const { return apps_; }
 
@@ -166,6 +170,7 @@ signals:
     void cursorThemeChanged();
     void frontAppChanged();
     void capturingChanged();
+    void titleBarInsetChanged();
     void seen();
     void notify(const QString& text);                          // the tray shows it
     void showSettingsRequested();
@@ -182,6 +187,7 @@ private:
     QString engineError_, frontApp_, frontAppName_;
     bool capturing_ = false;
     int lastSeen_ = 0;
+    int titleBarInset_ = 0;
     QTimer saveTimer_;
     std::wstring suggestPattern_; int suggestMode_ = 0;
     void saveNow();

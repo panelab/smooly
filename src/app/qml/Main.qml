@@ -43,11 +43,19 @@ ApplicationWindow {
 
     header: Rectangle {
         id: toolbar
-        height: 66
+        height: 66 + App.titleBarInset
         color: Theme.toolbar
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
+        // macOS draws the toolbar under the title bar (App.titleBarInset > 0): its empty
+        // area then moves the window, as a title bar would.
+        DragHandler {
+            enabled: App.titleBarInset > 0
+            target: null
+            onActiveChanged: if (active) win.startSystemMove()
+        }
         Row {
             anchors.centerIn: parent
+            anchors.verticalCenterOffset: App.titleBarInset / 2
             spacing: 4
             Repeater {
                 model: win.pages.length
