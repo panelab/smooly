@@ -75,6 +75,7 @@ public:
     virtual std::vector<DeviceInfo> mice() = 0;
     virtual std::vector<std::wstring> runningApps() = 0;   // candidates for the Apps list
     virtual std::wstring frontApp() = 0;                   // last app in front (not smooly itself)
+    virtual std::wstring frontAppName() { return frontApp(); }   // the same app, as the menu shows it
     virtual std::vector<std::wstring> cursorThemes() { return {}; }
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
 

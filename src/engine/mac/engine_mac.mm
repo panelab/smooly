@@ -392,6 +392,7 @@ public:
     std::vector<DeviceInfo> mice() override;
     std::vector<std::wstring> runningApps() override;
     std::wstring frontApp() override { std::lock_guard<std::mutex> l(m_frontMx); return m_front; }
+    std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
     bool isStartupOn() override;
     void setStartup(bool on) override;

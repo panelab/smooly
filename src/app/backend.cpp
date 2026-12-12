@@ -118,8 +118,8 @@ bool Backend::startEngine() {
     ev.captured = [this, post](int code) { post([this, code] { buttons_->addCaptured(code); }); };
     ev.seen = [this, post] { post([this] { lastSeen_++; emit seen(); }); };
     ev.frontApp = [this, post](const std::wstring& a) {
-        QString s = W(a);
-        post([this, s] { if (s != frontApp_) { frontApp_ = s; emit frontAppChanged(); } });
+        QString s = W(a), n = W(engine_->frontAppName());
+        post([this, s, n] { if (s != frontApp_) { frontApp_ = s; frontAppName_ = n; emit frontAppChanged(); } });
     };
     ev.settingsChangedByEngine = [this, post] { post([this] { onEngineSettingsChanged(); }); };
     ev.profileChanged = [this, post] { post([this] { onEngineSettingsChanged(); }); };

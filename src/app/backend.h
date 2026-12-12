@@ -125,7 +125,8 @@ public:
     int activeProfile() const;
     QString cursorTheme() const;
     void setCursorTheme(const QString& t);
-    QString frontApp() const { return frontApp_; }
+    QString frontApp() const { return frontApp_; }            // the key Apps rules match
+    QString frontAppName() const { return frontAppName_; }    // what the tray menu shows
     bool capturing() const { return capturing_; }
     void setCapturing(bool on);
     int lastSeen() const { return lastSeen_; }
@@ -178,7 +179,7 @@ private:
     ButtonsModel* buttons_ = nullptr;
     AppsModel* apps_ = nullptr;
     QVariantMap caps_;
-    QString engineError_, frontApp_;
+    QString engineError_, frontApp_, frontAppName_;
     bool capturing_ = false;
     int lastSeen_ = 0;
     QTimer saveTimer_;

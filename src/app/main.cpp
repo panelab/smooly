@@ -270,7 +270,7 @@ private:
         enabled_->setChecked(on);
         QString fa = b_->frontApp();
         ignore_->setVisible(!fa.isEmpty());
-        ignore_->setText(QStringLiteral("Ignore %1").arg(fa));
+        ignore_->setText(QStringLiteral("Ignore %1").arg(b_->frontAppName()));
         QString tip = QStringLiteral("smooly");
         if (!on) tip += QStringLiteral(" (paused)");
         else if (b_->activeProfile() > 0) tip += QStringLiteral(": ") + b_->profiles().value(b_->activeProfile()) + QStringLiteral(" profile");
