@@ -1,6 +1,6 @@
 #include "backend.h"
-#ifdef SMOOLY_HAVE_SPARKLE
-#include "updater_mac.h"
+#ifdef SMOOLY_HAVE_UPDATER
+#include "updater.h"
 #endif
 #include "keys.h"
 #include "store.h"
@@ -76,7 +76,7 @@ QVariant SettingsMap::updateValue(const QString& key, const QVariant& input) {
     auto* e = b_->engine();
     if (key == QLatin1String("enabled")) { if (e) e->setMaster(v != 0); emit b_->masterChanged(); }
     else if (key == QLatin1String("startup")) { if (e) e->setStartup(v != 0); }
-#ifdef SMOOLY_HAVE_SPARKLE
+#ifdef SMOOLY_HAVE_UPDATER
     else if (key == QLatin1String("autoUpdate")) smooly::updater::setAutomatic(v != 0);
 #endif
     if (key == QLatin1String("onlyListed")) g_exclGen.fetch_add(1);
@@ -99,8 +99,11 @@ Backend::Backend(QObject* parent) : QObject(parent) {
         { "trackpadDir", c.trackpadDir }, { "trackpadSpeed", c.trackpadSpeed }, { "trackpadMods", c.trackpadMods },
         { "trackpadHint", W(c.trackpadHint) },
     };
-#ifdef SMOOLY_HAVE_SPARKLE
-    caps_["autoUpdate"] = true;   // Sparkle handles updates on macOS
+#ifdef SMOOLY_HAVE_UPDATER
+    // The in-app updater (updater.h) replaces the engine's own check on every platform.
+    engine_->useExternalUpdater();
+    caps_["autoUpdate"] = smooly::updater::available();
+    caps_["updateNote"] = smooly::updater::unavailableReason();
     QTimer::singleShot(0, this, [] { int on; { std::lock_guard<std::mutex> lk(g_mutex); on = g_cfg.autoUpdate; } smooly::updater::start(on != 0); });
 #endif
     // Edits coalesce: a slider drag writes g_cfg every step (the engine sees it live), but
@@ -362,7 +365,7 @@ QString Backend::importSettings(const QUrl& file) {
 }
 void Backend::openUrl(const QString& url) { QDesktopServices::openUrl(QUrl(url)); }
 void Backend::checkForUpdates() {
-#ifdef SMOOLY_HAVE_SPARKLE
+#ifdef SMOOLY_HAVE_UPDATER
     smooly::updater::checkNow();
 #else
     engine_->checkForUpdates(false);

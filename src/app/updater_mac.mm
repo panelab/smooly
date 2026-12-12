@@ -1,6 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Sparkle/Sparkle.h>
-#include "updater_mac.h"
+#include "updater.h"
 
 // smooly lives in the menu bar (LSUIElement), so Sparkle's windows would open behind the
 // app in front. Bring smooly forward whenever Sparkle shows something, and let scheduled
@@ -19,6 +19,8 @@ static SPUStandardUpdaterController* s_ctl = nil;
 static SmoolyUpdaterUI* s_ui = nil;
 
 namespace smooly::updater {
+bool available() { return true; }
+QString unavailableReason() { return {}; }
 void start(bool automatic) {
     if (s_ctl) return;
     s_ui = [SmoolyUpdaterUI new];

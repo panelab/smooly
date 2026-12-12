@@ -15,6 +15,12 @@ Page {
     Label2 { Layout.alignment: Qt.AlignHCenter; text: "smooly"; font.pixelSize: 20; font.weight: Font.DemiBold }
     Caption { Layout.alignment: Qt.AlignHCenter; text: "Version " + App.version + " for " + App.platform }
     Caption { Layout.alignment: Qt.AlignHCenter; text: "Made by Nischal Dahal (broisnees). Free and open source." }
+    Caption {   // why this copy doesn't update itself (a package manager owns it)
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignHCenter
+        visible: !App.caps.autoUpdate && (App.caps.updateNote || "") !== ""
+        text: App.caps.updateNote || ""
+    }
     Divider { Layout.topMargin: 8 }
 
     GridLayout {

@@ -2952,6 +2952,7 @@ static void ReleaseGrabCursor() {
 // being offline is quiet. A silent check runs once per launch (the engine's own launch
 // check and the app's, whichever comes first).
 static std::atomic<bool> g_updBusy{false};
+static std::atomic<bool> g_externalUpdater{false};   // the app's WinSparkle updater runs instead
 static std::atomic<bool> g_updQuietDone{false};
 static void RunUpdateCheck(bool silent) {
     if (silent && g_updQuietDone.exchange(true)) return;
@@ -3667,7 +3668,7 @@ static void ControlThread() {
     SetTimer(w, TIMER_COEXIST, 20000, nullptr);
     // Silent launch check: says nothing unless there's actually a newer release, so a
     // missing connection stays quiet. Delayed so it never competes with startup work.
-    if (g_cfg.autoUpdate) SetTimer(w, TIMER_UPDATE, 8000, nullptr);
+    if (g_cfg.autoUpdate && !g_externalUpdater.load()) SetTimer(w, TIMER_UPDATE, 8000, nullptr);
     // Watch foreground changes so the exclusion check stays off the hook's hot path.
     g_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                FgProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -3863,6 +3864,7 @@ public:
     bool isStartupOn() override { return IsStartupOn(); }
     void setStartup(bool on) override { SetStartup(on); }
     void checkForUpdates(bool quiet) override { RunUpdateCheck(quiet); }
+    void useExternalUpdater() override { g_externalUpdater.store(true); }
 
 private:
     void post(UINT msg, WPARAM w = 0) { if (HWND h = g_wnd) PostMessageW(h, msg, w, 0); }

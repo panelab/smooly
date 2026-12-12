@@ -62,6 +62,65 @@ target_link_libraries(smooly PRIVATE
   ${SMOOLY_ENGINE} smooly_core
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)
 
+# ---- In-app updates (see updater.h) ----------------------------------------------------
+# Every platform reads a signed appcast from the latest release. The public half of the
+# EdDSA key is built in; the private half is the release workflow's SPARKLE_ED_PRIVATE_KEY
+# secret. Cache entries so a test build can use its own feed and key.
+option(SMOOLY_UPDATER "Build in the in-app updater (Sparkle / WinSparkle / AppImage)" ON)
+set(SMOOLY_UPDATE_KEY "pKvayPnpOjVsZ1mBt344cCP/VFX12i5uVffi+lIKW6I=" CACHE STRING "EdDSA public key updates are signed with")
+set(SMOOLY_SPARKLE_FEED "https://github.com/panelab/smooly/releases/latest/download/appcast.xml" CACHE STRING "macOS: Sparkle appcast URL")
+set(SMOOLY_SPARKLE_KEY "${SMOOLY_UPDATE_KEY}")
+if(SMOOLY_UPDATER)
+  target_compile_definitions(smooly PRIVATE SMOOLY_HAVE_UPDATER=1 SMOOLY_UPDATE_KEY="${SMOOLY_UPDATE_KEY}")
+  if(APPLE)
+    # Sparkle, downloaded once at configure time (pinned by hash), linked and embedded.
+    set(SPARKLE_VERSION 2.10.1)
+    set(SPARKLE_DIR ${CMAKE_BINARY_DIR}/_deps/sparkle-${SPARKLE_VERSION})
+    if(NOT EXISTS ${SPARKLE_DIR}/Sparkle.framework)
+      file(DOWNLOAD https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz
+           ${CMAKE_BINARY_DIR}/_deps/Sparkle-${SPARKLE_VERSION}.tar.xz
+           EXPECTED_HASH SHA256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27 TLS_VERIFY ON)
+      file(MAKE_DIRECTORY ${SPARKLE_DIR})
+      execute_process(COMMAND tar -xJf ${CMAKE_BINARY_DIR}/_deps/Sparkle-${SPARKLE_VERSION}.tar.xz -C ${SPARKLE_DIR} Sparkle.framework
+                      RESULT_VARIABLE sparkle_rc)
+      if(NOT sparkle_rc EQUAL 0)
+        message(FATAL_ERROR "Could not unpack Sparkle")
+      endif()
+    endif()
+    target_sources(smooly PRIVATE updater_mac.mm)
+    set_source_files_properties(updater_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_options(smooly PRIVATE -F${SPARKLE_DIR})
+    target_link_options(smooly PRIVATE -F${SPARKLE_DIR} -framework Sparkle -Wl,-rpath,@executable_path/../Frameworks)
+    add_custom_command(TARGET smooly POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks"
+      COMMAND rm -rf "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks/Sparkle.framework"
+      COMMAND ditto "${SPARKLE_DIR}/Sparkle.framework" "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks/Sparkle.framework"
+      COMMENT "Embedding Sparkle.framework"
+      VERBATIM)
+  elseif(WIN32)
+    # WinSparkle, downloaded once at configure time (pinned by hash); its DLL ships next to smooly.exe.
+    set(WINSPARKLE_VERSION 0.9.4)
+    set(WINSPARKLE_DIR ${CMAKE_BINARY_DIR}/_deps/WinSparkle-${WINSPARKLE_VERSION})
+    if(NOT EXISTS ${WINSPARKLE_DIR}/include/winsparkle.h)
+      file(DOWNLOAD https://github.com/vslavik/winsparkle/releases/download/v${WINSPARKLE_VERSION}/WinSparkle-${WINSPARKLE_VERSION}.zip
+           ${CMAKE_BINARY_DIR}/_deps/WinSparkle-${WINSPARKLE_VERSION}.zip
+           EXPECTED_HASH SHA256=6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976 TLS_VERIFY ON)
+      file(ARCHIVE_EXTRACT INPUT ${CMAKE_BINARY_DIR}/_deps/WinSparkle-${WINSPARKLE_VERSION}.zip DESTINATION ${CMAKE_BINARY_DIR}/_deps)
+    endif()
+    target_sources(smooly PRIVATE updater_win.cpp)
+    target_include_directories(smooly PRIVATE ${WINSPARKLE_DIR}/include)
+    target_link_libraries(smooly PRIVATE ${WINSPARKLE_DIR}/x64/Release/WinSparkle.lib)
+    add_custom_command(TARGET smooly POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WINSPARKLE_DIR}/x64/Release/WinSparkle.dll" "$<TARGET_FILE_DIR:smooly>"
+      VERBATIM)
+  else()
+    target_sources(smooly PRIVATE updater_linux.cpp sigcheck.cpp
+      ${PROJECT_SOURCE_DIR}/third_party/tweetnacl/tweetnacl.c)
+    target_include_directories(smooly PRIVATE ${PROJECT_SOURCE_DIR}/third_party/tweetnacl)
+    target_link_libraries(smooly PRIVATE Qt6::Network)
+  endif()
+endif()
+
 if(WIN32)
   set_target_properties(smooly PROPERTIES WIN32_EXECUTABLE TRUE)
   target_link_libraries(smooly PRIVATE dwmapi)
@@ -83,41 +142,6 @@ elseif(APPLE)
   # old "allowed" switch no longer applies. Signing with a real identity (an "Apple
   # Development" certificate is enough; see `security find-identity -v -p codesigning`)
   # keeps the permission across rebuilds.
-  # Sparkle: in-app updates. The framework is downloaded once at configure time (pinned by
-  # hash), linked, and copied into the bundle. Releases publish a signed appcast.xml next to
-  # the disk image; the app reads it from the latest release.
-  option(SMOOLY_SPARKLE "macOS: build in Sparkle for in-app updates" ON)
-  if(SMOOLY_SPARKLE)
-    set(SPARKLE_VERSION 2.10.1)
-    set(SPARKLE_DIR ${CMAKE_BINARY_DIR}/_deps/sparkle-${SPARKLE_VERSION})
-    if(NOT EXISTS ${SPARKLE_DIR}/Sparkle.framework)
-      file(DOWNLOAD https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz
-           ${CMAKE_BINARY_DIR}/_deps/Sparkle-${SPARKLE_VERSION}.tar.xz
-           EXPECTED_HASH SHA256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27 TLS_VERIFY ON)
-      file(MAKE_DIRECTORY ${SPARKLE_DIR})
-      execute_process(COMMAND tar -xJf ${CMAKE_BINARY_DIR}/_deps/Sparkle-${SPARKLE_VERSION}.tar.xz -C ${SPARKLE_DIR} Sparkle.framework
-                      RESULT_VARIABLE sparkle_rc)
-      if(NOT sparkle_rc EQUAL 0)
-        message(FATAL_ERROR "Could not unpack Sparkle")
-      endif()
-    endif()
-    target_sources(smooly PRIVATE updater_mac.mm)
-    set_source_files_properties(updater_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_compile_definitions(smooly PRIVATE SMOOLY_HAVE_SPARKLE=1)
-    target_compile_options(smooly PRIVATE -F${SPARKLE_DIR})
-    target_link_options(smooly PRIVATE -F${SPARKLE_DIR} -framework Sparkle -Wl,-rpath,@executable_path/../Frameworks)
-    add_custom_command(TARGET smooly POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks"
-      COMMAND rm -rf "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks/Sparkle.framework"
-      COMMAND ditto "${SPARKLE_DIR}/Sparkle.framework" "$<TARGET_BUNDLE_CONTENT_DIR:smooly>/Frameworks/Sparkle.framework"
-      COMMENT "Embedding Sparkle.framework"
-      VERBATIM)
-  endif()
-  # Where updates come from and the public half of the key they are signed with (the private
-  # half is the SPARKLE_ED_PRIVATE_KEY secret of the release workflow). Cache entries so a
-  # test build can point at its own feed and key.
-  set(SMOOLY_SPARKLE_FEED "https://github.com/panelab/smooly/releases/latest/download/appcast.xml" CACHE STRING "macOS: Sparkle appcast URL")
-  set(SMOOLY_SPARKLE_KEY "pKvayPnpOjVsZ1mBt344cCP/VFX12i5uVffi+lIKW6I=" CACHE STRING "macOS: Sparkle EdDSA public key")
   set(SMOOLY_CODESIGN_IDENTITY "" CACHE STRING "macOS: identity to sign smooly.app with after each build (empty = ad-hoc)")
   if(SMOOLY_CODESIGN_IDENTITY)
     add_custom_command(TARGET smooly POST_BUILD

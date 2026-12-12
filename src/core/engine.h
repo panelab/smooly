@@ -94,6 +94,7 @@ public:
     virtual bool isStartupOn() = 0;                        // launch at login
     virtual void setStartup(bool on) = 0;
     virtual void checkForUpdates(bool quiet) { (void)quiet; }
+    virtual void useExternalUpdater() {}           // the app updates itself: skip the engine's own check
 };
 
 std::unique_ptr<Engine> createEngine();
