@@ -40,7 +40,7 @@ Page {
         horizontalAlignment: Text.AlignHCenter
         text: App.engineError !== ""
               ? "Buttons can be added once smooly can reach your mouse (see General)."
-              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Hold a key or another mouse button at the same time to add a combination."
+              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Hold a key or another mouse button at the same time to add a combination.<br>Then use <b>+ Add a trigger</b> for Double Click, Press and Hold, Click and Drag and more."
     }
 
     // ---- the table
@@ -74,6 +74,7 @@ Page {
                 required property bool needsKey
                 required property bool needsText
                 required property string text
+                required property int repeat
                 width: ListView.view.width
                 sourceComponent: kind === 0 ? headerRow : kind === 1 ? triggerRow : addRow
             }
@@ -114,7 +115,7 @@ Page {
                 onClicked: {
                     const m = row.map
                     const o = App.buttons.buttonOptions(m)
-                    const items = ["Rename…", (o.rep ? "✓ " : "") + "Repeat Hold while held", "Hold delay: " + ["Global", "Short", "Normal", "Long", "Very long"][o.holdDly],
+                    const items = ["Rename…", (o.rep ? "✓ " : "") + "Keep repeating Press and Hold", "Press and Hold after: " + ["Global", "Short", "Normal", "Long", "Very long"][o.holdDly],
                                    "Double-click speed: " + ["Global", "Fast", "Normal", "Relaxed", "System"][o.dblSpd], "Remove this button"]
                     choiceMenu.openFor(this, items, -1, function (i) {
                         if (i === 0) prompt.ask("Name this button", "Shown in the table (empty = the default name).", App.buttons.buttonName(m), function (t) { App.buttons.renameButton(m, t) })
@@ -133,7 +134,7 @@ Page {
         Rectangle {
             readonly property Item row: parent
             id: tr
-            height: 34 + (extra.visible ? extra.height + 6 : 0)
+            height: 34 + (extra.visible ? extra.height + 6 : 0) + (repeatBox.visible ? repeatBox.height + 6 : 0)
             color: (row.index % 2) ? Theme.card : Theme.cardAlt
             readonly property var actionNames: row.list === 1 ? scrollNames : row.list === 2 ? dragNames : buttonNames
             IconButton {
@@ -168,6 +169,19 @@ Page {
                 width: parent.width * 0.55 - 20
                 height: 26
                 sourceComponent: row.needsKey ? keyEditor : textEditor
+            }
+            // Press and Hold: keep firing while the button stays down.
+            Check {
+                id: repeatBox
+                visible: row.repeat >= 0
+                x: parent.width * 0.45 + 12
+                y: 34 + (extra.visible ? extra.height + 6 : 0)
+                width: parent.width * 0.55 - 24
+                text: "Keep repeating while held"
+                checked: row.repeat > 0
+                enabled: row.repeat !== 2
+                caption: row.repeat === 2 ? "Repeats by itself, like holding the key." : ""
+                onToggled: function (on) { App.buttons.setButtonOption(row.map, "rep", on ? 1 : 0) }
             }
             Component {
                 id: keyEditor

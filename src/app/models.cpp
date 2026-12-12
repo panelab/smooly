@@ -12,8 +12,8 @@ static QString slotTitle(int slot) {
     case T_CLICK: return QStringLiteral("Click");
     case T_DBL:   return QStringLiteral("Double Click");
     case T_TRI:   return QStringLiteral("Triple Click");
-    case T_HOLD:  return QStringLiteral("Hold");
-    case T_REL:   return QStringLiteral("Release after Hold");
+    case T_HOLD:  return QStringLiteral("Press and Hold");
+    case T_REL:   return QStringLiteral("Let Go after Holding");
     case T_GU:    return QStringLiteral("Flick up");
     case T_GD:    return QStringLiteral("Flick down");
     case T_GL:    return QStringLiteral("Flick left");
@@ -120,7 +120,7 @@ QHash<int, QByteArray> ButtonsModel::roleNames() const {
     return { { KindRole, "kind" }, { MapRole, "map" }, { SlotRole, "slot" }, { TitleRole, "title" },
              { ValueRole, "value" }, { ValueTextRole, "valueText" }, { ListRole, "list" },
              { DetailRole, "detail" }, { NeedsKeyRole, "needsKey" }, { NeedsTextRole, "needsText" },
-             { TextRole, "text" }, { FirstRole, "first" }, { LastRole, "last" } };
+             { TextRole, "text" }, { FirstRole, "first" }, { LastRole, "last" }, { RepeatRole, "repeat" } };
 }
 
 QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
@@ -146,6 +146,11 @@ QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
     switch (role) {
     case TitleRole: return slotTitle(slot);
     case ValueRole: return value;
+    // Press and Hold only: -1 not a Hold row · 0 fires once · 1 repeats (the button's option)
+    // · 2 repeats by itself (volume, brightness, arrows... autorepeat like their keys).
+    case RepeatRole:
+        if (slot != T_HOLD || value <= 0) return -1;
+        return actRepeats(value) ? 2 : m.rep ? 1 : 0;
     case ListRole: return slot == SLOT_SCROLL ? 1 : slot == SLOT_DRAG ? 2 : 0;
     case NeedsKeyRole: return slot < T_NUM && value == ACT_SHORTCUT;
     case NeedsTextRole: return slot < T_NUM && actTakesText(value);
@@ -263,6 +268,7 @@ void ButtonsModel::setButtonOption(int map, const QString& key, int v) {
         else if (key == "dblSpd") m.dblSpd = clampIdx(v, 5, 0);
         else if (key == "rep") m.rep = v ? 1 : 0;
     }
+    if (key == "rep") changedRow(map, T_HOLD);
     b_->touched();
 }
 void ButtonsModel::restoreDefaults() {

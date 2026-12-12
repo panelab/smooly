@@ -36,7 +36,7 @@ class ButtonsModel : public QAbstractListModel {
     Q_PROPERTY(int buttonCount READ buttonCount NOTIFY structureChanged)
 public:
     enum Roles { KindRole = Qt::UserRole + 1, MapRole, SlotRole, TitleRole, ValueRole, ValueTextRole,
-                 ListRole, DetailRole, NeedsKeyRole, NeedsTextRole, TextRole, FirstRole, LastRole };
+                 ListRole, DetailRole, NeedsKeyRole, NeedsTextRole, TextRole, FirstRole, LastRole, RepeatRole };
     explicit ButtonsModel(Backend* b);
     int rowCount(const QModelIndex& = {}) const override { return (int)rows_.size(); }
     QVariant data(const QModelIndex& idx, int role) const override;
