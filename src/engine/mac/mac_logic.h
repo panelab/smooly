@@ -24,21 +24,34 @@ static const double kPxPerUnit = 0.5;
 // CGScrollPhase values (kCGScrollPhaseBegan / Changed / Ended); keycheck.cpp asserts them.
 enum : int { kPhaseNone = 0, kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4 };
 
+// CGMomentumScrollPhase values (kCGMomentumScrollPhaseBegin / Continue / End).
+enum : int { kMomentumNone = 0, kMomentumBegin = 1, kMomentumContinue = 2, kMomentumEnd = 3 };
+
 struct FrameOut {
     int  dy = 0, dx = 0;       // pixels to post this frame (0, 0 = no movement event)
-    int  phase = kPhaseNone;   // phase of the movement event
-    bool end = false;          // also post a zero-delta kPhaseEnded event after it
+    int  phase = kPhaseNone;   // gesture phase of the movement event, or
+    int  momentum = kMomentumNone;   // its momentum phase (one of the two is set when it moves)
+    int  pre = 0;              // before the movement: 1 post a zero-delta gesture Ended,
+                               // 2 post a zero-delta momentum End
+    bool end = false;          // after it: post a zero-delta end event,
+    bool endMomentum = false;  // a momentum End when set, else a gesture Ended
 };
 
 // Turns one frame of a glide into what to post, carrying sub-pixel remainders so the
-// pixels add up to exactly the distance planned. The first moving frame is Began, the
-// rest Changed, and the frame on which the glide comes to rest posts Ended: what a
-// trackpad sends, which is what Safari & co. need to treat the glide as one gesture
-// (rubber-banding, no "scroll to the end of the page" jumps).
+// pixels add up to exactly the distance planned.
+//
+// The events are phased the way a trackpad flick is: one gesture frame (Began, then Ended)
+// and the rest as momentum (Begin, Continue, End) whenever `coast` is set, which the engine
+// does for everything a wheel sets off. A button dragging the content (pan, autoscroll) is a
+// hand on the page: gesture phase (Began, Changed) until it lets go, then momentum.
+// Apps let a gesture drag a page past its end for as long as it pushes, but give momentum
+// one small bounce and then ignore it. Sent as all-gesture, a fast spin at the top of a
+// page dragged the whole page off screen.
 struct GlideOut {
     double accV = 0.0, accH = 0.0;
-    bool   active = false;     // a Began went out and its Ended has not
-    FrameOut step(double unitsV, double unitsH, bool busy) {
+    bool   active = false;     // a Began / Begin went out and its end has not
+    bool   coasting = false;   // active, and in the momentum part
+    FrameOut step(double unitsV, double unitsH, bool busy, bool coast = false) {
         FrameOut o;
         accV += unitsV * kPxPerUnit;
         accH += unitsH * kPxPerUnit;
@@ -49,11 +62,17 @@ struct GlideOut {
             o.dy = (int)std::lround(accV); o.dx = (int)std::lround(accH);
             accV = accH = 0.0;
         }
-        if (o.dy || o.dx) { o.phase = active ? kPhaseChanged : kPhaseBegan; active = true; }
-        if (!busy && active) { o.end = true; active = false; }
+        if (o.dy || o.dx) {
+            if (!active)                { o.phase = kPhaseBegan; active = true; coasting = false; }
+            else if (!coasting && coast) { o.pre = 1; o.momentum = kMomentumBegin; coasting = true; }
+            else if (coasting && coast)   o.momentum = kMomentumContinue;
+            else if (coasting)          { o.pre = 2; o.phase = kPhaseBegan; coasting = false; }
+            else                          o.phase = kPhaseChanged;
+        }
+        if (!busy && active) { o.end = true; o.endMomentum = coasting; active = false; coasting = false; }
         return o;
     }
-    void reset() { accV = accH = 0.0; active = false; }
+    void reset() { accV = accH = 0.0; active = false; coasting = false; }
 };
 
 // "Scroll in whole notches": the glide's timing, but sent as whole line events (one line

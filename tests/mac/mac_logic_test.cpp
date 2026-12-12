@@ -123,6 +123,54 @@ int main() {
         if (o.end) ended++;
         CHECK(began == 1 && ended == 1 && !out.active, "cut glide: began %d ended %d", began, ended);
     }
+    {   // a wheel glide is a flick: one gesture frame, then momentum
+        // Every stream must read: (Began Changed* Ended (Begin Continue* End)?)+ with exact pixels.
+        auto run = [](double hz, const std::vector<std::pair<int, double>>& notches, int smooth, const char* what) {
+            Curve c = curveFor(smooth, 1.9);
+            ScrollAxis v, h; GlideOut out; const double dt = 1000.0 / hz;
+            std::vector<char> ev; int px = 0, gesturePx = 0, momentumPx = 0; double want = 0; size_t next = 0;
+            for (int f = 0; f < 40000; f++) {
+                while (next < notches.size() && notches[next].first <= f) { planScroll(v, notches[next].second, 1e9, c); want += notches[next].second; next++; }
+                double e = stepAxis(v, dt);
+                bool busy = v.rem != 0.0 || next < notches.size();
+                const bool coast = true;   // what the engine passes for a wheel
+                FrameOut o = out.step(e, 0, busy, coast);
+                if (o.pre == 1) ev.push_back('E'); else if (o.pre == 2) ev.push_back('e');
+                if (o.dy) {
+                    px += o.dy;
+                    CHECK((o.phase != 0) != (o.momentum != 0), "%s: a movement carries exactly one phase", what);
+                    if (o.momentum) momentumPx += o.dy; else gesturePx += o.dy;
+                    ev.push_back(o.phase == kPhaseBegan ? 'B' : o.phase == kPhaseChanged ? 'C' : o.momentum == kMomentumBegin ? 'b' : o.momentum == kMomentumContinue ? 'c' : '?');
+                }
+                if (o.end) ev.push_back(o.endMomentum ? 'e' : 'E');
+                if (!busy) break;
+            }
+            // Grammar: state 0 idle, 1 gesture, 2 after gesture end (momentum may begin), 3 momentum.
+            int st = 0; bool ok = true;
+            for (char ch : ev) {
+                if (ch == 'B')      { ok &= st == 0 || st == 2; st = 1; }
+                else if (ch == 'C') { ok &= st == 1; }
+                else if (ch == 'E') { ok &= st == 1; st = 2; }
+                else if (ch == 'b') { ok &= st == 2; st = 3; }
+                else if (ch == 'c') { ok &= st == 3; }
+                else if (ch == 'e') { ok &= st == 3; st = 0; }
+                else ok = false;
+            }
+            CHECK(ok && (st == 0 || st == 2), "%s: phases out of order", what);
+            CHECK(!out.active && !out.coasting, "%s: idle after the glide", what);
+            CHECK(px == (int)std::lround(want * kPxPerUnit), "%s: %d px, want %.0f", what, px, want * kPxPerUnit);
+            std::printf("%s @%.0fHz: %d px = %d gesture + %d momentum (%.0f%% coasts)\n", what, hz, px, gesturePx, momentumPx, 100.0 * momentumPx / (px ? px : 1));
+            CHECK(gesturePx <= px / 4 + 40, "%s: %d of %d px went out as gesture", what, gesturePx, px);
+            return momentumPx;
+        };
+        for (double hz : { 60.0, 120.0 }) {
+            CHECK(run(hz, { { 0, 230 } }, 5, "one notch") > 0, "a notch's tail is momentum");
+            std::vector<std::pair<int, double>> spin; for (int i = 0; i < 30; i++) spin.push_back({ i * 4, 230.0 * 6 });
+            CHECK(run(hz, spin, 5, "fast spin") > 0, "a spin's tail is momentum");
+            run(hz, { { 0, 230 }, { 60, 230 }, { 120, 230 } }, 5, "notches arriving mid-coast");
+            run(hz, { { 0, 150 } }, 1, "one notch, Low");
+        }
+    }
     {   // tiny glide: one moving frame is Began, then Ended
         GlideOut out;
         FrameOut o = out.step(3.0, 0, false);
