@@ -160,7 +160,7 @@ EOF
         fi
         systemctl --user enable smooly.service >/dev/null 2>&1 &&
             say "smooly will start with your session"
-        [ -z "${RELOGIN:-}" ] && systemctl --user restart smooly.service 2>/dev/null || true
+        if [ -z "${RELOGIN:-}" ]; then systemctl --user restart smooly.service 2>/dev/null || true; fi
     fi
 }
 
@@ -245,7 +245,7 @@ Categories=Settings;HardwareSettings;Utility;
 Keywords=mouse;scroll;smooth;buttons;gestures;
 StartupWMClass=smooly
 EOF
-    has update-desktop-database && update-desktop-database "$appsdir" 2>/dev/null || true
+    if has update-desktop-database; then update-desktop-database "$appsdir" 2>/dev/null || true; fi
     say "Installed smooly $VERSION to $APPDIR"
     case ":$PATH:" in *":$BINDIR:"*) ;; *) warn "$BINDIR isn't on your PATH";; esac
 
