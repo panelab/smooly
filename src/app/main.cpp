@@ -75,6 +75,17 @@ static void applyUiFont() {
     // Text drawn by the platform's rasteriser (hinted, like every other app) rather than
     // Qt Quick's distance fields, which look soft at 11-13 px.
     QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+#ifdef Q_OS_MACOS
+    // On macOS the window is drawn on the CPU. Any Metal render pass after a pause makes the
+    // GPU driver set aside about 88 MB for the process and hold it for a second or more: a
+    // bare CAMetalLayer window does it too, whatever its size. So each time the idle window
+    // redrew (activated, hovered, scrolled) the footprint jumped from 85 to 177 MB. This
+    // window is small and mostly still: the software renderer repaints only what changed
+    // (2-7 ms a frame), needs no GPU context and holds 30 MB less while open.
+    // QT_QUICK_BACKEND or QSG_RHI_BACKEND in the environment still picks the renderer.
+    if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+#endif
 }
 
 class App : public QObject {
@@ -223,12 +234,15 @@ private:
             auto t = std::make_shared<QElapsedTimer>(); t->start();
             auto done = std::make_shared<bool>(false);
             auto conn = std::make_shared<QMetaObject::Connection>();
-            *conn = connect(win_, &QQuickWindow::frameSwapped, this, [this, t, done, conn, times, idx, run] {
+            auto next = [this, t, done, conn, times, idx, run](bool framed) {
                 if (*done) return; *done = true; disconnect(*conn);
-                times->append(t->nsecsElapsed() / 1000);
+                times->append(framed ? t->nsecsElapsed() / 1000 : 0);
                 ++*idx;
                 QTimer::singleShot(20, this, [run] { (*run)(); });
-            });
+            };
+            *conn = connect(win_, &QQuickWindow::frameSwapped, this, [next] { next(true); });
+            // The software renderer draws nothing when nothing changed: no frame to wait for.
+            QTimer::singleShot(250, this, [next] { next(false); });
             steps[*idx]();
             sync->append(t->nsecsElapsed() / 1000);              // GUI-thread work of the edit itself
             win_->update();
