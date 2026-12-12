@@ -1,0 +1,103 @@
+// mac_logic.h: the macOS engine's decisions that need no Apple API, kept apart so
+// tests/mac can build and run them anywhere (no Apple headers in here).
+//
+//   GlideOut   one animation frame of physics output (wheel units) -> whole pixels and the
+//              gesture scroll phase to stamp on the synthetic continuous scroll event
+//   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
+//   pickMap    which BtnMap a press belongs to
+//   gestSlot   which flick slot a Gesture drag lands in
+//
+// Sign conventions are macOS's own throughout: axis 1 positive = scroll up (content
+// moves down), axis 2 positive = scroll left (content moves right).
+#pragma once
+#include <cmath>
+#include <vector>
+#include "config.h"
+
+namespace smooly { namespace mac {
+
+// Wheel units (120 = one notch, the unit physics.h works in) to pixels. The physics was
+// tuned at ~2 units per pixel (see physics.h), so a native 120-unit notch is 60 px and the
+// default Speed (150) is 75 px a notch, close to what Mac Mouse Fix scrolls.
+static const double kPxPerUnit = 0.5;
+
+// CGScrollPhase values (kCGScrollPhaseBegan / Changed / Ended); keycheck.cpp asserts them.
+enum : int { kPhaseNone = 0, kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4 };
+
+struct FrameOut {
+    int  dy = 0, dx = 0;       // pixels to post this frame (0, 0 = no movement event)
+    int  phase = kPhaseNone;   // phase of the movement event
+    bool end = false;          // also post a zero-delta kPhaseEnded event after it
+};
+
+// Turns one frame of a glide into what to post, carrying sub-pixel remainders so the
+// pixels add up to exactly the distance planned. The first moving frame is Began, the
+// rest Changed, and the frame on which the glide comes to rest posts Ended: what a
+// trackpad sends, which is what Safari & co. need to treat the glide as one gesture
+// (rubber-banding, no "scroll to the end of the page" jumps).
+struct GlideOut {
+    double accV = 0.0, accH = 0.0;
+    bool   active = false;     // a Began went out and its Ended has not
+    FrameOut step(double unitsV, double unitsH, bool busy) {
+        FrameOut o;
+        accV += unitsV * kPxPerUnit;
+        accH += unitsH * kPxPerUnit;
+        if (busy) {
+            o.dy = (int)accV; o.dx = (int)accH;            // truncate toward zero, keep the rest
+            accV -= o.dy; accH -= o.dx;
+        } else {                                            // at rest: round off the last fraction
+            o.dy = (int)std::lround(accV); o.dx = (int)std::lround(accH);
+            accV = accH = 0.0;
+        }
+        if (o.dy || o.dx) { o.phase = active ? kPhaseChanged : kPhaseBegan; active = true; }
+        if (!busy && active) { o.end = true; active = false; }
+        return o;
+    }
+    void reset() { accV = accH = 0.0; active = false; }
+};
+
+// "Scroll in whole notches": the glide's timing, but sent as whole line events (one line
+// event per 120 units), for apps that move a full step for any wheel event.
+struct NotchOut {
+    double acc = 0.0;
+    int take(double units, bool busy) {
+        acc += units;
+        int n = (int)(acc / 120.0);
+        acc -= n * 120.0;
+        if (!busy) {                                        // ended between notches: round it
+            if (std::fabs(acc) >= 60.0) n += acc > 0 ? 1 : -1;
+            acc = 0.0;
+        }
+        return n;
+    }
+};
+
+// The map a press belongs to: the most specific one whose modifiers and chord partner
+// match (Ctrl + Back beats Back). Plain left and right are never managed on macOS (only
+// their modifier / chord variants), so a normal click always works. -1 = none.
+inline int pickMap(const std::vector<BtnMap>& maps, int btn, int mods, int with) {
+    int best = -1, bestScore = -1;
+    for (int i = 0; i < (int)maps.size(); i++) {
+        const BtnMap& m = maps[i];
+        if (m.button != btn) continue;
+        if (m.with && m.with != with) continue;
+        if (m.mods && m.mods != mods) continue;
+        if (btn <= 2 && !m.mods && !m.with) continue;
+        int sc = (m.with ? 2 : 0) + (m.mods ? 1 : 0);
+        if (sc > bestScore) { best = i; bestScore = sc; }
+    }
+    return best;
+}
+
+// Which gesture slot a flick (screen y grows downward) lands in. Diagonals only count
+// once they have an action; otherwise the nearest of up / down / left / right.
+inline int gestSlot(const BtnMap& m, double dx, double dy) {
+    double ang = std::atan2(dy, dx) * 180.0 / 3.14159265358979;
+    int oct = ((int)std::floor((ang + 22.5 + 360.0) / 45.0)) % 8;   // 0 R 1 DR 2 D 3 DL 4 L 5 UL 6 U 7 UR
+    static const int k8[8] = { T_GR, T_GDR, T_GD, T_GDL, T_GL, T_GUL, T_GU, T_GUR };
+    if ((oct & 1) && m.act[k8[oct]]) return k8[oct];
+    if (std::fabs(dx) >= std::fabs(dy)) return dx > 0 ? T_GR : T_GL;
+    return dy > 0 ? T_GD : T_GU;
+}
+
+}} // namespace smooly::mac
