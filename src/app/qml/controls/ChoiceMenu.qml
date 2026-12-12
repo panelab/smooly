@@ -33,6 +33,12 @@ FocusScope {
         onFinished: { root.visible = false; root.opacity = 1; if (root.returnFocus) root.returnFocus.forceActiveFocus(); root.closed() }
     }
     Keys.onEscapePressed: close()
+    // Like a native menu, it goes away when another app or window takes focus.
+    Connections {
+        target: root.Window.window
+        enabled: root.visible
+        function onActiveChanged() { if (!root.Window.window.active) root.close() }
+    }
     // A press anywhere else closes the menu and does nothing more, as a native menu does.
     MouseArea {
         parent: root.parent
