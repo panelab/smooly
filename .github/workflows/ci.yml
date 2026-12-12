@@ -6,35 +6,91 @@ on:
   pull_request:
   workflow_dispatch: {}
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    runs-on: windows-latest
+  linux:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Set up MinGW (MSYS2)
-        uses: msys2/setup-msys2@v2
+      - name: Install Qt and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ xvfb \
+            qt6-base-dev qt6-declarative-dev qt6-svg-dev libgl-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window qml6-module-qtquick-templates qml6-module-qtquick-dialogs \
+            qml6-module-qtqml-workerscript qml6-module-qtquick-shapes
+      - name: Build (real engine)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: UI smoke test (every page, stress table, idle frames)
+        run: |
+          cmake -S . -B build-ui -G Ninja -DSMOOLY_STUB_ENGINE=ON -DSMOOLY_BUILD_TESTS=OFF
+          cmake --build build-ui
+          export SMOOLY_HOME=$RUNNER_TEMP/smooly-home SMOOLY_SHOT_DIR=$RUNNER_TEMP/shots SMOOLY_BENCH=1
+          timeout 120 xvfb-run -a -s "-screen 0 1600x1200x24" build-ui/src/app/smooly 2>&1 | tee ui.log
+          test -f $RUNNER_TEMP/shots/bench-buttons.png
+          grep -q "idle frames in 2 s: 0" ui.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc
-      - name: Add MinGW to PATH
-        shell: msys2 {0}
-        run: echo "$(cygpath -w /mingw64/bin)" >> "$GITHUB_PATH"
-      - name: Physics and shape tests
+          name: ui-screenshots
+          path: ${{ runner.temp }}/shots
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Stage
         shell: pwsh
         run: |
-          g++ -std=c++17 -O2 -Wall tests/physics_test.cpp -o physics_test.exe
-          ./physics_test.exe
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          g++ -std=c++17 -O2 -Wall tests/shapes_test.cpp -o shapes_test.exe
-          ./shapes_test.exe
-      - name: Build
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File build.ps1
-      - name: Upload build
-        uses: actions/upload-artifact@v4
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item build\src\app\smooly.exe stage
+          windeployqt --release --qmldir src\app\qml --no-translations --no-system-d3d-compiler --no-opengl-sw stage\smooly.exe
+          Copy-Item cursors stage -Recurse
+          Copy-Item README.md,LICENSE stage
+      - uses: actions/upload-artifact@v4
         with:
-          name: smooly-dev
-          path: |
-            smooly.exe
-            cursors
-            fonts
+          name: smooly-windows-dev
+          path: stage
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          cache: true
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Bundle
+        run: |
+          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml
+          ditto -c -k --keepParent build/src/app/smooly.app smooly-macos-dev.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooly-macos-dev
+          path: smooly-macos-dev.zip

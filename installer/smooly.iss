@@ -7,7 +7,7 @@
 #define AppName "smooly"
 #define AppPublisher "Nischal Dahal"
 #define AppExe "smooly.exe"
-#define AppUrl "https://github.com/broisnischal/smooly"
+#define AppUrl "https://github.com/panelab/smooly"
 
 [Setup]
 AppId={{B2E9A6C4-3F1D-4A8E-9C7B-2D5E1F0A6B33}
@@ -33,11 +33,10 @@ CloseApplications=force
 MinVersion=10.0
 
 [Files]
-Source: "..\smooly.exe";  DestDir: "{app}"; Flags: ignoreversion
-Source: "..\cursors\*";   DestDir: "{app}\cursors"; Flags: recursesubdirs ignoreversion
-Source: "..\fonts\*";     DestDir: "{app}\fonts";   Flags: recursesubdirs ignoreversion
-Source: "..\README.md";   DestDir: "{app}"; Flags: ignoreversion isreadme
-Source: "..\LICENSE";     DestDir: "{app}"; Flags: ignoreversion
+; ..\stage is smooly.exe plus the Qt runtime windeployqt collected next to it, the
+; cursor themes, README and LICENSE (see .github/workflows/release.yml).
+Source: "..\stage\*";     DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
 
 [Icons]
 Name: "{group}\smooly";            Filename: "{app}\{#AppExe}"
@@ -56,6 +55,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 ; Clear the legacy shortcut on upgrade so an existing install stops double-launching.
 [InstallDelete]
+; The 0.x Win32 build shipped Inter for its hand-drawn UI; the Qt UI doesn't use it.
+Type: filesandordirs; Name: "{app}\fonts"
 Type: files; Name: "{commonstartup}\smooly.lnk"
 Type: files; Name: "{userstartup}\smooly.lnk"
 

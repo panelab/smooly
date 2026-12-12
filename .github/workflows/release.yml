@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -23,19 +23,27 @@ jobs:
           $v = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME -replace '^v','' } else { '0.0.0-dev' }
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Set up MinGW (MSYS2)
-        uses: msys2/setup-msys2@v2
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: jurplel/install-qt-action@v4
         with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc
-
-      - name: Add MinGW to PATH
-        shell: msys2 {0}
-        run: echo "$(cygpath -w /mingw64/bin)" >> "$GITHUB_PATH"
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          cache: true
 
       - name: Build smooly.exe
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Stage (exe + Qt runtime + cursors)
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File build.ps1
+        run: |
+          New-Item -ItemType Directory -Force stage,dist | Out-Null
+          Copy-Item build\src\app\smooly.exe stage
+          windeployqt --release --qmldir src\app\qml --no-translations --no-system-d3d-compiler --no-opengl-sw stage\smooly.exe
+          Copy-Item cursors stage -Recurse
+          Copy-Item README.md,LICENSE stage
 
       - name: Build installer (Inno Setup)
         shell: pwsh
@@ -47,9 +55,6 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          New-Item -ItemType Directory -Force dist,stage | Out-Null
-          Copy-Item smooly.exe,README.md,LICENSE stage
-          Copy-Item cursors,fonts stage -Recurse
           Compress-Archive -Path "stage\*" -DestinationPath "dist\smooly-$v-portable.zip" -Force
 
       - name: Upload unsigned artifacts (input for signing)
@@ -100,4 +105,67 @@ jobs:
             ${{ steps.rel.outputs.dir }}/smooly-${{ steps.ver.outputs.version }}-setup.exe
             ${{ steps.rel.outputs.dir }}/smooly-${{ steps.ver.outputs.version }}-portable.zip
           generate_release_notes: true
+          fail_on_unmatched_files: true
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          v="${GITHUB_REF_NAME#v}"; [[ "$GITHUB_REF_NAME" == v* ]] || v=0.0.0-dev
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          cache: true
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: Disk image
+        run: |
+          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml -dmg
+          mv build/src/app/smooly.dmg "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: smooly-${{ steps.ver.outputs.version }}-macos.dmg
+          fail_on_unmatched_files: true
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          v="${GITHUB_REF_NAME#v}"; [[ "$GITHUB_REF_NAME" == v* ]] || v=0.0.0-dev
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          cache: true
+      - name: Build and test
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build libxkbcommon-x11-0 libxcb-cursor0 libfuse2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          DESTDIR=$PWD/AppDir cmake --install build
+      - name: AppImage
+        run: |
+          curl -fsSLo linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage
+          curl -fsSLo linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20240109-1/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          export QML_SOURCES_PATHS=$PWD/src/app/qml EXTRA_QT_MODULES=svg VERSION=${{ steps.ver.outputs.version }}
+          ./linuxdeploy --appdir AppDir --plugin qt --output appimage
+          mv smooly-*.AppImage "smooly-${{ steps.ver.outputs.version }}-x86_64.AppImage"
+          tar -C packaging/linux -czf "smooly-${{ steps.ver.outputs.version }}-linux-setup-files.tar.gz" 99-smooly-uinput.rules smooly.service
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            smooly-${{ steps.ver.outputs.version }}-x86_64.AppImage
+            smooly-${{ steps.ver.outputs.version }}-linux-setup-files.tar.gz
           fail_on_unmatched_files: true
