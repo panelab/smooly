@@ -268,9 +268,7 @@ void ButtonsModel::setButtonOption(int map, const QString& key, int v) {
 void ButtonsModel::restoreDefaults() {
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        g_maps.clear();
-        BtnMap b4; b4.button = 4; g_maps.push_back(b4);
-        BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1; g_maps.push_back(b5);
+        DefaultMaps(g_maps);
     }
     rebuild(); b_->touched();
 }

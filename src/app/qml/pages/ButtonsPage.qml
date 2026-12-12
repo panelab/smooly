@@ -79,7 +79,7 @@ Page {
         Item { Layout.fillWidth: true }
         Btn {
             text: "Restore Defaults…"
-            onClicked: confirm.ask("Put back the default buttons (Back = Back, Forward: scroll to zoom, drag to scroll)? Buttons you added are removed.", "Restore", true, function () { App.buttons.restoreDefaults() })
+            onClicked: confirm.ask("Put back the default buttons? Middle: flick up, down or sideways for " + (App.isMac ? "Mission Control, App windows and Spaces" : "Task View, Show desktop and desktops") + ". Back: Back. Forward: scroll to zoom, drag to scroll. Buttons you added are removed.", "Restore", true, function () { App.buttons.restoreDefaults() })
         }
     }
 

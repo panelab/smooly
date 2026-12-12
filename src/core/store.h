@@ -50,6 +50,10 @@ void SaveConfig();                          // = WriteSave(BuildSave()); keeps c
 struct PendingSave { std::vector<std::pair<std::wstring, Ini>> files; };
 PendingSave BuildSave();
 void WriteSave(const PendingSave& ps);
+// The buttons a new install (or Restore Defaults) starts with: Back as is; Forward held:
+// scroll = zoom, drag = pan; middle held and flicked: up Mission Control / Task View,
+// down App windows (macOS) or Show desktop, sideways to the next desktop like a trackpad swipe.
+void DefaultMaps(std::vector<BtnMap>& maps);
 void LoadProfile(const std::wstring& path, Config& c, std::vector<BtnMap>& maps, bool main);
 void SaveProfile(const std::wstring& path, const Config& c, const std::vector<BtnMap>& maps);
 

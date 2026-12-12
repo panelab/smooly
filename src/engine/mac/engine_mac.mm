@@ -1481,8 +1481,8 @@ void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
 // Mission Control / Show desktop. Ctrl+Up and F11 only work while those keyboard shortcuts are
 // on (and F11 is a media key on most Mac keyboards), so ask the Dock directly, as the Mission
 // Control app does. If that private entry point ever goes away, run the Mission Control app
-// itself (argument 1 = show desktop).
-static void dockExpose(bool desktop) {
+// itself (argument 1 = show desktop, 2 = app windows).
+static void dockNotify(CFStringRef note, const char* appArg) {
     using SendFn = void (*)(CFStringRef, int);
     static SendFn send = [] {
         void* h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
@@ -1492,12 +1492,11 @@ static void dockExpose(bool desktop) {
                   if (d) f = dlsym(d, "CoreDockSendNotification"); }
         return reinterpret_cast<SendFn>(f);
     }();
-    if (send) { send(desktop ? CFSTR("com.apple.showdesktop.awake") : CFSTR("com.apple.expose.awake"), 0); return; }
+    if (send) { send(note, 0); return; }
     const char* path = "/System/Applications/Mission Control.app/Contents/MacOS/Mission Control";
-    char* argvD[] = { const_cast<char*>(path), const_cast<char*>("1"), nullptr };
-    char* argvM[] = { const_cast<char*>(path), nullptr };
+    char* argv[] = { const_cast<char*>(path), const_cast<char*>(appArg), nullptr };   // appArg null = no argument
     pid_t pid = 0;
-    if (posix_spawn(&pid, path, nullptr, nullptr, desktop ? argvD : argvM, *_NSGetEnviron()) == 0)
+    if (posix_spawn(&pid, path, nullptr, nullptr, argv, *_NSGetEnviron()) == 0)
         std::thread([pid] { int st; waitpid(pid, &st, 0); }).detach();
 }
 
@@ -1511,8 +1510,9 @@ void MacEngine::performSystem(int a) {   // actQ
     case 17: mediaKey(nx::Play); break;
     case 18: mediaKey(nx::Next); break;
     case 19: mediaKey(nx::Previous); break;
-    case 20: dockExpose(false); break;                   // Mission Control
-    case 21: dockExpose(true); break;                    // Show desktop
+    case 20: dockNotify(CFSTR("com.apple.expose.awake"), nullptr); break;        // Mission Control
+    case 21: dockNotify(CFSTR("com.apple.showdesktop.awake"), "1"); break;    // Show desktop
+    case ACT_APPWINDOWS: dockNotify(CFSTR("com.apple.expose.front.awake"), "2"); break;   // App Exposé
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)
     case 24: chord(8, mk::Tab); break;                   // Cmd+Tab tapped once = the last app

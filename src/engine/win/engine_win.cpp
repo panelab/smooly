@@ -3760,6 +3760,7 @@ public:
         g_ev = smooly::EngineEvents();
     }
 
+    std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS }; }   // macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
