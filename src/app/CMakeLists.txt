@@ -65,7 +65,11 @@ if(WIN32)
   set_target_properties(smooly PROPERTIES WIN32_EXECUTABLE TRUE)
   target_sources(smooly PRIVATE ${PROJECT_SOURCE_DIR}/packaging/windows/smooly.rc)
 elseif(APPLE)
+  set(SMOOLY_ICNS ${PROJECT_SOURCE_DIR}/packaging/macos/smooly.icns)
+  set_source_files_properties(${SMOOLY_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  target_sources(smooly PRIVATE ${SMOOLY_ICNS})
   set_target_properties(smooly PROPERTIES
+    MACOSX_BUNDLE_ICON_FILE smooly.icns
     MACOSX_BUNDLE TRUE
     OUTPUT_NAME smooly
     MACOSX_BUNDLE_INFO_PLIST ${PROJECT_SOURCE_DIR}/src/engine/mac/Info.plist.in
