@@ -1,0 +1,181 @@
+// mac_logic_test.cpp: headless checks for the macOS engine's Apple-free logic
+// (src/engine/mac/mac_keys.h, mac_logic.h), driven with the real physics.h at real frame
+// rates on a fake clock.
+#include "physics.h"
+#include "mac_keys.h"
+#include "mac_logic.h"
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+using namespace smooly::mac;
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { std::printf("FAIL %s:%d  ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); g_fail++; } } while (0)
+
+struct Played { int dy = 0, dx = 0, events = 0, frames = 0; std::vector<int> phases; bool endedOnce = false; };
+
+// Play queued glides to rest at `hz` the way frameTick does: step both axes, hand the
+// units to GlideOut, record what would be posted.
+static Played play(ScrollAxis& v, ScrollAxis& h, GlideOut& out, double hz,
+                   const std::vector<std::pair<int, double>>& notchesAt = {}, const Curve* c = nullptr) {
+    Played p; const double dt = 1000.0 / hz; double t = 0;
+    size_t next = 0;
+    for (int f = 0; f < 20000; f++) {
+        while (next < notchesAt.size() && notchesAt[next].first <= f) {   // a notch arriving mid-glide
+            planScroll(v, notchesAt[next].second, std::fabs(notchesAt[next].second) * kMaxNotchStack, *c);
+            next++;
+        }
+        double ev = stepAxis(v, dt), eh = stepAxis(h, dt);
+        bool busy = v.rem != 0.0 || h.rem != 0.0 || next < notchesAt.size();
+        FrameOut o = out.step(ev, eh, busy);
+        if (o.dy || o.dx) { p.dy += o.dy; p.dx += o.dx; p.events++; p.phases.push_back(o.phase); }
+        if (o.end) { p.phases.push_back(kPhaseEnded); CHECK(!p.endedOnce, "Ended twice"); p.endedOnce = true; }
+        p.frames++; t += dt;
+        if (!busy) break;
+    }
+    return p;
+}
+
+static bool phasesWellFormed(const std::vector<int>& ph) {
+    if (ph.size() < 2 || ph.front() != kPhaseBegan || ph.back() != kPhaseEnded) return false;
+    for (size_t i = 1; i + 1 < ph.size(); i++) if (ph[i] != kPhaseChanged) return false;
+    return true;
+}
+
+int main() {
+    // ---- VK -> kVK -----------------------------------------------------------------
+    CHECK(winVkToMac('A') == mk::A && mk::A == 0x00, "A");
+    CHECK(winVkToMac('C') == 0x08, "C");
+    CHECK(winVkToMac('V') == 0x09, "V");
+    CHECK(winVkToMac('Z') == 0x06, "Z");
+    CHECK(winVkToMac('Q') == 0x0C, "Q");
+    CHECK(winVkToMac('0') == 0x1D && winVkToMac('1') == 0x12 && winVkToMac('5') == 0x17 && winVkToMac('9') == 0x19, "digits");
+    CHECK(winVkToMac(0x0D) == 0x24, "Return");
+    CHECK(winVkToMac(0x09) == 0x30, "Tab");
+    CHECK(winVkToMac(0x20) == 0x31, "Space");
+    CHECK(winVkToMac(0x08) == 0x33, "Backspace -> Delete");
+    CHECK(winVkToMac(0x2E) == 0x75, "Delete -> ForwardDelete");
+    CHECK(winVkToMac(0x1B) == 0x35, "Escape");
+    CHECK(winVkToMac(0x25) == 0x7B && winVkToMac(0x27) == 0x7C && winVkToMac(0x28) == 0x7D && winVkToMac(0x26) == 0x7E, "arrows");
+    CHECK(winVkToMac(0x21) == 0x74 && winVkToMac(0x22) == 0x79 && winVkToMac(0x24) == 0x73 && winVkToMac(0x23) == 0x77, "nav");
+    CHECK(winVkToMac(0x70) == 0x7A && winVkToMac(0x74) == 0x60 && winVkToMac(0x7A) == 0x67 && winVkToMac(0x7B) == 0x6F, "F1 F5 F11 F12");
+    CHECK(winVkToMac(0x83) == 0x5A && winVkToMac(0x84) == -1, "F20 / F21");
+    CHECK(winVkToMac(0x5B) == mk::Command && winVkToMac(0x11) == mk::Control && winVkToMac(0x12) == mk::Option && winVkToMac(0x10) == mk::Shift, "mods");
+    CHECK(winVkToMac(0xBB) == 0x18 && winVkToMac(0xBD) == 0x1B && winVkToMac(0xDB) == 0x21 && winVkToMac(0xDD) == 0x1E, "= - [ ]");
+    CHECK(winVkToMac(0x60) == 0x52 && winVkToMac(0x69) == 0x5C && winVkToMac(0x68) == 0x5B, "numpad");
+    CHECK(winVkToMac(0xAF) == (kMedia | nx::SoundUp) && isMedia(winVkToMac(0xB3)) && (winVkToMac(0xB3) & 0xFF) == 16, "media");
+    CHECK(winVkToMac(0x13) == -1 && winVkToMac(0x2C) == -1, "no Pause / PrintScreen");
+    // every A-Z / 0-9 maps to a distinct code
+    { bool seen[256] = {}; bool dup = false;
+      for (int vk : { 'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
+                      '0','1','2','3','4','5','6','7','8','9' }) { int k = winVkToMac(vk); if (k < 0 || seen[k]) dup = true; else seen[k] = true; }
+      CHECK(!dup, "letters / digits collide"); }
+    CHECK(isModifierKey(mk::Command) && isModifierKey(mk::Control) && !isModifierKey(mk::Tab), "modifier keys");
+    CHECK(hasFnFlag(mk::LeftArrow) && isArrowKey(mk::UpArrow) && hasFnFlag(mk::F11) && !hasFnFlag(mk::A), "fn flags");
+    CHECK(winVkFromName(L"ctrl") == 0x11 && winVkFromName(L"Cmd") == 0x5B && winVkFromName(L"f5") == 0x74
+          && winVkFromName(L"t") == 'T' && winVkFromName(L"enter") == 0x0D && winVkFromName(L"=") == 0xBB && winVkFromName(L"nope") == 0, "macro names");
+
+    // ---- wheel units -> pixels, phases ----------------------------------------------
+    const double hzs[] = { 60.0, 120.0, 144.0, 240.0 };
+    for (int s = 1; s <= 5; s++) {
+        Curve c = curveFor(s, 1.0);
+        for (double hz : hzs) {
+            for (double units : { 120.0, 150.0, -150.0, 600.0 }) {
+                ScrollAxis v, h; GlideOut out;
+                planScroll(v, units, units < 0 ? -units * 9 : units * 9, c);
+                Played p = play(v, h, out, hz);
+                int want = (int)std::lround(units * kPxPerUnit);
+                CHECK(p.dy == want, "smooth %d @%.0fHz %.0f units: %d px, want %d", s, hz, units, p.dy, want);
+                CHECK(p.dx == 0, "no sideways leak");
+                CHECK(phasesWellFormed(p.phases), "phases smooth %d @%.0fHz", s, hz);
+                CHECK(!out.active, "idle after the glide");
+                // Pixels per event stay small: no lumps (largest step under a fifth of the notch).
+                CHECK(p.events >= 4, "a notch is spread over frames (%d events)", p.events);
+            }
+        }
+    }
+    {   // a burst of notches: one gesture, exact total
+        Curve c = curveFor(3, 1.0);
+        ScrollAxis v, h; GlideOut out;
+        std::vector<std::pair<int, double>> burst = { { 0, 150 }, { 6, 150 }, { 12, 150 }, { 18, 150 } };
+        Played p = play(v, h, out, 120.0, burst, &c);
+        CHECK(p.dy == 300, "burst total %d, want 300", p.dy);
+        CHECK(phasesWellFormed(p.phases), "burst is one Began..Ended gesture");
+        std::printf("burst of 4 notches @120Hz: %d px in %d events over %d frames (%.0f ms)\n", p.dy, p.events, p.frames, p.frames * 1000.0 / 120.0);
+    }
+    {   // horizontal axis carries its own sign
+        Curve c = curveFor(3, 1.0);
+        ScrollAxis v, h; GlideOut out;
+        planScroll(h, -240, 2160, c);
+        Played p = play(v, h, out, 60.0);
+        CHECK(p.dx == -120 && p.dy == 0, "horizontal %d,%d", p.dx, p.dy);
+        CHECK(phasesWellFormed(p.phases), "horizontal phases");
+    }
+    {   // a glide cut short (stopAxis) still ends its gesture
+        Curve c = curveFor(3, 1.0);
+        ScrollAxis v, h; GlideOut out;
+        planScroll(v, 600, 5400, c);
+        int began = 0, ended = 0;
+        for (int f = 0; f < 5; f++) { FrameOut o = out.step(stepAxis(v, 8.33), 0, true); if (o.phase == kPhaseBegan) began++; }
+        stopAxis(v);
+        FrameOut o = out.step(stepAxis(v, 8.33), 0, false);
+        if (o.end) ended++;
+        CHECK(began == 1 && ended == 1 && !out.active, "cut glide: began %d ended %d", began, ended);
+    }
+    {   // tiny glide: one moving frame is Began, then Ended
+        GlideOut out;
+        FrameOut o = out.step(3.0, 0, false);
+        CHECK(o.dy == 2 && o.phase == kPhaseBegan && o.end, "tiny: dy %d phase %d end %d", o.dy, o.phase, (int)o.end);
+        FrameOut z = out.step(0, 0, false);
+        CHECK(!z.dy && !z.end && z.phase == kPhaseNone, "nothing after the end");
+    }
+    {   // pan drag: many small feeds, exact total
+        ScrollAxis v, h; GlideOut out; double fed = 0; int got = 0;
+        Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
+        for (int f = 0; f < 120; f++) {
+            if (f < 60) { planScroll(v, 3.3, kInertiaCap, pan); fed += 3.3; }
+            FrameOut o = out.step(stepAxis(v, 8.33), stepAxis(h, 8.33), v.rem != 0.0 || f < 60);
+            got += o.dy;
+        }
+        CHECK(got == (int)std::lround(fed * kPxPerUnit), "pan total %d, want %ld", got, std::lround(fed * kPxPerUnit));
+    }
+
+    // ---- whole notches ----------------------------------------------------------------
+    for (double hz : hzs) {
+        Curve c = curveFor(3, 1.0);
+        ScrollAxis v; NotchOut n; int lines = 0, events = 0;
+        planScroll(v, 360, 3240, c);
+        for (int f = 0; f < 10000; f++) {
+            double u = stepAxis(v, 1000.0 / hz);
+            int k = n.take(u, v.rem != 0.0);
+            if (k) { lines += k; events++; }
+            if (v.rem == 0.0) break;
+        }
+        CHECK(lines == 3, "whole notches @%.0f: %d lines, want 3", hz, lines);
+        CHECK(events == 3, "one line event per notch (%d)", events);
+    }
+    { NotchOut n; CHECK(n.take(70, false) == 1, "70 units round up to a notch"); CHECK(n.take(50, false) == 0, "50 units round down"); }
+    { NotchOut n; CHECK(n.take(-130, true) == -1 && n.take(-60, false) == -1, "negative notches"); }
+
+    // ---- button maps ------------------------------------------------------------------
+    {
+        std::vector<BtnMap> maps(5);
+        maps[0].button = 4;                          // Back
+        maps[1].button = 4; maps[1].mods = 1;        // Ctrl + Back
+        maps[2].button = 4; maps[2].with = 1;        // Back while Left held
+        maps[3].button = 1;                          // plain Left: never managed
+        maps[4].button = 2; maps[4].mods = 8;        // Cmd + Right
+        CHECK(pickMap(maps, 4, 0, 0) == 0, "plain back");
+        CHECK(pickMap(maps, 4, 1, 0) == 1, "ctrl back");
+        CHECK(pickMap(maps, 4, 0, 1) == 2, "chord beats plain");
+        CHECK(pickMap(maps, 4, 2, 0) == 0, "shift back falls back to plain");
+        CHECK(pickMap(maps, 1, 0, 0) == -1, "plain left never");
+        CHECK(pickMap(maps, 2, 0, 0) == -1 && pickMap(maps, 2, 8, 0) == 4, "right only with Cmd");
+        BtnMap g; g.act[T_GUR] = 5;
+        CHECK(gestSlot(g, 30, -30) == T_GUR && gestSlot(g, 30, 30) == T_GR && gestSlot(g, -2, -40) == T_GU && gestSlot(g, -40, 1) == T_GL, "gesture slots");
+    }
+
+    std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

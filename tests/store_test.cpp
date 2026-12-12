@@ -1,0 +1,126 @@
+// store_test: config.ini round trips, legacy keys, profiles and the INI reader's edge
+// cases. Runs in a throwaway SMOOLY_HOME so it never touches real settings.
+#include "store.h"
+#include "ini.h"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#ifdef _WIN32
+#  include <windows.h>
+#  include <process.h>
+#else
+#  include <unistd.h>
+#endif
+
+static int g_fail = 0, g_n = 0;
+#define CHECK(c) do { g_n++; if (!(c)) { g_fail++; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static void writeFile(const std::wstring& p, const std::string& s) {
+#ifdef _WIN32
+    FILE* f = _wfopen(p.c_str(), L"wb");
+#else
+    FILE* f = std::fopen(toUtf8(p).c_str(), "wb");
+#endif
+    std::fwrite(s.data(), 1, s.size(), f); std::fclose(f);
+}
+
+int main() {
+    char dir[256];
+#ifdef _WIN32
+    std::snprintf(dir, sizeof dir, "%s\\smooly-store-test-%d", std::getenv("TEMP") ? std::getenv("TEMP") : ".", (int)_getpid());
+    _putenv_s("SMOOLY_HOME", dir);
+#else
+    std::snprintf(dir, sizeof dir, "/tmp/smooly-store-test-%d", (int)getpid());
+    setenv("SMOOLY_HOME", dir, 1);
+#endif
+
+    // ---- Ini basics
+    {
+        Ini a;
+        a.setInt(L"Scroll", L"speedPx", 222);
+        a.setStr(L"exclude", L"e0", L"title:*Figma* — ünïcode");
+        std::wstring p = cfgDir() + L"/t.ini";
+        CHECK(a.save(p));
+        Ini b; CHECK(b.load(p));
+        CHECK(b.getInt(L"scroll", L"SPEEDPX", 0) == 222);                 // case-insensitive
+        CHECK(b.getStr(L"EXCLUDE", L"e0") == L"title:*Figma* — ünïcode");  // UTF-8 round trip
+        CHECK(b.getInt(L"scroll", L"missing", 7) == 7);
+        writeFile(p, "\xEF\xBB\xBF[a]\r\nx = 12abc\r\ny=\r\n; note\r\n[b]\nz=-3\n");
+        CHECK(b.load(p));
+        CHECK(b.getInt(L"a", L"x", 0) == 12);                              // leading integer, like Win32
+        CHECK(b.getInt(L"a", L"y", 5) == 0);                               // present but empty -> 0
+        CHECK(b.getInt(L"b", L"z", 0) == -3);
+        // UTF-16LE with BOM, as WritePrivateProfileStringW writes it
+        std::string u16 = "\xFF\xFE";
+        for (char c : std::string("[cursor]\r\ntheme=macOS Dark\r\n")) { u16 += c; u16 += '\0'; }
+        writeFile(p, u16);
+        CHECK(b.load(p));
+        CHECK(b.getStr(L"cursor", L"theme") == L"macOS Dark");
+    }
+
+    // ---- first run seeds the default buttons
+    LoadConfig();
+    CHECK(g_firstRun);
+    CHECK(g_maps.size() == 2 && g_maps[0].button == 4 && g_maps[1].button == 5 && g_maps[1].scroll == 2);
+    CHECK(g_profiles.size() == 1);
+
+    // ---- round trip of every kind of field
+    g_cfg.smoothness = 5; g_cfg.speedPx = 333; g_cfg.reverse = 1; g_cfg.modAlt = 4;
+    g_cfg.theme = L"macOS Dark"; g_cfg.exclude = { L"valorant.exe", L"class:SunAwtFrame" };
+    g_cfg.exclMode = { 0, kExclWholeNotch }; g_cfg.exclProf = { 0, 0 };
+    BtnMap m; m.button = 3; m.mods = 1; m.name = L"Wheel"; m.act[T_CLICK] = ACT_SHORTCUT; m.key[T_CLICK] = (1 << 8) | 'T';
+    m.act[T_SH0 + 3] = 4; m.txt[T_HOLD] = L"hello"; m.drag = 7; m.rep = 1;
+    g_maps.push_back(m);
+    SaveConfig();
+    CHECK(!g_firstRun);
+    LoadConfig();
+    CHECK(g_cfg.smoothness == 5 && g_cfg.speedPx == 333 && g_cfg.reverse == 1 && g_cfg.modAlt == 4);
+    CHECK(g_cfg.theme == L"macOS Dark");
+    CHECK(g_cfg.exclude.size() == 2 && g_cfg.exclMode[1] == kExclWholeNotch);
+    CHECK(g_maps.size() == 3);
+    if (g_maps.size() == 3) {
+        const BtnMap& r = g_maps[2];
+        CHECK(r.button == 3 && r.mods == 1 && r.name == L"Wheel");
+        CHECK(r.act[T_CLICK] == ACT_SHORTCUT && r.key[T_CLICK] == ((1 << 8) | 'T'));
+        CHECK(r.act[T_SH0 + 3] == 4 && r.txt[T_HOLD] == L"hello" && r.drag == 7 && r.rep == 1);
+    }
+
+    // ---- profiles: create (copy), swap, globals stay global, delete
+    int k = CreateProfile(L"Games");
+    CHECK(k == 1 && g_profiles.size() == 2);
+    CHECK(SwapProfile(1));
+    g_cfg.smoothness = 1; g_cfg.theme = L"Amber";            // smoothness is per profile, theme is global
+    SaveConfig();
+    CHECK(SwapProfile(0));
+    CHECK(g_cfg.smoothness == 5);
+    CHECK(g_cfg.theme == L"Amber");
+    LoadConfig();
+    CHECK(g_profiles.size() == 2 && g_profiles[1].name == L"Games" && g_profiles[1].cfg.smoothness == 1);
+    CHECK(g_cfg.theme == L"Amber" && g_cfg.smoothness == 5);
+    g_cfg.exclude.push_back(L"game.exe"); g_cfg.exclMode.push_back(kExclUseProfile); g_cfg.exclProf.push_back(g_profiles[1].id);
+    CHECK(DeleteProfile(1));
+    CHECK(g_profiles.size() == 1 && g_cfg.exclProf.back() == 0);
+
+    // ---- legacy migrations (0.3.x keys)
+    writeFile(cfgPath(), "[scroll]\nenabled=0\nspeed=3\naccel=1\nctrlTurbo=1\nhorizontal=0\n[buttons]\ncount=1\nb0=4\ngu0=1\n");
+    LoadConfig();
+    CHECK(g_cfg.scrollOn == 0 && g_cfg.enabled == 1);       // old "enabled" was the smooth-scroll switch
+    CHECK(g_cfg.speedPx == 360);
+    CHECK(g_cfg.modCtrl == 1);
+    CHECK(g_cfg.tilt == 1);
+    CHECK(g_maps.size() == 1 && g_maps[0].act[T_GU] == kGestureToAction[1]);
+
+    // ---- import refuses a stranger's ini
+    std::wstring junk = cfgDir() + L"/junk.ini", err;
+    writeFile(junk, "[foo]\nbar=1\n");
+    CHECK(!ImportSettings(junk, &err) && !err.empty());
+
+    // ---- wildcard rules
+    CHECK(wildMatch(L"*figma*", L"Untitled - Figma Desktop"));
+    CHECK(wildMatch(L"steam_app_*", L"steam_app_570"));
+    CHECK(!wildMatch(L"steam_app_?", L"steam_app_570"));
+    CHECK(isDeviceRule(L"DEVICE:VID_046D&PID_C52B") && !isDeviceRule(L"device:"));
+
+    std::printf("%d checks, %d failed\n", g_n, g_fail);
+    return g_fail ? 1 : 0;
+}

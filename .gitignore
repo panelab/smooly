@@ -19,3 +19,6 @@ app_res.o
 Thumbs.db
 shapes_test.exe
 shapes_test
+/build*/
+/AppDir/
+*.AppImage

@@ -1,0 +1,2 @@
+add_library(smooly_engine_stub STATIC stub_engine.cpp)
+target_link_libraries(smooly_engine_stub PUBLIC smooly_core)

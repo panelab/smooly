@@ -1,0 +1,745 @@
+#include "core.h"
+#include "store.h"   // clampIdx
+#include <algorithm>
+#include <cstring>
+
+namespace smooly { namespace lnx {
+
+namespace {
+int btnOf(int code) {
+    switch (code) {
+    case BTN_LEFT: return 1;
+    case BTN_RIGHT: return 2;
+    case BTN_MIDDLE: return 3;
+    case BTN_SIDE: case BTN_BACK: return 4;
+    case BTN_EXTRA: case BTN_FORWARD: return 5;
+    }
+    return 0;
+}
+int iabs(int v) { return v < 0 ? -v : v; }
+// The action that gives a button its native click back (kButtonActions / internal codes).
+int nativeClick(int b) {
+    switch (b) { case 1: return ACT_NATIVE_LEFT; case 2: return ACT_NATIVE_RIGHT; case 3: return 1; case 4: return 4; case 5: return 5; }
+    return 6;
+}
+bool isMouseBtnAction(int a) { return a == 1 || a == 4 || a == 5; }
+int modKey(int a) {   // the key a "Hold Ctrl/Shift/Alt/Win" action keeps down
+    switch (a) { case 10: return KEY_LEFTCTRL; case 11: return KEY_LEFTSHIFT; case 12: return KEY_LEFTALT; case 13: return KEY_LEFTMETA; }
+    return 0;
+}
+const int kDblFallbackMs = 400;   // "Windows setting": GTK's and KDE's default double-click time
+} // namespace
+
+Core::Core(Host& h) : h_(h) { shapePts_.reserve(4000); }
+
+void Core::setSettings(Config cfg, std::vector<BtnMap> maps) {
+    std::swap(s_, cfg);
+    std::swap(maps_, maps);
+    if (!s_.enabled) reset();
+}
+void Core::setExcl(int flags) {
+    if (flags == excl_) return;
+    excl_ = flags;
+    stopGlide();   // momentum never carries into another app
+}
+void Core::stopGlide() {
+    if (!glideWheel_) return;
+    stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+}
+
+// ---- output -----------------------------------------------------------------------
+void Core::push(int type, int code, int value) {
+    if (pn_ >= (int)(sizeof pb_ / sizeof pb_[0]) - 1) flush();
+    input_event& e = pb_[pn_++];
+    e.time.tv_sec = 0; e.time.tv_usec = 0;
+    e.type = (uint16_t)type; e.code = (uint16_t)code; e.value = value;
+}
+void Core::flush() {
+    if (!pn_) return;
+    input_event& e = pb_[pn_++];
+    e.time.tv_sec = 0; e.time.tv_usec = 0; e.type = EV_SYN; e.code = SYN_REPORT; e.value = 0;
+    h_.pointer(pb_, pn_);
+    pn_ = 0;
+}
+// Hi-res units out, plus a legacy detent each time they add up to 120 (what hid-input
+// does for a real hi-res mouse, so clients that never learned hi-res still scroll).
+void Core::wheelOut(bool horiz, int units) {
+    if (!units) return;
+    push(EV_REL, horiz ? REL_HWHEEL_HI_RES : REL_WHEEL_HI_RES, units);
+    double& lo = horiz ? loH_ : loV_;
+    lo += units;
+    int d = (int)(lo / 120.0);
+    if (d) { lo -= d * 120.0; push(EV_REL, horiz ? REL_HWHEEL : REL_WHEEL, d); }
+}
+
+// ---- settings helpers ---------------------------------------------------------------
+int Core::holdMs(const BtnMap* m) const {
+    if (m && m->holdDly) return kHoldDelayMs[clampIdx(m->holdDly - 1, 4, 1)];
+    return kHoldDelayMs[clampIdx(s_.holdDelay, 4, 1)];
+}
+int Core::dblMs(const BtnMap* m) const {
+    int i = (m && m->dblSpd) ? clampIdx(m->dblSpd - 1, 4, 1) : clampIdx(s_.dblSpeed, 4, 1);
+    return i == 3 ? kDblFallbackMs : kDblClickMs[i];
+}
+int Core::dragPx() const { return kDragZonePx[clampIdx(s_.dragZone, 4, 1)]; }
+int Core::gestPx() const { int g = kGestureMinPx + (dragPx() - 6) * 2; return g < 12 ? 12 : g; }
+double Core::stepPx() const { int v = s_.speedPx; return v < 30 ? 30.0 : v > 600 ? 600.0 : (double)v; }
+double Core::hMul() const { return kHSpeedMul[clampIdx(s_.hspeed, 4, 1)]; }
+double Core::deskMul() const { return kDeskDistMul[clampIdx(s_.deskDist, 3, 1)]; }
+
+// The map a press belongs to: the most specific one whose modifiers and chord partner
+// match (Ctrl + Back beats Back). A plain left or right click is never managed.
+int Core::pickMap(int btn, int mods, int with) const {
+    int best = -1, bestScore = -1;
+    for (int i = 0; i < (int)maps_.size(); i++) {
+        const BtnMap& m = maps_[i];
+        if (m.button != btn) continue;
+        if (m.with && m.with != with) continue;
+        if (m.mods && m.mods != mods) continue;
+        if (btn <= 2 && !m.mods && !m.with) continue;
+        int sc = (m.with ? 2 : 0) + (m.mods ? 1 : 0);
+        if (sc > bestScore) { best = i; bestScore = sc; }
+    }
+    return best;
+}
+int Core::heldOther(int btn) const {
+    if (pBtn_ && pBtn_ != btn) return pBtn_;
+    for (int b = 1; b <= 5; b++) if (b != btn && (downMask_ & (1u << b))) return b;
+    return 0;
+}
+int Core::gestSlot(const BtnMap* m, double dx, double dy) const {
+    int oct = shapeOctant(dx, dy);    // 0 R 1 DR 2 D 3 DL 4 L 5 UL 6 U 7 UR
+    static const int k8[8] = { T_GR, T_GDR, T_GD, T_GDL, T_GL, T_GUL, T_GU, T_GUR };
+    if ((oct & 1) && m->act[k8[oct]]) return k8[oct];
+    if (std::fabs(dx) >= std::fabs(dy)) return dx > 0 ? T_GR : T_GL;
+    return dy > 0 ? T_GD : T_GU;
+}
+
+void Core::queueScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) {
+    planScroll(ax, dist, cap, c);
+    kick_ = true;
+}
+
+// ---- actions ------------------------------------------------------------------------
+void Core::fire(int a, int combo, const std::wstring& text) {
+    if (a <= 0 || a == 6) return;                       // Default (nothing to give back) / None
+    switch (a) {
+    case ACT_PRECISION:                                  // we own the device: just scale the deltas
+        precToggle_ = !precToggle_; precRX_ = precRY_ = 0;
+        h_.notify(precToggle_ ? L"Precision mode on" : L"Precision mode off");
+        return;
+    case ACT_AUTOCLICK: autoClickLatch_ = !autoClickLatch_; autoClickNext_ = 0; kick_ = true; return;
+    case ACT_FIND: h_.shake(kShakeHoldMs * 1.5); return;
+    case ACT_PAUSE: { Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); return; }
+    }
+    Cmd c; c.kind = Cmd::Act; c.a = a; c.b = combo;
+    if (actTakesText(a)) c.text = text;
+    h_.run(std::move(c));
+}
+
+// End the active press's side effects without firing anything.
+void Core::dropPressEffects() {
+    if (heldBtn_) { Cmd c; c.kind = Cmd::BtnUp; c.a = heldBtn_; h_.run(std::move(c)); heldBtn_ = 0; }
+    if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
+    autoClickHeld_ = false; autoOn_ = false; pPrecision_ = false; holdRepNext_ = 0;
+    shapePts_.clear();
+}
+
+void Core::reset() {
+    swallowUp_ = 0;
+    if (pBtn_) {   // its release still comes: swallow it, its press never reached the app
+        dropPressEffects(); swallowUp_ = 1u << pBtn_; pBtn_ = 0; pPressFired_ = false;
+    }
+    if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
+    appSwEnd_ = false;
+    autoClickLatch_ = false; precToggle_ = false;
+    pendAct_ = 0; pendText_.clear();
+    volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
+    stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+    accV_ = accH_ = 0;
+}
+
+bool Core::busy() const {
+    return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoOn_ || autoClickHeld_ || autoClickLatch_
+        || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_;
+}
+
+// ---- input --------------------------------------------------------------------------
+bool Core::onReport(const Report& r, double now) {
+    kick_ = false;
+    const bool off = !s_.enabled, exclAll = (excl_ & 3) == 3;
+    if ((off || exclAll) && !pBtn_) {
+        // Master switch off, or the app in front is set to "Ignore everything": hands
+        // off. The one exception is a button whose Click is "Pause smooly": it has to be
+        // able to resume.
+        for (int i = 0; i < r.nbtn; i++) {
+            const KeyEv& k = r.btn[i];
+            int b = btnOf(k.code);
+            if (off && b >= 3 && k.value == 1) {
+                bool hit = false;
+                for (auto& m : maps_) if (m.button == b && !m.mods && !m.with && m.act[T_CLICK] == ACT_PAUSE) hit = true;
+                if (hit) { swallowUp_ |= 1u << b; Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); continue; }
+            }
+            if (b && k.value == 0 && (swallowUp_ & (1u << b))) { swallowUp_ &= ~(1u << b); downMask_ &= ~(1u << b); continue; }
+            if (b && k.value == 1) downMask_ |= 1u << b;
+            if (b && k.value == 0) downMask_ &= ~(1u << b);
+            push(EV_KEY, k.code, k.value);
+        }
+        if (r.dx) push(EV_REL, REL_X, r.dx);
+        if (r.dy) push(EV_REL, REL_Y, r.dy);
+        for (int i = 0; i < r.nother; i++) push(r.other[i].type, r.other[i].code, r.other[i].value);
+        wheelOut(false, r.wheel);
+        wheelOut(true, r.hwheel);
+        flush();
+    } else {
+        for (int i = 0; i < r.nbtn; i++) {
+            const KeyEv& k = r.btn[i];
+            if (k.value == 2) continue;                       // autorepeat means nothing for a button
+            int b = btnOf(k.code);
+            bool swallowed = b ? (k.value ? onPress(b, now) : onRelease(b, now)) : false;
+            if (!swallowed) push(EV_KEY, k.code, k.value);
+        }
+        int dx = r.dx, dy = r.dy;
+        if (dx || dy) onMotion(dx, dy, now);
+        if (dx) push(EV_REL, REL_X, dx);
+        if (dy) push(EV_REL, REL_Y, dy);
+        for (int i = 0; i < r.nother; i++) push(r.other[i].type, r.other[i].code, r.other[i].value);
+        if (r.wheel)  onWheel(false, r.wheel, now);
+        if (r.hwheel) onWheel(true, r.hwheel, now);
+        flush();
+    }
+    if (r.nkey) {                                             // keyboard keys on a mouse node
+        input_event kb[17]; int n = 0;
+        for (int i = 0; i < r.nkey; i++) {
+            input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0;
+            e.type = EV_KEY; e.code = r.key[i].code; e.value = r.key[i].value;
+        }
+        input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0; e.type = EV_SYN; e.code = SYN_REPORT; e.value = 0;
+        h_.keyboard(kb, n);
+    }
+    bool wake = kick_ && parked;
+    if (wake) parked = false;
+    kick_ = false;
+    return wake;
+}
+
+bool Core::onPress(int b, double now) {
+    if (s_.debounce) {   // a press within a few ms of the same button's release is the contact bouncing
+        if (upAt_[b] > 0 && now - upAt_[b] < kDebounceMs[clampIdx(s_.debounce, 3, 0)]) { chatter_[b] = true; return true; }
+    }
+    downMask_ |= 1u << b;
+    if (b <= 2 && glideWheel_) { stopAxis(axV); stopAxis(axH); glideWheel_ = false; }   // a click stops a glide dead
+    const int mods = h_.mods();
+    const int with = heldOther(b);
+    if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
+        h_.captured(b | (mods << 4) | (with << 8));
+        h_.seen();
+        swallowUp_ |= 1u << b;
+        return true;
+    }
+    if (excl_ & 2) return false;                              // the app opted out of button remaps
+    const int mi = pickMap(b, mods, with);
+    const BtnMap* m = mapAt(mi);
+    bool needs = m && (m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD] || m->act[T_REL] || m->drag || m->scroll);
+    if (!needs) return false;
+    // A press already in progress is taken over: its effects end now and its release
+    // is swallowed, since its down never reached the app either.
+    if (pBtn_) { if (pBtn_ != b) swallowUp_ |= 1u << pBtn_; dropPressEffects(); }
+    pBtn_ = b; pMap_ = mi; pDownAt_ = now;
+    pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
+    pHoldAct_ = m->act[T_HOLD]; pHoldCombo_ = m->key[T_HOLD]; pDrag_ = m->drag;
+    if (actTakesText(pHoldAct_)) pHoldText_ = m->txt[T_HOLD]; else pHoldText_.clear();
+    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0;
+    pPrecision_ = false; holdRepNext_ = 0;
+    h_.seen();
+    kick_ = true;
+    // Fire a click as early as possible: when nothing else this
+    // button could become (no double/triple, hold, release, drag or scroll), act on the press.
+    bool pressFire = m->act[T_CLICK] != 0 && !m->act[T_DBL] && !m->act[T_TRI] && !m->act[T_HOLD]
+                     && !m->act[T_REL] && !m->drag && !m->scroll;
+    if (pressFire) {
+        pPressFired_ = true;
+        int a = m->act[T_CLICK];
+        if (actIsModifier(a)) { heldKey_ = modKey(a); Cmd c; c.kind = Cmd::KeyDown; c.a = heldKey_; h_.run(std::move(c)); }
+        else if (a == ACT_AUTOCLICK) { autoClickHeld_ = true; autoClickNext_ = 0; }
+        else fire(a, m->key[T_CLICK], m->txt[T_CLICK]);
+        return true;
+    }
+    dragTotal_ = dragAccX_ = dragAccY_ = 0;
+    gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
+    trailX_ = trailY_ = 0;
+    autoX_ = autoY_ = 0; wheelAcc_ = 0;
+    shapePts_.clear();
+    if (pDrag_ == 6 || pDrag_ == 7 || pDrag_ == 13 || pDrag_ == 14) pHoldAct_ = 0;   // these own the button: no Hold
+    if (pDrag_ == 6) { pPrecision_ = true; precRX_ = precRY_ = 0; }
+    return true;
+}
+
+bool Core::onRelease(int b, double now) {
+    if (s_.debounce) {
+        if (chatter_[b]) { chatter_[b] = false; return true; }
+        upAt_[b] = now;
+    }
+    downMask_ &= ~(1u << b);
+    if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
+    if (swallowUp_ & (1u << b)) { swallowUp_ &= ~(1u << b); return true; }
+    if (pBtn_ != b) return false;
+    pBtn_ = 0;
+    kick_ = true;
+    const int da = pDrag_;
+    if (pPressFired_) {                                       // already acted on the press
+        pPressFired_ = false;
+        if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
+        autoClickHeld_ = false;
+        return true;
+    }
+    if (heldBtn_) { Cmd c; c.kind = Cmd::BtnUp; c.a = heldBtn_; h_.run(std::move(c)); heldBtn_ = 0; }
+    if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
+    autoClickHeld_ = false; autoOn_ = false; holdRepNext_ = 0;
+    if (da == 6) { pPrecision_ = false; return true; }        // dedicated Precision button: no click
+    if (da == 7 && gestFired_) return true;                   // a flick already fired mid-drag
+    const BtnMap* m = mapAt(pMap_);
+    if (da == 14 && pDragged_) {                              // Shapes: read what was drawn
+        int slot = -1;
+        if (m) {
+            ShapeHit hit = readShape(shapePts_, gestPx());
+            if (hit.n == 1) slot = gestSlot(m, hit.dx, hit.dy);
+            else if (hit.shape >= 0 && m->act[T_SH0 + hit.shape]) slot = T_SH0 + hit.shape;
+            if (slot >= 0) fire(m->act[slot], m->key[slot], m->txt[slot]);
+        }
+        shapePts_.clear();
+        return true;
+    }
+    // Coast only if the hand was still moving at release.
+    if (pDragged_ && (da == 1 || da == 2) && now - dragLastT_ < 40.0) {
+        planInertia(axV, dragVY_, kInertiaCap, kInertiaMinVel);
+        planInertia(axH, dragVX_, kInertiaCap, kInertiaMinVel);
+    }
+    static const int slot[4] = { T_CLICK, T_DBL, T_TRI, T_REL };
+    int act[4] = { 0, 0, 0, 0 };
+    if (m) for (int i = 0; i < 4; i++) act[i] = m->act[slot[i]];
+    if (!act[0]) act[0] = nativeClick(b);
+    // "Release after hold": a long press acts when it ends.
+    if (act[3] && !pScrolled_ && !pDragged_ && now - pDownAt_ >= pHoldMs_) {
+        fire(act[3], m->key[T_REL], m->txt[T_REL]);
+        return true;
+    }
+    if (pScrolled_ || pHoldFired_ || pDragged_) return true;
+    // Click cycle: presses within the double-click window raise the level, capped by the
+    // highest level this button has mapped. At the cap act now; below it, wait it out.
+    int maxLevel = act[2] ? 3 : act[1] ? 2 : 1;
+    if (b == lastClickBtn_ && now - lastClickAt_ <= dblMs(m)) { if (clickLevel_ < maxLevel) clickLevel_++; }
+    else clickLevel_ = 1;
+    lastClickBtn_ = b; lastClickAt_ = now;
+    int lvl = std::min(std::max(clickLevel_, 1), 3);
+    int a = act[lvl - 1];
+    int k = m ? m->key[slot[lvl - 1]] : 0;
+    static const std::wstring kNone;
+    const std::wstring& t = m ? m->txt[slot[lvl - 1]] : kNone;
+    if (lvl >= maxLevel) {
+        lastClickBtn_ = 0; clickLevel_ = 0;
+        pendAct_ = 0;                                         // drop the lower level
+        fire(a, k, t);
+    } else {
+        pendAct_ = a; pendCombo_ = k;
+        if (actTakesText(a)) pendText_ = t; else pendText_.clear();
+        pendDeadline_ = now + dblMs(m);
+    }
+    return true;
+}
+
+void Core::onMotion(int& dx, int& dy, double now) {
+    if (pBtn_) {                                              // a managed button is held
+        if (pPrecision_) {                                    // Precision: a smaller delta, the remainder kept
+            double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
+            dx = (int)sx; dy = (int)sy; precRX_ = sx - dx; precRY_ = sy - dy;
+            return;
+        }
+        const int da = pDrag_;
+        if (da == 0) return;
+        const int zone = dragPx();
+        const int inv = s_.invertDrag ? -1 : 1;
+        const BtnMap* m = mapAt(pMap_);
+        if (da == 7 && m) {                                   // Gesture (flick)
+            if (!gestArmed_ && now - gestLastT_ > 140.0) { gestDx_ = gestDy_ = 0; gestArmed_ = true; }   // a pause re-arms
+            gestLastT_ = now;
+            gestDx_ += dx; gestDy_ += dy;
+            if (gestArmed_ && std::hypot((double)gestDx_, (double)gestDy_) >= gestPx()) {
+                int sl = gestSlot(m, gestDx_, gestDy_);
+                if (m->act[sl] > 0) fire(m->act[sl], m->key[sl], m->txt[sl]);   // act the moment the direction is clear
+                gestFired_ = true; gestArmed_ = false;
+            }
+        }
+        if (da == 14) {                                       // Shapes: record the path
+            trailX_ += dx; trailY_ += dy;
+            if (shapePts_.size() < 4000) shapePts_.push_back({ trailX_, trailY_ });
+        }
+        dragTotal_ += iabs(dx) + iabs(dy);
+        if (dragTotal_ < zone && !pDragged_) return;          // not a drag yet: the pointer moves
+        const bool first = !pDragged_;
+        pDragged_ = true;
+        kick_ = true;
+        switch (da) {
+        case 1: case 2: {                                     // Scroll (frozen pointer) / Grab (pointer follows)
+            const double pu = kDragPanUnits * stepPx() / 150.0;
+            double uv = inv * dy * pu, uh = -inv * dx * pu;
+            if (first) dragVX_ = dragVY_ = 0;
+            else {
+                double dtm = now - dragLastT_;
+                if (dtm > 0.5) { dragVY_ = dragVY_ * 0.6 + (uv / dtm) * 0.4; dragVX_ = dragVX_ * 0.6 + (uh / dtm) * 0.4; }
+            }
+            dragLastT_ = now;
+            glideWheel_ = false;
+            const Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
+            queueScroll(axV, uv, kInertiaCap, pan);
+            queueScroll(axH, uh, kInertiaCap, pan);
+            if (da == 1) dx = dy = 0;
+            return;
+        }
+        case 3: {                                             // switch desktop
+            dragAccX_ += inv * dx;
+            const int dp = (int)(kDeskPx * deskMul());
+            if (dragAccX_ >= dp) { dragAccX_ = 0; fire(23, 0, {}); }
+            else if (dragAccX_ <= -dp) { dragAccX_ = 0; fire(22, 0, {}); }
+            break;
+        }
+        case 4: if (first) fire(20, 0, {}); break;            // Task View / overview
+        case 5: {                                             // navigate back / forward
+            dragAccX_ += inv * dx;
+            const int np = (int)(kNavPx * deskMul());
+            if (dragAccX_ >= np) { dragAccX_ = 0; fire(5, 0, {}); }
+            else if (dragAccX_ <= -np) { dragAccX_ = 0; fire(4, 0, {}); }
+            break;
+        }
+        case 8: {                                             // Autoscroll: offset from the anchor sets the speed
+            autoX_ = std::max(-400, std::min(400, autoX_ + inv * dx));
+            autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
+            autoOn_ = true;
+            break;
+        }
+        case 9: case 10: {                                    // Zoom / Volume: vertical travel in steps, up = more
+            dragAccY_ -= inv * dy;
+            const int unit = da == 9 ? kZoomDragPx : kVolumePx;
+            int n = 0;
+            while (dragAccY_ >= unit)  { dragAccY_ -= unit; n++; }
+            while (dragAccY_ <= -unit) { dragAccY_ += unit; n--; }
+            if (n && da == 9) { Cmd c; c.kind = Cmd::Zoom; c.a = n * 120; h_.run(std::move(c)); }
+            else if (n) volQ_ += n;
+            break;
+        }
+        case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
+        case 13: break;             // Rotate needs injected touch, which uinput can't target at a window: nothing
+        default: break;             // Gesture / Shapes: no trail overlay without a compositor surface
+        }
+        dx = dy = 0;                                          // consume the move (freeze the pointer)
+        return;
+    }
+    // Real hand movement with nothing held.
+    if (s_.shake && shake_.feed(dx, now, kShakeSensPx[clampIdx(s_.shakeSens, 3, 1)],
+                                kShakeSensRev[clampIdx(s_.shakeSens, 3, 1)], kShakeWindowMs))
+        h_.shake(kShakeHoldMs);
+    if (s_.stopMove) {                                        // "Moving the mouse stops the glide"
+        moveSinceNotch_ += iabs(dx) + iabs(dy);
+        if (moveSinceNotch_ > 24.0) { moveSinceNotch_ = -1e12; stopGlide(); }
+    }
+    if (s_.curve) {                                           // custom acceleration curve
+        double dt = curveLastT_ >= 0 ? now - curveLastT_ : 8.0;
+        curveLastT_ = now;
+        if (dt > 80.0) { curveVel_ = curveRX_ = curveRY_ = 0; dt = 8.0; }
+        if (dt < 0.5) dt = 0.5;
+        curveVel_ = curveVel_ * 0.6 + std::hypot((double)dx, (double)dy) / dt * 0.4;
+        double g = curveGain(curveVel_, s_.curveSens / 10.0, s_.curveAccel / 100.0, s_.curveCap / 10.0, s_.curveOffset);
+        double fx = dx * g + curveRX_, fy = dy * g + curveRY_;
+        dx = (int)fx; dy = (int)fy; curveRX_ = fx - dx; curveRY_ = fy - dy;
+    }
+    if (precToggle_) {
+        double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
+        dx = (int)sx; dy = (int)sy; precRX_ = sx - dx; precRY_ = sy - dy;
+    }
+}
+
+// A held tilt streams events: the first fires, the rest autorepeat like a held key.
+bool Core::tiltDue(int dir, double now) {
+    bool fresh = dir != tiltDir_ || now - tiltLast_ > kTiltGapMs;
+    tiltLast_ = now;
+    if (!fresh && now < tiltNext_) return false;
+    tiltDir_ = dir;
+    tiltNext_ = now + (fresh ? 2 * kTiltRepeatMs : kTiltRepeatMs);
+    return true;
+}
+
+void Core::onWheel(bool horiz, int delta, double now) {
+    if (!delta) return;
+    moveSinceNotch_ = 0.0;
+    const Config& c = s_;
+    if (capture_ && horiz) { h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
+    const int mods = h_.mods();
+    const bool ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
+    const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : 0;
+    double notch = std::fabs((double)delta) / 120.0;
+    if (notch > 4.0) notch = 4.0;
+
+    // Click + Scroll: the active managed press, or a natively held left / right button
+    // that has a scroll action of its own.
+    int smi = -1, sa = 0;
+    if (pBtn_) smi = pMap_;
+    else if (!(excl_ & 2)) {
+        int pb = (downMask_ & 2) ? 1 : (downMask_ & 4) ? 2 : 0;
+        if (pb) smi = pickMap(pb, mods, heldOther(pb));
+    }
+    if (const BtnMap* m = mapAt(smi)) sa = m->scroll;
+    if (!horiz && sa != 0) {
+        pScrolled_ = true;
+        kick_ = true;
+        if (c.reverseCS) delta = -delta;
+        const Curve cv = curveFor(c.smoothness, c.glide / 100.0);
+        if (sa == 1) {                                        // horizontal: wheel up scrolls left
+            double st = stepPx() * hMul();
+            glideWheel_ = false;
+            queueScroll(axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack, cv);
+        } else if (sa == 2) {                                 // zoom: Ctrl + the same wheel
+            Cmd z; z.kind = Cmd::Zoom; z.a = delta; h_.run(std::move(z));
+        } else if (sa == 3) {                                 // fast scroll
+            int dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir;
+            double st = stepPx() * kSwiftMul;
+            glideWheel_ = false;
+            queueScroll(axV, dir * st * notch, st * kMaxNotchStack, cv);
+        } else {                                              // step actions: one per full notch
+            wheelAcc_ += delta;
+            int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
+            switch (sa) {
+            case 4: volQ_ += n; break;                        // up = louder
+            case 5: tabQ_ -= n; break;                        // up = previous tab
+            case 6: deskQ_ -= n; break;                       // up = desktop to the left
+            case 7: brightQ_ += n; break;                     // up = brighter
+            case 8: if (n) { appSwQ_ -= n; } break;           // down = next app (Alt+Tab held until release)
+            case 9: undoQ_ += n; break;                       // up = undo, down = redo
+            case 10: if (n) { custMap_ = smi; custQ_ -= n; } break;
+            case 11: break;                                   // Rotate (touch): no touch injection on Linux
+            }
+        }
+        return;
+    }
+
+    if (horiz && !(excl_ & 2)) {                              // tilt registered on the Buttons page
+        int tb = delta > 0 ? 7 : 6;
+        if (const BtnMap* m = mapAt(pickMap(tb, mods, 0))) {
+            if (m->act[T_CLICK]) { if (tiltDue(tb == 7 ? 1 : -1, now)) fire(m->act[T_CLICK], m->key[T_CLICK], m->txt[T_CLICK]); return; }
+        }
+    }
+    if (horiz && c.tilt >= 1) {                               // tilt wheel not used for scrolling
+        if (c.tilt == 1 || (excl_ & 3)) { wheelOut(true, delta); return; }
+        int dir = delta > 0 ? 1 : -1; if (c.reverseH) dir = -dir;
+        if (tiltDue(dir, now)) {
+            int a = 0;
+            switch (c.tilt) {
+            case 2: a = dir > 0 ? 5 : 4;     break;           // right = Forward
+            case 3: a = dir > 0 ? 102 : 103; break;           // right = next tab
+            case 4: a = dir > 0 ? 23 : 22;   break;           // right = desktop to the right
+            case 5: a = dir > 0 ? 14 : 15;   break;           // right = louder
+            }
+            fire(a, 0, {});
+        }
+        return;
+    }
+
+    if (excl_ & 1) { wheelOut(horiz, delta); return; }        // the app opted out of smooth scrolling
+    if (!c.scrollOn || c.smoothness == 0) {
+        // Smoothing off still honours the direction settings.
+        bool flip = horiz ? c.reverseH != 0 : (c.reverse != 0 && !(ctrl || alt));
+        wheelOut(horiz, flip ? -delta : delta);
+        return;
+    }
+    // A modifier left on Native passes through UNSMOOTHED: Ctrl+wheel is zoom almost
+    // everywhere, and a smoothed notch would be a dozen zoom steps.
+    if (modAct == 0 && (ctrl || alt)) { wheelOut(horiz, delta); return; }
+
+    if (modAct == 4 && !horiz) {                              // Page by page
+        kick_ = true;
+        wheelAcc_ += delta;
+        int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
+        if (c.reverse) n = -n;
+        pageQ_ -= n;                                          // wheel down (negative) = Page Down
+        return;
+    }
+
+    const bool shiftScroll = shift && c.shiftHoriz == 1 && !horiz && modAct == 0;
+    const bool shiftForce  = shift && c.shiftHoriz == 2 && !horiz && modAct == 0;
+    const bool toHoriz = horiz || modAct == 3 || shiftForce;
+    const double hm = (toHoriz || shiftScroll) ? hMul() : 1.0;
+
+    double& last  = toHoriz ? lastH_ : lastV_;
+    double& burst = toHoriz ? burstH_ : burstV_;
+    double interval = last >= 0 ? now - last : 1e9;
+    last = now;
+    double boost = accelBoost(burst, interval, notch, c.accelAmt / 10.0, c.accelRamp, kAccelDecay);
+
+    int dir;
+    if (horiz)                          { dir = delta > 0 ? 1 : -1; if (c.reverseH) dir = -dir; }
+    else if (modAct == 3 || shiftForce) dir = delta > 0 ? -1 : 1;   // wheel down = right
+    else if (modAct == 5)               dir = delta > 0 ? 1 : -1;   // zoom never follows natural scrolling
+    else                                { dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir; }
+
+    double unit = stepPx() * boost * hm;
+    if (modAct == 1)      unit *= c.turbo / 10.0;
+    else if (modAct == 2) unit *= c.precise / 100.0;
+    const double cap = unit * kMaxNotchStack;
+
+    {   // A notch against a running glide stops it, the way a finger on a trackpad does;
+        // the rest of that notch (hi-res wheels send several events) is swallowed too.
+        const int sd = delta > 0 ? 1 : -1;
+        if (stopDir_ && (sd != stopDir_ || now - stopAt_ > 250.0 || stopAcc_ >= 120)) stopDir_ = 0;
+        if (stopDir_) { stopAcc_ += delta > 0 ? delta : -delta; return; }
+        if (c.stopRev) {
+            const ScrollAxis& ax = toHoriz ? axH : axV;
+            if (glideWheel_ && std::fabs(ax.rem) > unit * 0.25 && ((ax.rem > 0.0) != (dir > 0))) {
+                stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+                stopDir_ = sd; stopAt_ = now; stopAcc_ = delta > 0 ? delta : -delta;
+                return;
+            }
+        }
+    }
+    // Precise drops to the snappiest curve: fine placement wants no long tail.
+    const Curve cv = modAct == 2 ? curveFor(1, 1.0) : curveFor(c.smoothness, c.glide / 100.0);
+    queueScroll(toHoriz ? axH : axV, dir * unit * notch, cap, cv);
+    glideWheel_ = true; glideMods_ = mods;
+    glideZoom_ = modAct == 5;
+    glideWhole_ = (excl_ & 4) != 0;
+    glideKeep_ = shiftScroll ? 2 : (modAct == 5 ? (mods & 5) : 0);
+}
+
+// ---- frame --------------------------------------------------------------------------
+double Core::tick(double now, double dtMs) {
+    const Config& c = s_;
+    auto runAct = [&](int a) { Cmd k; k.kind = Cmd::Act; k.a = a; h_.run(std::move(k)); };
+
+    // Hold: down long enough and nothing else claimed the press.
+    if (pBtn_ && !pHoldFired_ && !pScrolled_ && !pDragged_ && pHoldAct_ && now - pDownAt_ >= pHoldMs_) {
+        pHoldFired_ = true;
+        int ha = pHoldAct_;
+        if (isMouseBtnAction(ha)) {                           // press and hold until release
+            heldBtn_ = ha == 1 ? 3 : ha;
+            Cmd k; k.kind = Cmd::BtnDown; k.a = heldBtn_; h_.run(std::move(k));
+        } else if (actIsModifier(ha)) {
+            heldKey_ = modKey(ha);
+            Cmd k; k.kind = Cmd::KeyDown; k.a = heldKey_; h_.run(std::move(k));
+        } else if (ha == ACT_AUTOCLICK) { autoClickHeld_ = true; autoClickNext_ = 0; }
+        else {
+            fire(ha, pHoldCombo_, pHoldText_);
+            if (pHoldRep_) holdRepNext_ = now + kHoldRepeatMs * 3;
+        }
+    }
+    if (holdRepNext_ > 0) {                                   // "Repeat while held"
+        if (!pBtn_ || pScrolled_ || pDragged_) holdRepNext_ = 0;
+        else if (now >= holdRepNext_) { fire(pHoldAct_, pHoldCombo_, pHoldText_); holdRepNext_ = now + kHoldRepeatMs; }
+    }
+    if (pendAct_ && now >= pendDeadline_) {                   // deferred click whose window has closed
+        int a = pendAct_; pendAct_ = 0;
+        fire(a, pendCombo_, pendText_);
+        pendText_.clear();
+    }
+    // Step queues: a few per frame, so a fast spin can't fire a burst of desktop switches.
+    if (volQ_) { int n = std::min(iabs(volQ_), 10); for (int i = 0; i < n; i++) runAct(volQ_ > 0 ? 14 : 15); volQ_ = 0; }
+    auto one = [](int& q) { int o = q > 0 ? 1 : -1; q -= o; return o; };
+    if (pageQ_)   runAct(one(pageQ_) > 0 ? 48 : 47);
+    if (tabQ_)    runAct(one(tabQ_) > 0 ? 102 : 103);
+    if (deskQ_)   runAct(one(deskQ_) > 0 ? 23 : 22);
+    if (undoQ_)   runAct(one(undoQ_) > 0 ? 34 : 35);
+    if (brightQ_) runAct(one(brightQ_) > 0 ? ACT_BRIGHTUP : ACT_BRIGHTDN);
+    if (custQ_) {
+        int o = one(custQ_);
+        if (const BtnMap* m = mapAt(custMap_)) { int sl = o > 0 ? T_SDN : T_SUP; fire(m->act[sl], m->key[sl], m->txt[sl]); }
+    }
+    if (appSwQ_) {                                            // Alt held, Tab per notch
+        int o = one(appSwQ_);
+        if (!appSwAlt_) { Cmd k; k.kind = Cmd::KeyDown; k.a = KEY_LEFTALT; h_.run(std::move(k)); appSwAlt_ = true; }
+        Cmd k; k.kind = Cmd::Act; k.a = ACT_SHORTCUT; k.b = ((o > 0 ? 0 : 2) << 8) | 0x09;   // Tab / Shift+Tab
+        h_.run(std::move(k));
+    } else if (appSwEnd_) {
+        if (appSwAlt_) { Cmd k; k.kind = Cmd::KeyUp; k.a = KEY_LEFTALT; h_.run(std::move(k)); appSwAlt_ = false; }
+        appSwEnd_ = false;
+    }
+    // Auto-click: left clicks at the chosen rate while held or latched.
+    if (autoClickHeld_ || autoClickLatch_) {
+        if (now >= autoClickNext_) {
+            push(EV_KEY, BTN_LEFT, 1); flush();
+            push(EV_KEY, BTN_LEFT, 0); flush();
+            autoClickNext_ = now + 1000.0 / kAutoClickHz[clampIdx(c.autoClickHz, 4, 1)];
+        }
+    } else autoClickNext_ = 0;
+
+    // Glide guards: a newly pressed modifier (or letting go of the Shift a Shift-scroll
+    // needs) stops the glide, or its tail would turn into a zoom / sideways jump.
+    if (glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0)) {
+        int m = h_.mods();
+        if ((m & ~glideMods_) != 0 || (glideKeep_ && (m & glideKeep_) != glideKeep_)) {
+            stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+        }
+    }
+    double emitV = stepAxis(axV, dtMs), emitH = stepAxis(axH, dtMs);
+    const bool scrollBusy = axV.rem != 0.0 || axH.rem != 0.0;
+    const bool whole = glideWheel_ && glideWhole_;
+    if (autoOn_) {                                            // Autoscroll: speed from the offset past a dead zone
+        auto speed = [&](int off) -> double {
+            double a = std::fabs((double)off) - kAutoDeadPx;
+            if (a <= 0.0) return 0.0;
+            const double m = kAutoSpeedMul[clampIdx(c.autoSpeed, 3, 1)];
+            double v = std::min(a * kAutoGain * m, kAutoMaxVel * m);
+            return off > 0 ? v : -v;
+        };
+        emitV -= speed(autoY_) * dtMs;
+        emitH += speed(autoX_) * dtMs;
+    }
+    bool wrapCtrl = false;
+    if (emitV != 0.0) {
+        accV_ += emitV;
+        int w = whole ? (int)(accV_ / 120.0) * 120 : (int)accV_;
+        accV_ -= w;
+        if (w) {
+            // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
+            if (glideZoom_ && !(h_.mods() & 1)) {
+                wrapCtrl = true;
+                input_event k[2] = {}; k[0].type = EV_KEY; k[0].code = KEY_LEFTCTRL; k[0].value = 1; k[1].type = EV_SYN;
+                h_.keyboard(k, 2);
+            }
+            wheelOut(false, w);
+        }
+    }
+    if (emitH != 0.0) {
+        accH_ += emitH;
+        int w = whole ? (int)(accH_ / 120.0) * 120 : (int)accH_;
+        accH_ -= w;
+        wheelOut(true, w);
+    }
+    if (!scrollBusy && !autoOn_ && (accV_ != 0.0 || accH_ != 0.0)) {
+        // The glide ended: pay out what rounding held back (whole-notch apps get the
+        // nearest notch), so N notches always add up to exactly N steps.
+        if (whole) {
+            if (std::fabs(accV_) >= 60.0) wheelOut(false, accV_ > 0 ? 120 : -120);
+            if (std::fabs(accH_) >= 60.0) wheelOut(true,  accH_ > 0 ? 120 : -120);
+        } else {
+            wheelOut(false, (int)std::lround(accV_));
+            wheelOut(true,  (int)std::lround(accH_));
+        }
+        accV_ = accH_ = 0.0;
+    }
+    flush();
+    if (wrapCtrl) {
+        input_event k[2] = {}; k[0].type = EV_KEY; k[0].code = KEY_LEFTCTRL; k[0].value = 0; k[1].type = EV_SYN;
+        h_.keyboard(k, 2);
+    }
+    if (!scrollBusy && glideWheel_) glideWheel_ = false;
+
+    // How long until something needs this thread again.
+    if (scrollBusy || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_)
+        return 0.0;
+    double wait = kIdle;
+    if (autoClickHeld_ || autoClickLatch_) wait = std::min(wait, autoClickNext_ - now);
+    if (pBtn_ && !pHoldFired_ && !pScrolled_ && !pDragged_ && pHoldAct_) wait = std::min(wait, pDownAt_ + pHoldMs_ - now);
+    if (holdRepNext_ > 0) wait = std::min(wait, holdRepNext_ - now);
+    if (pendAct_) wait = std::min(wait, pendDeadline_ - now);
+    if (wait <= 0.0) return 0.0;
+    return wait;
+}
+
+}} // namespace smooly::lnx

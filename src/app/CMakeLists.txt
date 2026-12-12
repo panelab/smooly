@@ -1,0 +1,77 @@
+find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Qml Quick QuickControls2 Svg Network)
+qt_standard_project_setup()
+
+qt_add_executable(smooly
+  main.cpp
+  backend.cpp backend.h
+  models.cpp
+  keys.cpp keys.h
+  iconprovider.cpp iconprovider.h
+)
+
+set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+
+qt_add_qml_module(smooly
+  URI Smooly
+  VERSION 1.0
+  NO_RESOURCE_TARGET_PATH
+  RESOURCE_PREFIX /qt/qml/Smooly
+  QML_FILES
+    qml/Main.qml
+    qml/Theme.qml
+    qml/controls/Btn.qml
+    qml/controls/ButtonOptions.qml
+    qml/controls/Caption.qml
+    qml/controls/Check.qml
+    qml/controls/Choice.qml
+    qml/controls/ChoiceMenu.qml
+    qml/controls/Confirm.qml
+    qml/controls/Divider.qml
+    qml/controls/IconButton.qml
+    qml/controls/KeyField.qml
+    qml/controls/Label2.qml
+    qml/controls/LinkItem.qml
+    qml/controls/Page.qml
+    qml/controls/PopButton.qml
+    qml/controls/SectionTitle.qml
+    qml/controls/SliderRow.qml
+    qml/controls/Switch2.qml
+    qml/controls/TextPrompt.qml
+    qml/controls/Toast.qml
+    qml/pages/AboutPage.qml
+    qml/pages/AppsPage.qml
+    qml/pages/ButtonsPage.qml
+    qml/pages/GeneralPage.qml
+    qml/pages/PointerPage.qml
+    qml/pages/ScrollingPage.qml
+  RESOURCES
+    icons/apps.svg icons/bug.svg icons/chevrons.svg icons/gear.svg icons/github.svg icons/globe.svg
+    icons/heart.svg icons/info.svg icons/mail.svg icons/more.svg icons/mouse.svg icons/plus.svg
+    icons/pointer.svg icons/refresh.svg icons/scroll.svg icons/smooly.svg icons/tray.svg
+)
+
+target_link_libraries(smooly PRIVATE
+  ${SMOOLY_ENGINE} smooly_core
+  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)
+
+if(WIN32)
+  set_target_properties(smooly PROPERTIES WIN32_EXECUTABLE TRUE)
+  target_sources(smooly PRIVATE ${PROJECT_SOURCE_DIR}/packaging/windows/smooly.rc)
+elseif(APPLE)
+  set_target_properties(smooly PROPERTIES
+    MACOSX_BUNDLE TRUE
+    OUTPUT_NAME smooly
+    MACOSX_BUNDLE_INFO_PLIST ${PROJECT_SOURCE_DIR}/src/engine/mac/Info.plist.in
+    MACOSX_BUNDLE_GUI_IDENTIFIER com.smooly.app
+    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+    MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS smooly
+  BUNDLE DESTINATION .
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/com.smooly.Smooly.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/icons/smooly.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps RENAME com.smooly.Smooly.svg)
+endif()

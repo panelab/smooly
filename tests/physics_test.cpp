@@ -3,7 +3,7 @@
 // It drives the same plan/step calls the animation thread makes, at real frame rates,
 // with the same integer emission (sub-unit remainders carried) the app uses, and prints
 // the message-rate table quoted in the README.
-#include "../physics.h"
+#include "../src/core/physics.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

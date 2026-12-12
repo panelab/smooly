@@ -1,0 +1,88 @@
+// engine.h: what the Qt app needs from a platform's input engine.
+//
+// One engine per platform:
+//   Windows  src/engine/win    low-level mouse/keyboard hooks + SendInput (the original smooly)
+//   Linux    src/engine/linux  evdev grab + a uinput virtual pointer (X11 and Wayland alike)
+//
+// The engine reads the live settings from store.h (g_cfg / g_maps under g_mutex). The app
+// edits those, then calls settingsChanged() so the engine can re-apply anything that lives
+// outside its hot path (pointer speed, cursor theme, HID++ diverts, device grabs, ...).
+//
+// Threads: every callback in EngineEvents may arrive on an engine thread. The app marshals
+// them to the GUI thread; the engine never touches Qt.
+#pragma once
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace smooly {
+
+// What this platform can do. The UI hides what is false instead of showing dead controls.
+struct Capabilities {
+    bool pointerSpeed   = false;   // OS pointer speed + "enhance pointer precision"
+    bool pointerCurve   = false;   // custom acceleration curve
+    bool cursorThemes   = false;   // bundled cursor themes and sizes
+    bool shake          = false;   // shake to locate
+    bool logitech       = false;   // HID++ thumb / mode buttons and SmartShift
+    bool touchRotate    = false;   // Rotate (touch) actions
+    bool windowRules    = false;   // class: / title: / path rules on the Apps list
+    bool deviceRules    = false;   // device: rules (a profile per mouse)
+    bool autoUpdate     = false;   // the engine can check GitHub for a newer release itself
+    bool wholeNotch     = false;   // "Scroll in whole notches" app mode
+    std::wstring appRuleHint;      // what an app pattern is called here ("program.exe", "window class")
+};
+
+struct DeviceInfo {
+    std::wstring name;             // shown to the user
+    std::wstring id;               // what a device: rule stores
+    bool grabbed = false;          // Linux: smooly is driving this mouse right now
+};
+
+struct EngineEvents {
+    std::function<void(const std::wstring& text)> notify;               // a tray notification
+    // An offer the user can accept by clicking the notification: add `pattern` to the
+    // Apps list with `mode` (kExclModes index, kExclWholeNotch, ...).
+    std::function<void(const std::wstring& text, const std::wstring& pattern, int mode)> suggest;
+    std::function<void(int code)> captured;     // capture mode: button | mods<<4 | with<<8
+    std::function<void()> seen;                 // a managed button went down (live tester)
+    std::function<void(const std::wstring& app)> frontApp;   // the app in front changed (tray "Ignore ...")
+    std::function<void()> settingsChangedByEngine;           // e.g. "Cycle pointer speed", "Pause smooly" fired
+    std::function<void()> profileChanged;                    // the live profile was swapped
+    std::function<void()> showSettings;                      // hotkey asked for the settings window
+    std::function<void()> devicesChanged;                    // a mouse came or went
+};
+
+class Engine {
+public:
+    virtual ~Engine() = default;
+
+    // Start the input threads. False with *error set when it cannot run at all (Linux:
+    // no access to /dev/uinput or /dev/input); the app shows that on the Status page.
+    virtual bool start(const EngineEvents& ev, std::wstring* error) = 0;
+    virtual void stop() = 0;                       // gives every device and system setting back
+
+    virtual Capabilities caps() const = 0;
+    virtual std::wstring platformName() const = 0;
+
+    virtual void settingsChanged() = 0;            // g_cfg / g_maps were edited (already saved)
+    virtual void setMaster(bool on) = 0;           // master switch: off lets go of everything mid-flight
+    virtual void reloadAll() = 0;                  // after Import: everything came from disk again
+    virtual void setCapture(bool on) = 0;          // Buttons page open: report presses via `captured`
+    virtual void applyProfileRules() = 0;          // g_rules changed (tray pin, settings window in front)
+    virtual void previewPointerSpeed(int speed) { (void)speed; }   // slider being dragged
+
+    virtual std::vector<DeviceInfo> mice() = 0;
+    virtual std::vector<std::wstring> runningApps() = 0;   // candidates for the Apps list
+    virtual std::wstring frontApp() = 0;                   // last app in front (not smooly itself)
+    virtual std::vector<std::wstring> cursorThemes() { return {}; }
+    virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
+
+    virtual bool isStartupOn() = 0;                        // launch at login
+    virtual void setStartup(bool on) = 0;
+    virtual void checkForUpdates(bool quiet) { (void)quiet; }
+};
+
+std::unique_ptr<Engine> createEngine();
+
+} // namespace smooly

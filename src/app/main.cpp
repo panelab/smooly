@@ -1,0 +1,312 @@
+// main.cpp: smooly's process. The engine runs all the time; the tray (menu bar on macOS)
+// is the only UI until the settings window is asked for. The window's QML is built on
+// first open and torn down a minute after it closes, so a smooly that sits in the tray
+// holds no QML engine, no scene graph and no GPU context.
+#include "backend.h"
+#include "iconprovider.h"
+#include "store.h"
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QIcon>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMenu>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSystemTrayIcon>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QImage>
+#include <QTimer>
+#ifdef Q_OS_LINUX
+namespace smooly { void migrateLegacyLinuxConfig(); }   // src/engine/linux: imports the old smooly-linux config.toml once
+#endif
+
+static QString instanceName() {
+    QString user = qEnvironmentVariable("USER", qEnvironmentVariable("USERNAME"));
+    return QStringLiteral("smooly-") + user;
+}
+
+// A second copy hands its request to the running one and exits.
+static bool forwardToRunning(const QString& cmd) {
+    QLocalSocket s;
+    s.connectToServer(instanceName());
+    if (!s.waitForConnected(300)) return false;
+    s.write(cmd.toUtf8() + '\n');
+    s.waitForBytesWritten(300);
+    return true;
+}
+
+class App : public QObject {
+public:
+    App(Backend* b, bool background) : b_(b) {
+        unload_.setSingleShot(true);
+        unload_.setInterval(60 * 1000);
+        connect(&unload_, &QTimer::timeout, this, [this] { unloadWindow(); });
+        buildTray();
+        connect(b_, &Backend::showSettingsRequested, this, [this] { showWindow(); });
+        connect(b_, &Backend::notify, this, [this](const QString& t) {
+            if (tray_ && QSystemTrayIcon::supportsMessages()) tray_->showMessage(QStringLiteral("smooly"), t, QSystemTrayIcon::NoIcon, 6000);
+        });
+        connect(b_, &Backend::masterChanged, this, [this] { syncTray(); });
+        connect(b_, &Backend::profilesChanged, this, [this] { rebuildProfileMenu(); });
+        connect(b_, &Backend::frontAppChanged, this, [this] { syncTray(); });
+        if (!background || !tray_ || !b_->engineError().isEmpty() || g_firstRun) showWindow();
+    }
+
+    void command(const QString& c) {
+        if (c == QLatin1String("toggle")) b_->settings()->set(QStringLiteral("enabled"), b_->settings()->value("enabled").toBool() ? 0 : 1);
+        else if (c != QLatin1String("background")) showWindow();
+    }
+
+    void showWindow() {
+        unload_.stop();
+        if (!qml_) {
+            qml_ = new QQmlApplicationEngine(this);
+            qml_->addImageProvider(QStringLiteral("icon"), new IconProvider);
+            qml_->rootContext()->setContextProperty(QStringLiteral("App"), b_);
+            qml_->rootContext()->setContextProperty(QStringLiteral("S"), b_->settings());
+            qml_->load(QUrl(QStringLiteral("qrc:/qt/qml/Smooly/qml/Main.qml")));
+            if (qml_->rootObjects().isEmpty()) return;
+            win_ = qobject_cast<QQuickWindow*>(qml_->rootObjects().first());
+            if (win_) {
+                connect(win_, &QQuickWindow::visibleChanged, this, [this](bool v) {
+                    if (!v) { b_->setCapturing(false); b_->setWindowInFront(false); if (tray_) unload_.start(); }
+                });
+                connect(win_, &QQuickWindow::activeChanged, this, [this] { b_->setWindowInFront(win_ && win_->isActive()); });
+            }
+        }
+        if (win_) { win_->show(); win_->raise(); win_->requestActivate(); }
+    }
+
+    void runShots(const QString& dir) {
+        showWindow();
+        if (!win_) { QCoreApplication::exit(2); return; }
+        shot(dir, 0);
+    }
+
+private:
+    void shot(const QString& dir, int page) {
+        if (page == 6 && qEnvironmentVariableIsSet("SMOOLY_BENCH")) { bench(dir); return; }
+        if (page >= 6) {
+            qInfo("frames swapped while idle for 2 s: measuring...");
+            auto* n = new int(0);
+            auto c = connect(win_, &QQuickWindow::frameSwapped, this, [n] { ++*n; });
+            QTimer::singleShot(2000, this, [this, n, c] {
+                disconnect(c);
+                qInfo("idle frames in 2 s: %d", *n);
+                delete n;
+                QCoreApplication::quit();
+            });
+            return;
+        }
+        auto* t = new QElapsedTimer; t->start();
+        auto conn = std::make_shared<QMetaObject::Connection>();
+        auto done = std::make_shared<bool>(false);
+        // frameSwapped comes from the render thread: queued here, so two frames can be in
+        // flight before the disconnect lands. Count only the first.
+        *conn = connect(win_, &QQuickWindow::frameSwapped, this, [this, dir, page, t, conn, done] {
+            if (*done) return;
+            *done = true;
+            disconnect(*conn);
+            qInfo("page %d: first frame after %lld ms", page, (long long)t->elapsed());
+            delete t;
+            QTimer::singleShot(250, this, [this, dir, page] {   // let the window settle on its new height
+                QImage img = win_->grabWindow();
+                img.save(dir + QStringLiteral("/page-%1.png").arg(page));
+                shot(dir, page + 1);
+            });
+        });
+        win_->setProperty("page", page);
+        win_->update();
+    }
+
+    // Worst realistic Buttons page: 20 buttons (the most smooly holds), each with Click and
+    // Drag = Gesture (8 rows each). Times each edit from the model call to the next frame.
+    void bench(const QString& dir) {
+        auto* bm = qobject_cast<ButtonsModel*>(b_->buttons());
+        win_->setProperty("page", 1);
+        QVector<std::function<void()>> steps;
+        for (int i = 0; i < 18; i++) steps << [bm, i] { bm->addCaptured(3 | (((i % 15) + 1) << 4) | ((i / 15) ? (4 << 8) : 0)); };
+        for (int m = 0; m < 20; m++) steps << [bm, m] { bm->setValue(m, 101, 7); };          // structural: rows appear
+        for (int m = 0; m < 20; m++) steps << [bm, m] { bm->setValue(m, 0, 2 + m % 5); };     // one row's value
+        for (int m = 0; m < 20; m++) steps << [] {};                                            // nothing: the bare frame cost
+        auto times = std::make_shared<QVector<qint64>>();
+        auto sync = std::make_shared<QVector<qint64>>();
+        auto idx = std::make_shared<int>(0);
+        auto run = std::make_shared<std::function<void()>>();
+        *run = [this, steps, times, sync, idx, run, dir] {
+            if (*idx >= steps.size()) {
+                auto rep = [&](const char* what, int a, int b) {
+                    qint64 mx = 0, sum = 0, smx = 0, ssum = 0;
+                    for (int i = a; i < b; i++) { mx = std::max(mx, (*times)[i]); sum += (*times)[i]; smx = std::max(smx, (*sync)[i]); ssum += (*sync)[i]; }
+                    qInfo("%s: GUI work avg %.2f / max %.2f ms; to next frame avg %.2f / max %.2f ms (%d edits)", what,
+                          double(ssum) / (b - a) / 1000.0, smx / 1000.0, double(sum) / (b - a) / 1000.0, mx / 1000.0, b - a);
+                };
+                rep("add a button (rebuild)", 0, 18);
+                rep("set Click and Drag = Gesture (rebuild)", 18, 38);
+                rep("change one action (one row)", 38, 58);
+                rep("no change (baseline frame)", 58, 78);
+                qInfo("rows in the table: %d", qobject_cast<ButtonsModel*>(b_->buttons())->rowCount());
+                QTimer::singleShot(300, this, [this, dir] { win_->grabWindow().save(dir + "/bench-buttons.png"); QCoreApplication::quit(); });
+                return;
+            }
+            auto t = std::make_shared<QElapsedTimer>(); t->start();
+            auto done = std::make_shared<bool>(false);
+            auto conn = std::make_shared<QMetaObject::Connection>();
+            *conn = connect(win_, &QQuickWindow::frameSwapped, this, [this, t, done, conn, times, idx, run] {
+                if (*done) return; *done = true; disconnect(*conn);
+                times->append(t->nsecsElapsed() / 1000);
+                ++*idx;
+                QTimer::singleShot(20, this, [run] { (*run)(); });
+            });
+            steps[*idx]();
+            sync->append(t->nsecsElapsed() / 1000);              // GUI-thread work of the edit itself
+            win_->update();
+        };
+        QTimer::singleShot(300, this, [run] { (*run)(); });
+    }
+
+    Backend* b_;
+    QQmlApplicationEngine* qml_ = nullptr;
+    QQuickWindow* win_ = nullptr;
+    QSystemTrayIcon* tray_ = nullptr;
+    QMenu* menu_ = nullptr;
+    QMenu* profMenu_ = nullptr;
+    QAction* enabled_ = nullptr;
+    QAction* ignore_ = nullptr;
+    QTimer unload_;
+
+    void unloadWindow() {
+        if (!qml_ || (win_ && win_->isVisible())) return;
+        win_ = nullptr;
+        delete qml_; qml_ = nullptr;
+    }
+
+    void buildTray() {
+        if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+#ifdef Q_OS_MACOS
+        QIcon icon(QStringLiteral(":/qt/qml/Smooly/icons/tray.svg"));
+        icon.setIsMask(true);                     // a template image: follows the menu bar's colour
+#else
+        QIcon icon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg"));   // readable on light and dark panels
+#endif
+        tray_ = new QSystemTrayIcon(icon, this);
+        menu_ = new QMenu();
+        menu_->addAction(QStringLiteral("Open smooly…"), this, [this] { showWindow(); });
+        menu_->addSeparator();
+        enabled_ = menu_->addAction(QStringLiteral("Enabled"));
+        enabled_->setCheckable(true);
+        connect(enabled_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("enabled"), on ? 1 : 0); });
+        ignore_ = menu_->addAction(QString());
+        connect(ignore_, &QAction::triggered, this, [this] { qobject_cast<AppsModel*>(b_->apps())->add(b_->frontApp()); });
+        profMenu_ = menu_->addMenu(QStringLiteral("Profile"));
+        menu_->addSeparator();
+        menu_->addAction(QStringLiteral("Quit smooly"), qApp, &QCoreApplication::quit);
+        tray_->setContextMenu(menu_);
+        connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
+#ifndef Q_OS_MACOS
+            if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) showWindow();
+#else
+            (void)r;
+#endif
+        });
+        connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] { b_->suggestionClicked(); });
+        rebuildProfileMenu();
+        syncTray();
+        tray_->show();
+    }
+
+    void syncTray() {
+        if (!tray_) return;
+        bool on = b_->settings()->value("enabled").toBool();
+        enabled_->setChecked(on);
+        QString fa = b_->frontApp();
+        ignore_->setVisible(!fa.isEmpty());
+        ignore_->setText(QStringLiteral("Ignore %1").arg(fa));
+        QString tip = QStringLiteral("smooly");
+        if (!on) tip += QStringLiteral(" (paused)");
+        else if (b_->activeProfile() > 0) tip += QStringLiteral(": ") + b_->profiles().value(b_->activeProfile()) + QStringLiteral(" profile");
+        tray_->setToolTip(tip);
+    }
+
+    void rebuildProfileMenu() {
+        if (!profMenu_) return;
+        profMenu_->clear();
+        QStringList ps = b_->profiles();
+        profMenu_->menuAction()->setVisible(ps.size() > 1);
+        auto* g = new QActionGroup(profMenu_);
+        int pin = b_->pinnedProfile();
+        QAction* follow = profMenu_->addAction(QStringLiteral("Follow the Apps list"));
+        follow->setCheckable(true); follow->setChecked(pin < 0); g->addAction(follow);
+        connect(follow, &QAction::triggered, this, [this] { b_->pinProfile(-1); });
+        profMenu_->addSeparator();
+        for (int k = 0; k < ps.size(); k++) {
+            QAction* a = profMenu_->addAction(ps[k]);
+            a->setCheckable(true); a->setChecked(pin == k); g->addAction(a);
+            connect(a, &QAction::triggered, this, [this, k] { b_->pinProfile(k); });
+        }
+        syncTray();
+    }
+};
+
+int main(int argc, char* argv[]) {
+    QApplication::setApplicationName(QStringLiteral("smooly"));
+    QApplication::setOrganizationName(QStringLiteral("smooly"));
+    QApplication::setApplicationVersion(QStringLiteral(SMOOLY_VERSION));
+    QApplication::setQuitOnLastWindowClosed(false);
+    QApplication app(argc, argv);
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg")));
+
+    QCommandLineParser p;
+    p.addHelpOption(); p.addVersionOption();
+    QCommandLineOption bg(QStringLiteral("background"), QStringLiteral("Start in the tray without opening the settings window."));
+    QCommandLineOption startup(QStringLiteral("startup"), QStringLiteral("Same as --background (used by the login item)."));
+    QCommandLineOption toggle(QStringLiteral("toggle"), QStringLiteral("Pause or resume the running smooly."));
+    p.addOptions({ bg, startup, toggle });
+    p.process(app);
+    bool background = p.isSet(bg) || p.isSet(startup);
+    QString cmd = p.isSet(toggle) ? QStringLiteral("toggle") : background ? QStringLiteral("background") : QStringLiteral("show");
+
+    if (forwardToRunning(cmd)) return 0;
+
+    QQuickStyle::setStyle(QStringLiteral("Basic"));      // every control is styled by smooly's own QML
+
+#ifdef Q_OS_LINUX
+    smooly::migrateLegacyLinuxConfig();
+#endif
+    LoadConfig();
+
+    Backend backend;
+    backend.startEngine();
+    App ui(&backend, background);
+
+    QLocalServer::removeServer(instanceName());
+    QLocalServer server;
+    server.listen(instanceName());
+    QObject::connect(&server, &QLocalServer::newConnection, [&] {
+        while (QLocalSocket* s = server.nextPendingConnection()) {
+            QObject::connect(s, &QLocalSocket::readyRead, s, [s, &ui] {
+                while (s->canReadLine()) ui.command(QString::fromUtf8(s->readLine()).trimmed());
+            });
+            QObject::connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+        }
+    });
+
+    // SMOOLY_SHOT_DIR=<dir>: open every page in turn, save a screenshot of each and print how
+    // long the page took to its first frame, then quit. Used for UI review and CI; runs with
+    // SMOOLY_HOME pointing at a throwaway config.
+    const QString shotDir = qEnvironmentVariable("SMOOLY_SHOT_DIR");
+    if (!shotDir.isEmpty()) {
+        QDir().mkpath(shotDir);
+        QTimer::singleShot(300, &app, [&ui, shotDir] { ui.runShots(shotDir); });
+    }
+
+    int rc = app.exec();
+    backend.stopEngine();
+    return rc;
+}

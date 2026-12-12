@@ -1,0 +1,383 @@
+#include "backend.h"
+#include "keys.h"
+#include "store.h"
+
+static QString W(const std::wstring& s) { return QString::fromStdWString(s); }
+
+// Pseudo-slots beyond the T_* action slots.
+enum : int { SLOT_SCROLL = 100, SLOT_DRAG = 101 };
+
+static QString slotTitle(int slot) {
+    switch (slot) {
+    case T_CLICK: return QStringLiteral("Click");
+    case T_DBL:   return QStringLiteral("Double Click");
+    case T_TRI:   return QStringLiteral("Triple Click");
+    case T_HOLD:  return QStringLiteral("Hold");
+    case T_REL:   return QStringLiteral("Release after Hold");
+    case T_GU:    return QStringLiteral("Flick up");
+    case T_GD:    return QStringLiteral("Flick down");
+    case T_GL:    return QStringLiteral("Flick left");
+    case T_GR:    return QStringLiteral("Flick right");
+    case T_GUL:   return QStringLiteral("Flick up-left");
+    case T_GUR:   return QStringLiteral("Flick up-right");
+    case T_GDL:   return QStringLiteral("Flick down-left");
+    case T_GDR:   return QStringLiteral("Flick down-right");
+    case T_SUP:   return QStringLiteral("Scroll up");
+    case T_SDN:   return QStringLiteral("Scroll down");
+    case SLOT_SCROLL: return QStringLiteral("Click and Scroll");
+    case SLOT_DRAG:   return QStringLiteral("Click and Drag");
+    }
+    if (slot >= T_SH0 && slot < T_SH0 + kNumShapes) return QStringLiteral("Draw ") + QString::fromWCharArray(kShapes[slot - T_SH0].name);
+    return QString();
+}
+
+static QString btnBaseName(int b) {
+    static const char* n[10] = { "", "Left", "Right", "Middle", "Back", "Forward", "Tilt left", "Tilt right", "Thumb", "Wheel mode" };
+    return (b >= 1 && b <= 9) ? QString::fromLatin1(n[b]) : QStringLiteral("Button %1").arg(b);
+}
+static QString defaultBtnName(const BtnMap& m, bool mac) {
+    QString s;
+    if (m.mods & 1) s += mac ? QStringLiteral("⌃ ") : QStringLiteral("Ctrl + ");
+    if (m.mods & 4) s += mac ? QStringLiteral("⌥ ") : QStringLiteral("Alt + ");
+    if (m.mods & 2) s += mac ? QStringLiteral("⇧ ") : QStringLiteral("Shift + ");
+    if (m.mods & 8) s += mac ? QStringLiteral("⌘ ") : QStringLiteral("Win + ");
+    s += btnBaseName(m.button);
+    if (m.with) s += QStringLiteral(" while ") + btnBaseName(m.with) + QStringLiteral(" is held");
+    return s;
+}
+
+// Which rows a button shows: Click always; any other trigger once it does something; the
+// per-direction rows when Click and Drag / Click and Scroll need them.
+static std::vector<int> visibleSlots(const BtnMap& m) {
+    std::vector<int> v{ T_CLICK };
+    for (int t : { T_DBL, T_TRI, T_HOLD }) if (m.act[t]) v.push_back(t);
+    if (m.act[T_REL]) v.push_back(T_REL);
+    if (m.scroll) {
+        v.push_back(SLOT_SCROLL);
+        if (m.scroll == 10) { v.push_back(T_SUP); v.push_back(T_SDN); }
+    }
+    if (m.drag) {
+        v.push_back(SLOT_DRAG);
+        if (m.drag == 7) {
+            for (int t = T_GU; t <= T_GR; t++) v.push_back(t);
+            for (int t = T_GUL; t <= T_GDR; t++) if (m.act[t]) v.push_back(t);
+        }
+        if (m.drag == 14) for (int t = T_SH0; t < T_SH0 + kNumShapes; t++) if (m.act[t]) v.push_back(t);
+    }
+    return v;
+}
+
+ButtonsModel::ButtonsModel(Backend* b) : b_(b) { rebuild(); }
+
+int ButtonsModel::buttonCount() const { std::lock_guard<std::mutex> lk(g_mutex); return (int)g_maps.size(); }
+
+void ButtonsModel::rebuild() {
+    std::vector<Row> rows;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (int i = 0; i < (int)g_maps.size(); i++) {
+            rows.push_back({ 0, i, -1 });
+            for (int s : visibleSlots(g_maps[i])) rows.push_back({ 1, i, s });
+            rows.push_back({ 2, i, -1 });
+        }
+    }
+    applyRows(std::move(rows), 0);
+}
+
+// Replace the row list with the fewest view changes: keep the common head and tail and
+// insert / remove only the middle, so an edit to one button never rebuilds the other
+// buttons' delegates. `mapShift` is how far map indices after the change moved (-1 when a
+// button was removed); tail rows match across that shift and get a MapRole update.
+void ButtonsModel::applyRows(std::vector<Row> rows, int mapShift) {
+    auto same = [](const Row& a, const Row& b, int shift) { return a.kind == b.kind && a.slot == b.slot && a.map + shift == b.map; };
+    const int n0 = (int)rows_.size(), n1 = (int)rows.size();
+    int head = 0;
+    while (head < n0 && head < n1 && same(rows_[head], rows[head], 0)) head++;
+    int tail = 0;
+    while (tail < n0 - head && tail < n1 - head && same(rows_[n0 - 1 - tail], rows[n1 - 1 - tail], mapShift)) tail++;
+    const int oldMid = n0 - head - tail, newMid = n1 - head - tail;
+    if (oldMid > 0) {
+        beginRemoveRows({}, head, head + oldMid - 1);
+        rows_.erase(rows_.begin() + head, rows_.begin() + head + oldMid);
+        endRemoveRows();
+    }
+    if (newMid > 0) {
+        beginInsertRows({}, head, head + newMid - 1);
+        rows_.insert(rows_.begin() + head, rows.begin() + head, rows.begin() + head + newMid);
+        endInsertRows();
+    }
+    if (mapShift && tail > 0) {
+        for (int i = n1 - tail; i < n1; i++) rows_[i] = rows[i];
+        emit dataChanged(index(n1 - tail), index(n1 - 1), { MapRole });
+    }
+    // Neighbours of the change: their first/last flags may have flipped.
+    if (head > 0) emit dataChanged(index(head - 1), index(head - 1), { FirstRole, LastRole });
+    if (n1 - tail < n1) emit dataChanged(index(n1 - tail), index(n1 - tail), { FirstRole, LastRole });
+    if (oldMid || newMid) emit structureChanged();
+}
+
+QHash<int, QByteArray> ButtonsModel::roleNames() const {
+    return { { KindRole, "kind" }, { MapRole, "map" }, { SlotRole, "slot" }, { TitleRole, "title" },
+             { ValueRole, "value" }, { ValueTextRole, "valueText" }, { ListRole, "list" },
+             { DetailRole, "detail" }, { NeedsKeyRole, "needsKey" }, { NeedsTextRole, "needsText" },
+             { TextRole, "text" }, { FirstRole, "first" }, { LastRole, "last" } };
+}
+
+QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
+    if (!idx.isValid() || idx.row() >= (int)rows_.size()) return {};
+    const Row& r = rows_[idx.row()];
+    switch (role) {
+    case KindRole: return r.kind;
+    case MapRole: return r.map;
+    case SlotRole: return r.slot;
+    case FirstRole: return idx.row() > 0 && rows_[idx.row() - 1].kind == 0;
+    case LastRole: return idx.row() + 1 < (int)rows_.size() && rows_[idx.row() + 1].kind == 2;
+    }
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (r.map < 0 || r.map >= (int)g_maps.size()) return {};
+    const BtnMap& m = g_maps[r.map];
+    if (r.kind == 0) {
+        if (role == TitleRole) return m.name.empty() ? defaultBtnName(m, b_->isMac()) : W(m.name);
+        return {};
+    }
+    if (r.kind == 2) return {};
+    int slot = r.slot;
+    int value = slot == SLOT_SCROLL ? m.scroll : slot == SLOT_DRAG ? m.drag : m.act[slot];
+    switch (role) {
+    case TitleRole: return slotTitle(slot);
+    case ValueRole: return value;
+    case ListRole: return slot == SLOT_SCROLL ? 1 : slot == SLOT_DRAG ? 2 : 0;
+    case NeedsKeyRole: return slot < T_NUM && value == ACT_SHORTCUT;
+    case NeedsTextRole: return slot < T_NUM && actTakesText(value);
+    case TextRole: return slot < T_NUM ? W(m.txt[slot]) : QString();
+    case DetailRole:
+        if (slot < T_NUM && value == ACT_SHORTCUT) return m.key[slot] ? keys::label(m.key[slot], b_->isMac()) : QStringLiteral("Press keys…");
+        return QString();
+    case ValueTextRole: {
+        if (slot == SLOT_SCROLL) return QString::fromWCharArray(kScrollActions[clampIdx(value, kNumScrollActions, 0)]);
+        if (slot == SLOT_DRAG) return QString::fromWCharArray(kDragActions[clampIdx(value, kNumDragActions, 0)]);
+        if (slot == T_CLICK && value == 0) return QStringLiteral("Default (%1)").arg(btnBaseName(m.button));
+        return QString::fromWCharArray(kButtonActions[clampIdx(value, kNumButtonActions, 0)]);
+    }
+    }
+    return {};
+}
+
+void ButtonsModel::changedRow(int map, int slot) {
+    for (int i = 0; i < (int)rows_.size(); i++)
+        if (rows_[i].kind == 1 && rows_[i].map == map && rows_[i].slot == slot) {
+            QModelIndex ix = index(i);
+            emit dataChanged(ix, ix, { ValueRole, ValueTextRole, NeedsKeyRole, NeedsTextRole, TextRole, DetailRole });
+            return;
+        }
+}
+
+QVariantList ButtonsModel::addableTriggers(int map) const {
+    QVariantList out;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (map < 0 || map >= (int)g_maps.size()) return out;
+    const BtnMap& m = g_maps[map];
+    auto add = [&](int s) { out << QVariantMap{ { "slot", s }, { "title", slotTitle(s) } }; };
+    for (int t : { T_DBL, T_TRI, T_HOLD }) if (!m.act[t]) add(t);
+    if (!m.scroll) add(SLOT_SCROLL);
+    if (!m.drag) add(SLOT_DRAG);
+    if (m.act[T_HOLD] && !m.act[T_REL]) add(T_REL);
+    if (m.drag == 7) for (int t = T_GUL; t <= T_GDR; t++) if (!m.act[t]) add(t);
+    if (m.drag == 14) for (int t = T_SH0; t < T_SH0 + kNumShapes; t++) if (!m.act[t]) add(t);
+    return out;
+}
+
+void ButtonsModel::addTrigger(int map, int slot) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (map < 0 || map >= (int)g_maps.size()) return;
+        BtnMap& m = g_maps[map];
+        // A new row starts with the action people most often want there.
+        if (slot == SLOT_SCROLL) m.scroll = 1;
+        else if (slot == SLOT_DRAG) m.drag = 7;
+        else if (slot >= 0 && slot < T_NUM && !m.act[slot]) m.act[slot] = slot == T_HOLD ? 2 : slot == T_DBL ? 25 : 6;
+    }
+    rebuild(); b_->touched();
+}
+void ButtonsModel::removeTrigger(int map, int slot) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (map < 0 || map >= (int)g_maps.size()) return;
+        BtnMap& m = g_maps[map];
+        if (slot == SLOT_SCROLL) m.scroll = 0;
+        else if (slot == SLOT_DRAG) m.drag = 0;
+        else if (slot >= 0 && slot < T_NUM) { m.act[slot] = 0; m.key[slot] = 0; m.txt[slot].clear(); }
+    }
+    rebuild(); b_->touched();
+}
+void ButtonsModel::setValue(int map, int slot, int value) {
+    bool structural = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (map < 0 || map >= (int)g_maps.size()) return;
+        BtnMap& m = g_maps[map];
+        if (slot == SLOT_SCROLL) { structural = (m.scroll == 10) != (value == 10) || !value; m.scroll = clampIdx(value, kNumScrollActions, 0); }
+        else if (slot == SLOT_DRAG) { structural = m.drag != value; m.drag = clampIdx(value, kNumDragActions, 0); }
+        else if (slot >= 0 && slot < T_NUM) { m.act[slot] = clampIdx(value, kNumButtonActions, 0); }
+    }
+    if (structural) rebuild(); else changedRow(map, slot);
+    b_->touched();
+}
+void ButtonsModel::setKey(int map, int slot, int packed) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size() || slot < 0 || slot >= T_NUM) return; g_maps[map].key[slot] = packed; }
+    changedRow(map, slot); b_->touched();
+}
+void ButtonsModel::setText(int map, int slot, const QString& text) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size() || slot < 0 || slot >= T_NUM) return; g_maps[map].txt[slot] = text.left(500).toStdWString(); }
+    changedRow(map, slot); b_->touched();
+}
+void ButtonsModel::removeButton(int map) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size()) return; g_maps.erase(g_maps.begin() + map); }
+    std::vector<Row> rows;                       // the same rows minus this button's, later maps one lower
+    for (const Row& r : rows_) if (r.map != map) rows.push_back({ r.kind, r.map > map ? r.map - 1 : r.map, r.slot });
+    applyRows(std::move(rows), -1);
+    b_->touched();
+}
+void ButtonsModel::renameButton(int map, const QString& name) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size()) return; g_maps[map].name = name.trimmed().left(60).toStdWString(); }
+    for (int i = 0; i < (int)rows_.size(); i++) if (rows_[i].kind == 0 && rows_[i].map == map) { emit dataChanged(index(i), index(i), { TitleRole }); break; }
+    b_->touched();
+}
+QString ButtonsModel::buttonName(int map) const {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (map < 0 || map >= (int)g_maps.size()) return QString();
+    return W(g_maps[map].name);
+}
+QVariantMap ButtonsModel::buttonOptions(int map) const {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (map < 0 || map >= (int)g_maps.size()) return {};
+    const BtnMap& m = g_maps[map];
+    return { { "holdDly", m.holdDly }, { "dblSpd", m.dblSpd }, { "rep", m.rep } };
+}
+void ButtonsModel::setButtonOption(int map, const QString& key, int v) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (map < 0 || map >= (int)g_maps.size()) return;
+        BtnMap& m = g_maps[map];
+        if (key == "holdDly") m.holdDly = clampIdx(v, 5, 0);
+        else if (key == "dblSpd") m.dblSpd = clampIdx(v, 5, 0);
+        else if (key == "rep") m.rep = v ? 1 : 0;
+    }
+    b_->touched();
+}
+void ButtonsModel::restoreDefaults() {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_maps.clear();
+        BtnMap b4; b4.button = 4; g_maps.push_back(b4);
+        BtnMap b5; b5.button = 5; b5.scroll = 2; b5.drag = 1; g_maps.push_back(b5);
+    }
+    rebuild(); b_->touched();
+}
+
+void ButtonsModel::addCaptured(int code) {
+    int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
+    if (btn < 1 || btn > 9) return;
+    if (btn == 1 && !mods && !with) { emit message(QStringLiteral("The left button can only be added with a modifier key or another button held.")); return; }
+    if (btn == 2 && !mods && !with) { emit message(QStringLiteral("The right button can only be added with a modifier key or another button held.")); return; }
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (auto& m : g_maps) if (m.button == btn && m.mods == mods && m.with == with) return;   // already listed
+        if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("That's the most buttons smooly can hold.")); return; }
+        BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
+        g_maps.push_back(nm);
+    }
+    rebuild(); b_->touched();
+}
+
+// ---- Apps list -------------------------------------------------------------------------
+QHash<int, QByteArray> AppsModel::roleNames() const {
+    return { { PatternRole, "pattern" }, { ModeRole, "mode" }, { ModeTextRole, "modeText" }, { KindRole, "ruleKind" } };
+}
+int AppsModel::rowCount(const QModelIndex&) const { std::lock_guard<std::mutex> lk(g_mutex); return (int)g_cfg.exclude.size(); }
+
+int AppsModel::choiceFor(int mode, int profId) const {     // under g_mutex
+    if (mode == kExclUseProfile) {
+        for (size_t k = 1; k < g_profiles.size(); k++) if (g_profiles[k].id == profId) return kNumExclModes + (int)k - 1;
+        return 0;                                            // the profile is gone
+    }
+    if (mode == kExclWholeNotch) return kNumExclModes + (int)g_profiles.size() - 1;
+    return clampIdx(mode, kNumExclModes, 0);
+}
+
+QStringList AppsModel::modeChoices() const {
+    QStringList l;
+    for (auto* s : kExclModes) l << QString::fromWCharArray(s);
+    std::lock_guard<std::mutex> lk(g_mutex);
+    for (size_t k = 1; k < g_profiles.size(); k++) l << QStringLiteral("Use profile: ") + W(g_profiles[k].name);
+    if (b_->caps().value("wholeNotch").toBool()) l << QString::fromWCharArray(kExclWholeName);
+    return l;
+}
+
+QVariant AppsModel::data(const QModelIndex& idx, int role) const {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    int i = idx.row();
+    if (!idx.isValid() || i >= (int)g_cfg.exclude.size()) return {};
+    const std::wstring& e = g_cfg.exclude[i];
+    int mode = i < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[i] : 0;
+    int pid = i < (int)g_cfg.exclProf.size() ? g_cfg.exclProf[i] : 0;
+    switch (role) {
+    case PatternRole: return isDeviceRule(e) ? W(e.substr(7)) : W(e);
+    case KindRole: return isDeviceRule(e) ? QStringLiteral("mouse") : QStringLiteral("app");
+    case ModeRole: return choiceFor(mode, pid);
+    case ModeTextRole:
+        if (mode == kExclUseProfile) return QStringLiteral("Use profile: ") + W(profileName(pid));
+        if (mode == kExclWholeNotch) return QString::fromWCharArray(kExclWholeName);
+        return QString::fromWCharArray(kExclModes[clampIdx(mode, kNumExclModes, 0)]);
+    }
+    return {};
+}
+
+void AppsModel::setMode(int row, int choice) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (row < 0 || row >= (int)g_cfg.exclude.size()) return;
+        g_cfg.exclMode.resize(g_cfg.exclude.size(), 0); g_cfg.exclProf.resize(g_cfg.exclude.size(), 0);
+        int nProf = (int)g_profiles.size() - 1;
+        if (choice < kNumExclModes) { g_cfg.exclMode[row] = choice; g_cfg.exclProf[row] = 0; }
+        else if (choice < kNumExclModes + nProf) { g_cfg.exclMode[row] = kExclUseProfile; g_cfg.exclProf[row] = g_profiles[choice - kNumExclModes + 1].id; }
+        else { g_cfg.exclMode[row] = kExclWholeNotch; g_cfg.exclProf[row] = 0; }
+        g_exclGen.fetch_add(1);
+    }
+    emit dataChanged(index(row), index(row), { ModeRole, ModeTextRole });
+    b_->touched();
+}
+void AppsModel::remove(int row) {
+    if (row < 0 || row >= rowCount()) return;
+    beginRemoveRows({}, row, row);                 // views read data() here: never inside the lock
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_cfg.exclude.erase(g_cfg.exclude.begin() + row);
+        if (row < (int)g_cfg.exclMode.size()) g_cfg.exclMode.erase(g_cfg.exclMode.begin() + row);
+        if (row < (int)g_cfg.exclProf.size()) g_cfg.exclProf.erase(g_cfg.exclProf.begin() + row);
+        g_exclGen.fetch_add(1);
+    }
+    endRemoveRows();
+    b_->touched();
+}
+bool AppsModel::add(const QString& pattern, int mode) {
+    std::wstring p = pattern.trimmed().left(250).toStdWString();
+    if (p.empty()) return false;
+    int n;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (auto& e : g_cfg.exclude) if (iequals(e, p)) return false;
+        if ((int)g_cfg.exclude.size() >= kMaxExclusions) return false;
+        n = (int)g_cfg.exclude.size();
+    }
+    beginInsertRows({}, n, n);
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_cfg.exclMode.resize(g_cfg.exclude.size(), 0); g_cfg.exclProf.resize(g_cfg.exclude.size(), 0);
+        g_cfg.exclude.push_back(p); g_cfg.exclMode.push_back(mode); g_cfg.exclProf.push_back(0);
+        g_exclGen.fetch_add(1);
+    }
+    endInsertRows();
+    b_->touched();
+    return true;
+}

@@ -1,14 +1,31 @@
 # smooly
 
-**Make any mouse feel premium on Windows.** smooly adds momentum scrolling,
-pointer tuning, shake-to-find, cursor themes, button remapping, gestures and
-per-app profiles in one small native app that lives in the tray.
+**Make any mouse feel premium on Windows, macOS and Linux.** smooly adds momentum
+scrolling, button remapping, gestures, pointer tuning and per-app profiles in one
+small native app that lives in the tray (the menu bar on macOS).
+
+One C++ engine per platform, one Qt Quick settings window for all three:
+
+| | Windows 10/11 | macOS 12+ | Linux (X11 and Wayland) |
+|---|---|---|---|
+| How it sees the mouse | low-level hooks | event tap (Accessibility) | evdev grab + a uinput virtual pointer |
+| Momentum scrolling, speed, acceleration, glide | ✓ | ✓ (real wheels; trackpads untouched) | ✓ (hi-res wheel events) |
+| Modifier + wheel, tilt wheel, Shift + wheel | ✓ | ✓ | ✓ |
+| Buttons: click / double / triple / hold, Click + Scroll, Click + Drag, flicks, shapes, macros | ✓ | ✓ (no precision drag, window drag, rotate) | ✓ (no window drag, rotate, on-screen trail) |
+| Per-app rules and profiles | ✓ program, path, class, title | ✓ bundle id or app name | ✓ window class / title (Hyprland, X11) |
+| A profile per mouse | ✓ | ✓ | ✓ |
+| Pointer speed, custom acceleration curve | ✓ | system setting | curve ✓, speed is the desktop's |
+| Shake to find the pointer | ✓ | system feature | ✓ on Hyprland |
+| Cursor themes, Logitech HID++ (thumb button, SmartShift) | ✓ | | |
+| Updates | in-app | Releases | Releases |
 
 <!-- Add a screenshot: docs/screenshot.png -->
 
 ---
 
 ## Features
+
+The full list, as the Windows build has it. The table above says what each other platform leaves out.
 
 ### 🖱️ Smooth scrolling
 - **Momentum scrolling**: chunky wheel notches become smooth, eased motion.
@@ -117,7 +134,7 @@ back, forward, open notepad.exe, run powershell -c ...`
 ### 📁 Profiles, apps and mice
 - **Profiles**: every scroll, pointer and button setting can differ per profile.
   Pick the profile shown in the settings window on the General page, or pin one
-  from the tray.
+  from the tray / menu bar.
 - **Apps and mice list**: match an app by exe name, full path with wildcards
   (`C:\Games\*`), window class (`class:SunAwtFrame`) or title
   (`title:*Figma*`), or a specific mouse (`device:VID_046D&PID_C52B`). Each rule
@@ -130,7 +147,7 @@ back, forward, open notepad.exe, run powershell -c ...`
   Windows sends them.
 
 ### 🔄 Updates
-- **Check for updates** on the About page asks this repo's GitHub releases, and if a
+- **Check for updates** on the About page (Windows) asks this repo's GitHub releases, and if a
   newer version exists it downloads the installer and runs it silently. smooly
   closes and reopens on the new version.
 - **Check automatically** (General page, on by default) does the same check
@@ -141,7 +158,6 @@ back, forward, open notepad.exe, run powershell -c ...`
 ### ⏸️ Pause, search, backup, recovery
 - **Ctrl+Alt+Shift+S** pauses and resumes everything (also in the tray menu, on the
   General page, or from a button). **Ctrl+Alt+S** opens settings.
-- **Ctrl+F** in the settings window searches every setting and jumps to it.
 - **Back up / restore settings** to an `.ini` file, profiles included. smooly also
   keeps `config.ini.bak` and falls back to it if the config goes missing.
 - After sleep, unlock, a session switch or a display change, smooly re-installs its
@@ -152,69 +168,101 @@ back, forward, open notepad.exe, run powershell -c ...`
 
 ## Install
 
-### Winget
-```powershell
-winget install NischalDahal.smooly
+Download from **[Releases](https://github.com/panelab/smooly/releases)**.
+
+### Windows
+- `smooly-x.y.z-setup.exe`: installer (Start-menu entry, optional start with Windows).
+- `smooly-x.y.z-portable.zip`: unzip and run `smooly.exe`.
+- Or `winget install NischalDahal.smooly` / `scoop install smooly`.
+
+Settings live in `%APPDATA%\smooly\config.ini` (unchanged from earlier versions, so
+an upgrade keeps them). smooly can't affect apps running as administrator; Windows
+blocks that.
+
+### macOS
+Open `smooly-x.y.z-macos.dmg` and drag smooly to Applications. On first launch macOS
+asks for **Accessibility** access (System Settings › Privacy & Security ›
+Accessibility); smooly needs it to see and send mouse events. Settings live in
+`~/.config/smooly/config.ini`.
+
+### Linux
+`smooly-x.y.z-x86_64.AppImage` runs on any distribution. smooly reads your mouse
+below the compositor, so it needs access to the input devices once:
+
+```sh
+sudo usermod -aG input $USER                                  # read /dev/input/event*
+sudo cp 99-smooly-uinput.rules /etc/udev/rules.d/              # write /dev/uinput
+sudo udevadm control --reload && sudo udevadm trigger
+# then log out and back in
 ```
 
-### Scoop
-```powershell
-scoop bucket add extras
-scoop install smooly
-```
+Both files are in `smooly-x.y.z-linux-setup-files.tar.gz`, along with a systemd user
+unit if you'd rather run it as a service (`systemctl --user enable --now smooly`).
+No root at run time, no kernel module, no compositor patch. Settings live in
+`~/.config/smooly/config.ini`; a config from the old Rust **smooly-linux**
+(`config.toml`) is imported on first launch.
 
-### Installer / portable
-Grab the latest from **[Releases](https://github.com/panelab/smooly/releases)**:
-- `smooly-x.y.z-setup.exe`: installer (adds Start-menu entry, optional run-at-startup).
-- `smooly-x.y.z-portable.zip`: unzip and run `smooly.exe`, no install.
-
-Releases are **code-signed** (SignPath Foundation), so there's no "unknown
-publisher" warning.
+Your mice reach the desktop as `smooly virtual pointer`. On Hyprland, a `device { }`
+block keyed to the old mouse name no longer applies: move those settings to `input { }`.
+Pick **one** place to reverse scrolling (smooly or the desktop), not both.
 
 ---
 
 ## Using it
 
-Launch smooly. The settings window opens and it keeps running in the **tray**
-(right-click the tray icon for Enabled, Profile, Ignore and Quit). Closing the window just hides it.
-Everything applies live and is saved to `%APPDATA%\smooly\config.ini`, with
-extra profiles in `profile-<id>.ini` next to it.
+Launch smooly. The settings window opens and smooly keeps running in the tray / menu
+bar (Enabled, Profile, Ignore the app in front, Quit). Closing the window only hides
+it, and smooly frees the window's memory a minute later.
 
-It installs a global mouse hook, so it works in every app. No admin needed except
-it can't affect apps running **as administrator** (Windows blocks that).
+- **General**: the master switch, start at login, profiles, backup / restore.
+- **Buttons**: move the pointer into the **+** field and click any mouse button
+  (hold a key or another button for a combination). Each button gets rows for Click,
+  Double Click, Hold, Click and Scroll, Click and Drag and more.
+- **Scrolling**, **Pointer**, **Apps**, **About**.
+
+Everything applies live. **Ctrl+Alt+Shift+S** pauses and resumes smooly (Windows),
+`smooly --toggle` does the same from a shell or a desktop shortcut on any platform.
 
 ---
 
 ## Build from source
 
-Windows + a C++ toolchain (MinGW-w64 / w64devkit, or MSVC). No external libraries.
+Needs CMake 3.21+, a C++17 compiler and Qt 6.4+ (Core, Gui, Widgets, Qml, Quick,
+QuickControls2, Svg).
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-`build.ps1` auto-detects `g++` (PATH, w64devkit, msys2, MinGW) or MSVC and
-produces a standalone `smooly.exe`. All tunables live in `config.h`.
+- Windows: MSVC 2022 with Qt for MSVC; `windeployqt build\src\app\smooly.exe` makes it portable.
+- macOS: Xcode command line tools; `macdeployqt build/src/app/smooly.app` bundles Qt.
+- Linux (Debian/Ubuntu): `apt install qt6-base-dev qt6-declarative-dev qt6-svg-dev
+  qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs`.
+- `-DSMOOLY_STUB_ENGINE=ON` builds the app with an engine that touches no device,
+  for UI work. `SMOOLY_HOME=<dir>` keeps every run's settings away from your real
+  ones; `SMOOLY_SHOT_DIR=<dir>` screenshots each page and prints how long it took.
 
-- `smooth.cpp`: engine (hooks, buttons, gestures, pointer, cursor) and the
-  custom-drawn dark UI.
-- `physics.h`: scroll physics, shared with the tests.
-- `sysctl.h`: microphone, audio output and brightness control.
-- `hidpp.h`: Logitech HID++ (thumb buttons, SmartShift).
-- `touch.h`: injected two-finger rotation.
-- `shapes.h`: reads drawn shapes, shared with the tests.
-- `config.h`: tunables and presets.
-- `tests/`: headless checks for the scroll physics, the pointer curve and the shape
-  reader (run in CI).
-- `cursors/`, `fonts/`: bundled assets (ship next to the exe).
-- `installer/smooly.iss`: Inno Setup installer.
-- `.github/workflows/`: CI and the signed release pipeline.
-- `packaging/`: Scoop and Winget manifests.
+### Layout
+
+- `src/core/`: settings model (`config.h`), `config.ini` storage and profiles
+  (`store`, `ini`), scroll physics (`physics.h`), shape reader (`shapes.h`), and the
+  engine interface (`engine.h`). Portable, no Qt.
+- `src/engine/win/`: hooks, SendInput, cursor themes, Logitech HID++ (`hidpp.h`),
+  audio / brightness (`sysctl.h`), touch rotation (`touch.h`).
+- `src/engine/mac/`: CGEventTap engine; key and scroll-phase logic in plain C++.
+- `src/engine/linux/`: evdev / uinput engine, Hyprland and X11 focus tracking.
+- `src/app/`: the Qt Quick app: tray, single instance, settings window (`qml/`).
+- `tests/`: physics, shapes, store, plus per-engine tests (the Linux one drives the
+  real kernel through uinput when it can).
+- `installer/`, `packaging/`: Inno Setup, Winget, Scoop, the Linux udev rule,
+  systemd unit and desktop entry.
+- `tools/`: cursor building, `btnprobe` (what Windows' hooks see from your mouse).
 
 ---
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). Bundles the **Inter** font (SIL OFL 1.1) and
-**Bibata** cursors (GPL-3.0 / OFL 1.1); see their license files under `fonts/`
-and `cursors/`.
+MIT, see [`LICENSE`](LICENSE). Bundles **Bibata** cursors (GPL-3.0 / OFL 1.1); see
+`cursors/ATTRIBUTION.txt`. 
