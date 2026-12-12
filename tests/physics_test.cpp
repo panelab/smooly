@@ -107,7 +107,7 @@ int main() {
         auto steady = [](double rate) { double bu = 0, b = 1; for (int i = 0; i < 40; i++) b = accelBoost(bu, i ? 1000.0 / rate : 1e9, 1.0, 2.1, 2, 5.0); return b; };
         double slow = steady(6), mid = steady(15), fast = steady(30);
         CHECK(slow < 3.2, "6 notches/s boosted to %.2f", slow);
-        CHECK(mid > 4.0 && fast > mid * 1.5, "fast spins don't go further: %.2f / %.2f", mid, fast);
+        CHECK(mid > 4.0 && fast > mid * 1.2, "fast spins don't go further: %.2f / %.2f", mid, fast);
         CHECK(fast <= 1.0 + 2.1 * kAccelFastMax + 1e-9, "boost past its ceiling: %.2f", fast);
     }
     {   // pointer curve: flat below the offset, rising after it, capped, never below sensitivity

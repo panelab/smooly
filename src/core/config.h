@@ -301,5 +301,5 @@ static const double kAccelRamp   = 5.0;    // rapid notches needed to reach full
 static const double kAccelDecay  = 5.0;    // per-second decay of the built-up scroll rate
 static const double kTurboFactor = 3.0;    // Ctrl-scroll distance multiplier
 
-static const double kMaxNotchStack = 14.0; // owed-distance ceiling, in notch-equivalents (fast spins need room)
+static const double kMaxNotchStack = 10.0; // owed-distance ceiling, in notch-equivalents
 static const int    kFrameHz       = 120;  // animation frame rate
