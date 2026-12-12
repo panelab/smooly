@@ -59,7 +59,8 @@ Page {
         visible: App.caps.autoUpdate
         key: "autoUpdate"
         text: "Check for updates"
-        caption: "smooly looks for a new release on GitHub a little after it starts."
+        caption: App.isMac ? "smooly checks once a day and asks before installing a new version."
+                           : "smooly looks for a new release on GitHub a little after it starts."
     }
     Divider {}
 

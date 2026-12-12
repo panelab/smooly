@@ -125,13 +125,35 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # Sparkle compares the bundle version (CMake's project VERSION) with the feed's.
+          got=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/src/app/smooly.app/Contents/Info.plist)
+          [ "$got" = "${{ steps.ver.outputs.version }}" ] || { echo "::error::project VERSION is $got but the tag is ${{ steps.ver.outputs.version }}"; exit 1; }
       - name: Disk image
         run: |
-          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml -dmg
-          mv build/src/app/smooly.dmg "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml
+          # macdeployqt may rewrite libraries: sign the whole bundle again (ad-hoc), Sparkle inside it too.
+          codesign --force --deep --sign - build/src/app/smooly.app
+          codesign --verify --deep --strict build/src/app/smooly.app
+          mkdir -p dmg && cp -R build/src/app/smooly.app dmg/ && ln -s /Applications dmg/Applications   # drag to install
+          hdiutil create -volname smooly -srcfolder dmg -ov -format UDZO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+      - name: Update feed (Sparkle appcast)
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "::warning::no SPARKLE_ED_PRIVATE_KEY: no update feed"; touch appcast.xml; exit 0; fi
+          python3 -m venv .venv && .venv/bin/pip install -q cryptography
+          .venv/bin/python scripts/appcast.py "$v" "smooly-$v-macos.dmg" \
+            "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-macos.dmg" appcast.xml
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
-          files: smooly-${{ steps.ver.outputs.version }}-macos.dmg
+          files: |
+            smooly-${{ steps.ver.outputs.version }}-macos.dmg
+            appcast.xml
           fail_on_unmatched_files: true
 
   linux:

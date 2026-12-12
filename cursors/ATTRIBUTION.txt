@@ -47,3 +47,12 @@ HugeIcons = built from "Mouse Icons - Free Download (SVG Icons)" by Hugeicons
 Note: if a pack's designs imitate Apple's macOS cursors, the Figma license
 covers that file, but Apple's cursor design/trademark is separate — use a
 neutral theme name rather than shipping it labelled "macOS".
+
+
+Sparkle (macOS updates)
+=======================
+
+The macOS app includes Sparkle (https://sparkle-project.org) for in-app updates.
+Sparkle is MIT-licensed (copyright Andy Matuschak and the Sparkle Project
+contributors); its full licence text is in the LICENSE file of the Sparkle release
+that smooly embeds (smooly.app/Contents/Frameworks/Sparkle.framework).

@@ -249,6 +249,11 @@ ctest --test-dir build --output-on-failure
 - `-DSMOOLY_STUB_ENGINE=ON` builds the app with an engine that touches no device,
   for UI work. `SMOOLY_HOME=<dir>` keeps every run's settings away from your real
   ones; `SMOOLY_SHOT_DIR=<dir>` screenshots each page and prints how long it took.
+- **Updates (macOS):** Sparkle is downloaded at configure time and built in
+  (`-DSMOOLY_SPARKLE=OFF` leaves it out). Each release publishes `appcast.xml`, signed with
+  the `SPARKLE_ED_PRIVATE_KEY` repository secret, next to the disk image; the app reads it
+  from the latest release. Keep `project(VERSION)` in `CMakeLists.txt` equal to the tag: the
+  release job checks this.
 
 ### Layout
 

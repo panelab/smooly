@@ -271,6 +271,8 @@ private:
         connect(ignore_, &QAction::triggered, this, [this] { qobject_cast<AppsModel*>(b_->apps())->add(b_->frontApp()); });
         profMenu_ = menu_->addMenu(QStringLiteral("Profile"));
         menu_->addSeparator();
+        if (b_->caps().value(QStringLiteral("autoUpdate")).toBool())
+            menu_->addAction(QStringLiteral("Check for Updates…"), this, [this] { b_->checkForUpdates(); });
         menu_->addAction(QStringLiteral("Quit smooly"), qApp, &QCoreApplication::quit);
         tray_->setContextMenu(menu_);
         connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
