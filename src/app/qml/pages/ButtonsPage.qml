@@ -97,7 +97,7 @@ Page {
                 elide: Text.ElideRight
                 text: row.title
                 color: Theme.text
-                font.pixelSize: Theme.small + 0.5
+                font.pixelSize: Theme.small
                 font.weight: Font.DemiBold
             }
             IconButton {
@@ -197,7 +197,7 @@ Page {
                 anchors.verticalCenter: parent.verticalCenter
                 text: "+ Add a trigger"
                 color: Theme.accent
-                font.pixelSize: Theme.small + 0.5
+                font.pixelSize: Theme.small
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 TapHandler {
                     onTapped: {

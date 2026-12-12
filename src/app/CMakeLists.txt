@@ -50,6 +50,13 @@ qt_add_qml_module(smooly
     icons/pointer.svg icons/refresh.svg icons/scroll.svg icons/smooly.svg icons/tray.svg
 )
 
+# Linux desktops have no one UI font (and many fall back to DejaVu Sans), so smooly ships
+# Inter there. Windows uses Segoe UI and macOS the system font; they don't carry the 830 KB.
+if(UNIX AND NOT APPLE)
+  qt_add_resources(smooly fonts PREFIX /fonts BASE fonts
+    FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
+endif()
+
 target_link_libraries(smooly PRIVATE
   ${SMOOLY_ENGINE} smooly_core
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)

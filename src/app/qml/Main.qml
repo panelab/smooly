@@ -81,7 +81,7 @@ ApplicationWindow {
                         y: 33
                         text: win.pages[tab.index].name
                         color: tab.current ? Theme.accent : Theme.text2
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.small
                     }
                     HoverHandler { id: hover }
                     TapHandler { onTapped: win.page = tab.index }

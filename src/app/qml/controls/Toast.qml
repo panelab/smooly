@@ -22,7 +22,7 @@ Rectangle {
         width: Math.min(implicitWidth, root.parent.width - 68)
         wrapMode: Text.Wrap
         color: Theme.dark ? "#1d1d1f" : "#f5f5f5"
-        font.pixelSize: Theme.small + 0.5
+        font.pixelSize: Theme.small
     }
     // Runs only while a message is showing; stops itself.
     Timer { id: hideTimer; interval: 3500; onTriggered: root.opacity = 0 }

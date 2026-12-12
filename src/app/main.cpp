@@ -20,6 +20,7 @@
 #include <QSystemTrayIcon>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFontDatabase>
 #include <QImage>
 #include <QTimer>
 #ifdef Q_OS_LINUX
@@ -39,6 +40,36 @@ static bool forwardToRunning(const QString& cmd) {
     s.write(cmd.toUtf8() + '\n');
     s.waitForBytesWritten(300);
     return true;
+}
+
+// The window's font, set once before the first window is built (a tray-only session never
+// pays for it). Each platform gets its own UI face: the system font on macOS, Segoe UI
+// (Variable on Windows 11) on Windows, and the bundled Inter on Linux, where the default is
+// often DejaVu Sans. SMOOLY_FONT=<family> overrides it.
+static void applyUiFont() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    QFont f = QApplication::font();
+    QString family = qEnvironmentVariable("SMOOLY_FONT");
+#if defined(Q_OS_MACOS)
+    if (family.isEmpty()) f = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+#elif defined(Q_OS_WIN)
+    if (family.isEmpty())
+        family = QFontDatabase::hasFamily(QStringLiteral("Segoe UI Variable Text")) ? QStringLiteral("Segoe UI Variable Text")
+                                                                                    : QStringLiteral("Segoe UI");
+#else
+    if (family.isEmpty()) {
+        QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/Inter-Regular.ttf"));
+        if (QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/Inter-SemiBold.ttf")) >= 0) family = QStringLiteral("Inter");
+    }
+#endif
+    if (!family.isEmpty()) f.setFamilies({family});
+    f.setPixelSize(13);
+    QApplication::setFont(f);
+    // Text drawn by the platform's rasteriser (hinted, like every other app) rather than
+    // Qt Quick's distance fields, which look soft at 11-13 px.
+    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 }
 
 class App : public QObject {
@@ -66,6 +97,7 @@ public:
     void showWindow() {
         unload_.stop();
         if (!qml_) {
+            applyUiFont();
             qml_ = new QQmlApplicationEngine(this);
             qml_->addImageProvider(QStringLiteral("icon"), new IconProvider);
             qml_->rootContext()->setContextProperty(QStringLiteral("App"), b_);

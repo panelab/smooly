@@ -24,7 +24,7 @@ Popup {
             id: col
             width: parent.width
             spacing: 12
-            Label2 { text: "Button options"; font.weight: Font.DemiBold; font.pixelSize: Theme.fontSize + 1 }
+            Label2 { text: "Button options"; font.weight: Font.DemiBold; font.pixelSize: Theme.title }
             Choice { key: "holdDelay"; text: "Hold after:"; caption: "How long a press lasts before it counts as Hold." }
             Choice { key: "dblSpeed"; text: "Double-click speed:" }
             Choice { key: "dragZone"; text: "Drag starts after:"; caption: "How far a held button moves before it counts as a drag." }

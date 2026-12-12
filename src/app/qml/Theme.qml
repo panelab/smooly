@@ -20,8 +20,12 @@ QtObject {
     readonly property color selected:  dark ? "#3a3a3a" : "#d6d6d6"
     readonly property color danger:    dark ? "#ff6961" : "#d70015"
 
+    // Type scale, whole pixels only so hinted text stays crisp: body 13 everywhere (the macOS
+    // standard), captions 11 on macOS like its own settings and 12 elsewhere, where Segoe UI
+    // and Inter get hard to read below that.
     readonly property int fontSize: 13
-    readonly property real small: 11.5
+    readonly property int small: App.isMac ? 11 : 12
+    readonly property int title: 14
     readonly property int pad: 22
     readonly property int radius: 6
     readonly property int rowGap: 14

@@ -35,6 +35,11 @@ Page {
     Caption {
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignHCenter
-        text: "Icons and cursor art credited in cursors/ATTRIBUTION.txt."
+        // Credit: the glide curve follows smooly's; the icons and cursors are third-party art.
+        textFormat: Text.StyledText
+        linkColor: Theme.accent
+        text: "<a href=\"https://github.com/panelab/smooly/blob/master/cursors/ATTRIBUTION.txt\">Icon and cursor credits</a>"
+        onLinkActivated: (link) => App.openUrl(link)
+        HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
     }
 }

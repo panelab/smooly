@@ -29,7 +29,7 @@ Page {
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 3
-            Label2 { text: "Enable smooly"; font.weight: Font.DemiBold; font.pixelSize: Theme.fontSize + 1 }
+            Label2 { text: "Enable smooly"; font.weight: Font.DemiBold; font.pixelSize: Theme.title }
             Caption {
                 Layout.fillWidth: true
                 text: App.platform === "Windows" ? "Turn it off to give your mouse straight back. Shortcut: Ctrl+Alt+Shift+S"
