@@ -43,6 +43,55 @@ jobs:
           name: ui-screenshots
           path: ${{ runner.temp }}/shots
 
+  # The Linux packages people install from: the Nix flake, an Arch build with the newest Qt
+  # (what the AUR package compiles against), and the one-line installers.
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh (shellcheck, POSIX sh)
+        run: |
+          sudo apt-get install -y --no-install-recommends shellcheck dash
+          shellcheck -s sh install.sh
+          dash -n install.sh
+      - name: install.ps1 parses
+        shell: pwsh
+        run: |
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errs) | Out-Null
+          if ($errs) { $errs; exit 1 }
+      - uses: cachix/install-nix-action@v31
+      - name: nix build (flake, NixOS module)
+        run: |
+          nix flake check --no-build
+          nix build -L .#smooly
+          test -x result/bin/smooly
+          test -f result/lib/udev/rules.d/99-smooly-uinput.rules
+          test -f result/lib/systemd/user/smooly.service
+
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build like the AUR package (newest Qt)
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake ninja qt6-base qt6-declarative qt6-svg qt6-wayland
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DSMOOLY_UPDATER=OFF
+          cmake --build build
+          ctest --test-dir build --output-on-failure -E loopback
+          DESTDIR=$PWD/pkg cmake --install build
+          test -f pkg/usr/lib/udev/rules.d/99-smooly-uinput.rules
+          test -f pkg/usr/lib/systemd/user/smooly.service
+      - name: PKGBUILDs match their .SRCINFO
+        run: |
+          useradd -m builder
+          chown -R builder .
+          for p in smooly smooly-bin; do
+            su builder -c "cd packaging/aur/$p && makepkg --printsrcinfo" > /tmp/$p.srcinfo
+            diff -u packaging/aur/$p/.SRCINFO /tmp/$p.srcinfo
+          done
+
   windows:
     runs-on: windows-2022
     steps:

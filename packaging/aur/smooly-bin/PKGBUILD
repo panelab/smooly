@@ -1,0 +1,37 @@
+# Maintainer: Nischal Dahal (broisnees) <nischaldahal01395 at gmail dot com>
+pkgname=smooly-bin
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Smooth scrolling, button remapping and gestures for any mouse (release build)"
+arch=('x86_64')
+url="https://github.com/panelab/smooly"
+license=('MIT' 'GPL-3.0-or-later' 'OFL-1.1')   # smooly is MIT; bundled cursors are GPL-3.0 / OFL
+depends=('hicolor-icon-theme')
+provides=('smooly')
+conflicts=('smooly')
+options=('!strip' '!debug')
+install=smooly.install
+source=("smooly-$pkgver.AppImage::$url/releases/download/v$pkgver/smooly-$pkgver-x86_64.AppImage"
+        "smooly-$pkgver-setup-files.tar.gz::$url/releases/download/v$pkgver/smooly-$pkgver-linux-setup-files.tar.gz")
+noextract=("smooly-$pkgver.AppImage")
+sha256sums=('a38d359c83c698705489001e97363d1969eee57d913c1d06a78e50de0095c9b7'
+            'c8b29eea0a1eaa2dd838b308cf75688178aad461d03f8b5b318e659db0a3860f')
+
+prepare() {
+  chmod +x "smooly-$pkgver.AppImage"
+  rm -rf squashfs-root
+  "./smooly-$pkgver.AppImage" --appimage-extract >/dev/null   # no FUSE needed at run time
+}
+
+package() {
+  install -dm755 "$pkgdir/opt/smooly" "$pkgdir/usr/bin"
+  cp -a squashfs-root/. "$pkgdir/opt/smooly/"
+  chmod -R u+rwX,go+rX,go-w "$pkgdir/opt/smooly"
+  ln -s /opt/smooly/AppRun "$pkgdir/usr/bin/smooly"
+  install -Dm644 squashfs-root/usr/share/applications/com.smooly.Smooly.desktop "$pkgdir/usr/share/applications/com.smooly.Smooly.desktop"
+  install -Dm644 squashfs-root/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg"
+  install -Dm644 99-smooly-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules"
+  install -Dm644 smooly.service "$pkgdir/usr/lib/systemd/user/smooly.service"
+  install -dm755 "$pkgdir/usr/lib/modules-load.d"
+  echo uinput > "$pkgdir/usr/lib/modules-load.d/smooly.conf"
+}

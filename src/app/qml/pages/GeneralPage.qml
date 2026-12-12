@@ -59,7 +59,7 @@ Page {
         visible: App.caps.autoUpdate
         key: "autoUpdate"
         text: "Check for updates"
-        caption: "smooly looks for a new release on GitHub a little after it starts."
+        caption: "smooly checks once a day and asks before installing a new version."
     }
     Divider {}
 

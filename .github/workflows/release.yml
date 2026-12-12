@@ -11,7 +11,21 @@ permissions:
   id-token: write        # SignPath OIDC trust
 
 jobs:
+  # Updates compare the app's version (CMake's project VERSION) with the feed's: a tag that
+  # doesn't match would publish an update nobody is offered, or one offered forever.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: project VERSION matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          got=$(sed -n 's/^project(smooly VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          [ "$got" = "$want" ] || { echo "::error::CMakeLists.txt says $got but the tag is $want"; exit 1; }
+
   build:
+    needs: version
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +54,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage,dist | Out-Null
-          Copy-Item build\src\app\smooly.exe stage
+          Copy-Item build\src\app\smooly.exe,build\src\app\WinSparkle.dll stage
           windeployqt --release --qmldir src\app\qml --no-translations --no-system-d3d-compiler --no-opengl-sw stage\smooly.exe
           Copy-Item cursors stage -Recurse
           Copy-Item README.md,LICENSE stage
@@ -98,16 +112,32 @@ jobs:
           $dir = if ("${{ steps.signing.outputs.enabled }}" -eq 'true') { 'dist-signed' } else { 'dist' }
           "dir=$dir" >> $env:GITHUB_OUTPUT
 
+      # The update feed signs the installer that is actually published (signed or not).
+      - name: Update feed (appcast-windows.xml)
+        shell: bash
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "::warning::no SPARKLE_ED_PRIVATE_KEY: no update feed"; touch appcast-windows.xml; exit 0; fi
+          python -m pip install -q cryptography
+          python scripts/appcast.py "$v" "${{ steps.rel.outputs.dir }}/smooly-$v-setup.exe" \
+            "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-setup.exe" appcast-windows.xml \
+            --os windows --installer-args "/SILENT /NORESTART"
+
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
             ${{ steps.rel.outputs.dir }}/smooly-${{ steps.ver.outputs.version }}-setup.exe
             ${{ steps.rel.outputs.dir }}/smooly-${{ steps.ver.outputs.version }}-portable.zip
+            appcast-windows.xml
           generate_release_notes: true
           fail_on_unmatched_files: true
 
   macos:
+    needs: version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,16 +155,39 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # Sparkle compares the bundle version (CMake's project VERSION) with the feed's.
+          got=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/src/app/smooly.app/Contents/Info.plist)
+          [ "$got" = "${{ steps.ver.outputs.version }}" ] || { echo "::error::project VERSION is $got but the tag is ${{ steps.ver.outputs.version }}"; exit 1; }
       - name: Disk image
         run: |
-          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml -dmg
-          mv build/src/app/smooly.dmg "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml
+          # macdeployqt may rewrite libraries: sign the whole bundle again (ad-hoc), Sparkle inside it too.
+          codesign --force --deep --sign - build/src/app/smooly.app
+          codesign --verify --deep --strict build/src/app/smooly.app
+          mkdir -p dmg && cp -R build/src/app/smooly.app dmg/ && ln -s /Applications dmg/Applications   # drag to install
+          hdiutil create -volname smooly -srcfolder dmg -ov -format UDZO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+      - name: Update feed (Sparkle appcast)
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "::warning::no SPARKLE_ED_PRIVATE_KEY: no update feed"; touch appcast.xml; exit 0; fi
+          python3 -m venv .venv && .venv/bin/pip install -q cryptography
+          .venv/bin/python scripts/appcast.py "$v" "smooly-$v-macos.dmg" \
+            "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-macos.dmg" appcast.xml
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
-          files: smooly-${{ steps.ver.outputs.version }}-macos.dmg
+          files: |
+            smooly-${{ steps.ver.outputs.version }}-macos.dmg
+            appcast.xml
           fail_on_unmatched_files: true
 
   linux:
+    needs: version
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -164,9 +217,86 @@ jobs:
           want="smooly-${{ steps.ver.outputs.version }}-x86_64.AppImage"
           for f in smooly-*.AppImage; do [ "$f" = "$want" ] || mv "$f" "$want"; done   # linuxdeploy may already use this name
           tar -C packaging/linux -czf "smooly-${{ steps.ver.outputs.version }}-linux-setup-files.tar.gz" 99-smooly-uinput.rules smooly.service
+      - name: Update feed (appcast-linux.xml)
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "::warning::no SPARKLE_ED_PRIVATE_KEY: no update feed"; touch appcast-linux.xml; exit 0; fi
+          python3 -m pip install -q cryptography
+          python3 scripts/appcast.py "$v" "smooly-$v-x86_64.AppImage" \
+            "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-x86_64.AppImage" appcast-linux.xml --os linux
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: |
             smooly-${{ steps.ver.outputs.version }}-x86_64.AppImage
             smooly-${{ steps.ver.outputs.version }}-linux-setup-files.tar.gz
+            appcast-linux.xml
           fail_on_unmatched_files: true
+
+  # After every platform has published: checksums for the one-line installers, then the
+  # Homebrew cask, Scoop manifest and AUR PKGBUILDs for this version, committed to master.
+  # With an AUR_SSH_PRIVATE_KEY secret (a key added to your AUR account) the two AUR
+  # packages are pushed too; the first push creates them.
+  manifests:
+    needs: [build, macos, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - name: Checksums
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          mkdir dl && cd dl
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p "smooly-$v-*"
+          curl -fsSLo source.tar.gz "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_REF_NAME.tar.gz"
+          for f in macos.dmg setup.exe portable.zip x86_64.AppImage linux-setup-files.tar.gz; do
+            sha256sum "smooly-$v-$f" > "smooly-$v-$f.sha256"
+          done
+          sha256sum source.tar.gz > source.tar.gz.sha256
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber smooly-*.sha256
+      - name: Package manifests
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          h() { cut -d' ' -f1 "dl/$1.sha256"; }
+          python3 scripts/packages.py "$v" \
+            --dmg "$(h smooly-$v-macos.dmg)" --zip "$(h smooly-$v-portable.zip)" \
+            --appimage "$(h smooly-$v-x86_64.AppImage)" \
+            --setupfiles "$(h smooly-$v-linux-setup-files.tar.gz)" --source "$(h source.tar.gz)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks bucket packaging/aur
+          git diff --cached --quiet && exit 0
+          git commit -m "Package manifests for $v"
+          if ! git push origin HEAD:master; then
+            # master is protected: propose the change instead.
+            git push origin "HEAD:refs/heads/manifests/$v"
+            gh pr create -R "$GITHUB_REPOSITORY" -B master -H "manifests/$v" \
+              -t "Package manifests for $v" -b "Homebrew, Scoop and AUR files for $v."
+          fi
+      - name: Publish to the AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          [ -n "$AUR_SSH_PRIVATE_KEY" ] || { echo "no AUR_SSH_PRIVATE_KEY: skipping the AUR"; exit 0; }
+          v="${GITHUB_REF_NAME#v}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
+          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          for pkg in smooly smooly-bin; do
+            rm -rf "aur-$pkg"
+            git clone "ssh://aur@aur.archlinux.org/$pkg.git" "aur-$pkg"
+            cp packaging/aur/$pkg/PKGBUILD packaging/aur/$pkg/.SRCINFO packaging/aur/$pkg/smooly.install "aur-$pkg/"
+            cd "aur-$pkg"
+            git config user.name "Nischal Dahal"
+            git config user.email "${{ vars.AUR_EMAIL || 'broisnees@users.noreply.github.com' }}"
+            git add PKGBUILD .SRCINFO smooly.install
+            git diff --cached --quiet || { git commit -m "Update to $v"; git push origin HEAD:master; }
+            cd ..
+          done

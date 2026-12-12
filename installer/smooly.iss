@@ -62,6 +62,8 @@ Type: files; Name: "{userstartup}\smooly.lnk"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch smooly now"; Flags: nowait postinstall skipifsilent
+; Silent installs are in-app updates and the one-line installer: bring smooly back.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\smooly"
