@@ -1346,13 +1346,16 @@ CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
         m_pPressFired = false;
     }
     const int da = m_pDragAct.exchange(0);
-    const bool dragged = m_pDragged.load(), scrolled = m_pScrolled.load();
+    bool dragged = m_pDragged.load(); const bool scrolled = m_pScrolled.load();
     if (m_frozen) freeze(false);
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
     dispatch_async(m_actQ, ^{ releaseHeld(); });   // a modifier / button / auto-click held by this press
     if (pressFired) return NULL;
-    if (da == 7 && m_gestFired) return NULL;   // a flick already fired mid-drag: no click
+    if (da == 7) {   // Gesture: a flick already fired mid-drag means no click...
+        if (m_gestFired) return NULL;
+        dragged = false;   // ...but a wobble too short to flick is still a click
+    }
     if (da == 14 && dragged) {                 // Shapes: read what was drawn
         int a = 0, k = 0; std::wstring t;
         {
