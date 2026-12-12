@@ -36,7 +36,9 @@ if [ -d "$plug/quick" ]; then
         case " $(echo $keep) " in *" $(basename "$f" .dylib) "*) ;; *) rm -f "$f";; esac
     done
     # A module whose plugin is gone goes too (its link now points nowhere).
-    find "$qml" -type l ! -exec test -e {} \; -print 2>/dev/null | while read -r l; do rm -rf "$(dirname "$l")"; done
+    # Listed first, removed after: deleting directories under a running find makes it fail.
+    gone=$(find "$qml" -type l ! -exec test -e {} \; -print 2>/dev/null || true)
+    printf '%s\n' "$gone" | while read -r l; do [ -z "$l" ] || rm -rf "$(dirname "$l")"; done
     echo "QML plugins kept: $(ls "$plug/quick" | tr '\n' ' ')"
 fi
 
