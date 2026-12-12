@@ -17,7 +17,7 @@ Rectangle {
     implicitWidth: Math.max(minWidth, Math.min(300, txt.implicitWidth + 44))
     implicitHeight: Theme.controlHeight
     radius: Theme.radius
-    color: tap.pressed || choiceMenu.anchorItem === root ? Theme.controlDown
+    color: press.pressed || choiceMenu.anchorItem === root ? Theme.controlDown
          : hover.hovered ? Theme.controlHi : Theme.control
     border.color: activeFocus ? Theme.accent : Theme.controlLine
     border.width: activeFocus ? 2 : 1
@@ -61,9 +61,23 @@ Rectangle {
         }
     }
     HoverHandler { id: hover }
-    TapHandler {
-        id: tap
-        gesturePolicy: TapHandler.WithinBounds
-        onPressedChanged: if (pressed) { root.forceActiveFocus(); root.open() }
+    // Opens on press. A quick click leaves the menu open; holding and dragging onto an
+    // item, then letting go, picks it (the native pop-up gesture).
+    MouseArea {
+        id: press
+        preventStealing: true
+        anchors.fill: parent
+        property real t0: 0
+        property real sx: 0
+        property real sy: 0
+        property bool dragged: false
+        onPressed: (m) => { root.forceActiveFocus(); t0 = Date.now(); sx = m.x; sy = m.y; dragged = false; root.open() }
+        onPositionChanged: (m) => {
+            if (!dragged && Math.abs(m.x - sx) + Math.abs(m.y - sy) > 4) dragged = true
+            if (dragged && choiceMenu.opened) choiceMenu.dragOver(press, m.x, m.y)
+        }
+        onReleased: (m) => {
+            if (choiceMenu.opened && (dragged || Date.now() - t0 > 500)) choiceMenu.releaseOn(press, m.x, m.y)
+        }
     }
 }

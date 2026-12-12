@@ -6,18 +6,44 @@ import Smooly
 // the current item under the pointer, like a native pop-up menu: no opening animation (it
 // is opened many times), a short fade as it closes. One highlight follows both the pointer
 // and the keyboard; typing letters jumps to the matching item.
-Popup {
+//
+// A plain item on the window overlay rather than a Popup: opening a Popup cancels the
+// mouse press that opened it, which breaks the native press-drag-release gesture.
+FocusScope {
     id: root
+    parent: Overlay.overlay
+    visible: false
+    z: 1000
+    readonly property bool opened: visible && !fade.running
+    signal closed()
     property var items: []
     property int current: -1
     property var onPick: null
     property Item anchorItem: null
     readonly property int rowH: App.isMac ? 22 : 26
-    padding: 5
-    modal: false
-    focus: true
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    readonly property int padding: 5
+    property Item returnFocus: null
     onClosed: anchorItem = null
+
+    function open() { fade.stop(); opacity = 1; visible = true }
+    function close() { if (visible && !fade.running) fade.start() }
+    NumberAnimation {
+        id: fade
+        target: root; property: "opacity"; from: 1; to: 0; duration: 120; easing.type: Easing.OutCubic
+        onFinished: { root.visible = false; root.opacity = 1; if (root.returnFocus) root.returnFocus.forceActiveFocus(); root.closed() }
+    }
+    Keys.onEscapePressed: close()
+    // A press anywhere else closes the menu and does nothing more, as a native menu does.
+    MouseArea {
+        parent: root.parent
+        anchors.fill: parent
+        z: 999
+        enabled: root.visible
+        visible: root.visible
+        acceptedButtons: Qt.AllButtons
+        onPressed: root.close()
+        onWheel: (w) => { w.accepted = true }
+    }
 
     // Widest item, measured once per open (a handful of strings), not per delegate.
     TextMetrics { id: tm; font.pixelSize: Theme.fontSize }
@@ -32,6 +58,7 @@ Popup {
         root.current = current
         root.onPick = cb
         root.anchorItem = anchor
+        root.returnFocus = anchor
         const want = Math.min(items.length * rowH + 2 * padding, parent.height - 16)
         const p = anchor.mapToItem(parent, 0, 0)
         width = Math.max(anchor.width + 8, Math.min(widest(items) + 48, 380))
@@ -48,6 +75,20 @@ Popup {
         list.forceActiveFocus()
     }
 
+    // Press-drag-release from the pop-up button, as on macOS and Windows: the row under
+    // the pointer lights up while the button is still held, and releasing on it picks it.
+    function rowAt(from, px, py) {
+        const p = from.mapToItem(list, px, py)
+        if (p.x < 0 || p.y < 0 || p.x > list.width || p.y > list.height) return -1
+        return list.indexAt(p.x + list.contentX, p.y + list.contentY)
+    }
+    function dragOver(from, px, py) { const i = rowAt(from, px, py); if (i >= 0) list.currentIndex = i }
+    function releaseOn(from, px, py) {
+        const i = rowAt(from, px, py)
+        if (i >= 0) list.pick(i)
+        else close()                       // let go outside the menu after a drag: nothing changes
+    }
+
     // Type-ahead: letters typed within a second build a prefix to jump to.
     property string typed: ""
     Timer { id: typeReset; interval: 1000; onTriggered: root.typed = "" }
@@ -59,18 +100,18 @@ Popup {
         }
     }
 
-    enter: null
-    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 120; easing.type: Easing.OutCubic } }
-
-    background: Item {
+    Item {
+        anchors.fill: parent
         // A soft two-step shadow drawn with plain rectangles: elevation without an effect pass.
         Rectangle { anchors.fill: parent; anchors.leftMargin: -2; anchors.rightMargin: -2; anchors.bottomMargin: -5; anchors.topMargin: 1; radius: 13; color: Theme.shadow; opacity: Theme.dark ? 0.30 : 0.06 }
         Rectangle { anchors.fill: parent; anchors.leftMargin: -1; anchors.rightMargin: -1; anchors.bottomMargin: -2; radius: 11; color: Theme.shadow; opacity: Theme.dark ? 0.35 : 0.08 }
         Rectangle { anchors.fill: parent; radius: 10; color: Theme.menu; border.color: Theme.menuLine; border.width: 1 }
     }
 
-    contentItem: ListView {
+    ListView {
         id: list
+        anchors.fill: parent
+        anchors.margins: root.padding
         clip: true
         model: root.items
         boundsBehavior: Flickable.StopAtBounds
