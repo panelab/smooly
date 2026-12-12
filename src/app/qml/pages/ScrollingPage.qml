@@ -21,7 +21,7 @@ Page {
             caption: "Stretches or shortens how long a glide coasts."
         }
     }
-    Check { key: "reverse"; text: "Reverse direction"; caption: "Content follows your finger, like on a touchpad." }
+    Check { key: "reverse"; text: "Reverse direction"; caption: "Content follows your finger, like on a touchpad. For mice; touchpads keep the system's own direction." }
     Check { key: "reverseH"; text: "Reverse sideways scrolling"; visible: !!S.horizontal || S.tilt === 0 }
     Divider {}
 

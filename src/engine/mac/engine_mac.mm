@@ -534,6 +534,8 @@ static CGEventRef moveTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, vo
 static void hidValueCb(void* ctx, IOReturn, void*, IOHIDValueRef v) { static_cast<MacEngine*>(ctx)->onHidValue(v); }
 static void hidDeviceCb(void* ctx, IOReturn, void*, IOHIDDeviceRef) { static_cast<MacEngine*>(ctx)->onHidDevice(); }
 
+static std::wstring otherScrollTools();
+
 bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (m_running.load()) return true;
     m_ev = ev;
@@ -611,6 +613,11 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     }];
     refreshFront();
     if (isStartupOn()) writeLaunchAgent();   // keep the path current if the app was moved
+    // Say once, in the tray, when another app also rewrites scrolling: the usual reason
+    // smooly's scroll settings seem to do nothing.
+    const std::wstring others = otherScrollTools();
+    if (!others.empty() && m_ev.notify)
+        m_ev.notify(others + L" also changes scrolling. Quit it or turn its scrolling off, or the two will fight.");
     return true;
 }
 
@@ -936,13 +943,32 @@ void MacEngine::queueScroll(ScrollAxis& ax, double dist, double cap, double rOve
     planScroll(ax, dist, cap, cv);
 }
 
+// Flip a scroll event's direction in place, on every field apps read.
+static void flipScroll(CGEventRef ev, bool v, bool h) {
+    auto flipI = [ev](CGEventField f) { CGEventSetIntegerValueField(ev, f, -CGEventGetIntegerValueField(ev, f)); };
+    auto flipD = [ev](CGEventField f) { CGEventSetDoubleValueField(ev, f, -CGEventGetDoubleValueField(ev, f)); };
+    if (v) { flipI(kCGScrollWheelEventDeltaAxis1); flipD(kCGScrollWheelEventFixedPtDeltaAxis1); flipI(kCGScrollWheelEventPointDeltaAxis1); }
+    if (h) { flipI(kCGScrollWheelEventDeltaAxis2); flipD(kCGScrollWheelEventFixedPtDeltaAxis2); flipI(kCGScrollWheelEventPointDeltaAxis2); }
+}
+
 CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
-    // Trackpads and Magic Mice are already smooth: continuous or phased events pass untouched.
-    if (CGEventGetIntegerValueField(ev, kCGScrollWheelEventIsContinuous) != 0
-        || CGEventGetIntegerValueField(ev, kCGScrollWheelEventScrollPhase) != 0
+    // Trackpads and Magic Mice send phased gestures: already smooth, and their direction is
+    // the system's Natural scrolling setting. They pass untouched.
+    if (CGEventGetIntegerValueField(ev, kCGScrollWheelEventScrollPhase) != 0
         || CGEventGetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase) != 0)
         return ev;
     if (excl & 8) return ev;   // smooly's own window scrolls natively
+    // Continuous but unphased: a mouse whose wheel (free-spin, or its maker's software)
+    // already sends smooth pixels, or another scroll tool in front of smooly. smooly doesn't
+    // smooth it twice, but Reverse still applies, so the setting works on every mouse.
+    if (CGEventGetIntegerValueField(ev, kCGScrollWheelEventIsContinuous) != 0) {
+        if (excl & 1) return ev;
+        bool rv, rh;
+        { std::lock_guard<std::mutex> l(g_mutex); rv = g_cfg.reverse != 0; rh = g_cfg.reverseH != 0; }
+        const bool mod = mods & (1 | 4 | 8);   // Control / Option / Command + scroll keep the app's meaning
+        if ((rv && !mod) || rh) flipScroll(ev, rv && !mod && !(mods & 2), rh);
+        return ev;
+    }
     int64_t d1 = CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1);
     int64_t d2 = CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2);
     if (!d1 && !d2) {   // a hi-res wheel's fraction of a line
@@ -1060,14 +1086,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     if (!c.scrollOn || c.smoothness == 0) {
         // Smoothing off still honours Reverse: flip the notch in place.
         bool flip = horizWheel ? c.reverseH != 0 : (c.reverse != 0 && !(ctrl || alt || cmd) && !shifted);
-        if (flip) {
-            CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, -CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1));
-            CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2, -CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2));
-            CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, -CGEventGetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1));
-            CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, -CGEventGetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2));
-            CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, -CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1));
-            CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, -CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2));
-        }
+        if (flip) flipScroll(ev, true, true);
         return ev;
     }
 
@@ -1690,6 +1709,33 @@ std::vector<std::wstring> MacEngine::runningApps() {
     return out;
 }
 
+// Other apps with an active (event-changing) tap on scroll events. Two such tools fight:
+// the one in front hands the other already-smoothed events, so settings seem to do
+// nothing. Names come from the running app, so nothing here is tied to a product.
+static std::wstring otherScrollTools() {
+    uint32_t n = 0;
+    if (CGGetEventTapList(0, nullptr, &n) != kCGErrorSuccess || n == 0) return L"";
+    std::vector<CGEventTapInformation> taps(n);
+    if (CGGetEventTapList(n, taps.data(), &n) != kCGErrorSuccess) return L"";
+    const pid_t me = getpid();
+    std::vector<pid_t> seen;
+    std::wstring names;
+    for (uint32_t i = 0; i < n; i++) {
+        const CGEventTapInformation& t = taps[i];
+        if (!t.enabled || t.tappingProcess == me || t.options != kCGEventTapOptionDefault) continue;
+        if (!(t.eventsOfInterest & CGEventMaskBit(kCGEventScrollWheel))) continue;
+        if (std::find(seen.begin(), seen.end(), t.tappingProcess) != seen.end()) continue;
+        seen.push_back(t.tappingProcess);
+        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:t.tappingProcess];
+        if (!app || [app.bundleIdentifier hasPrefix:@"com.apple."]) continue;   // the system's own taps
+        std::wstring nm = toW(app.localizedName ?: app.bundleIdentifier);
+        if (nm.empty()) continue;
+        if (!names.empty()) names += L", ";
+        names += nm;
+    }
+    return names;
+}
+
 std::wstring MacEngine::status() {
     bool trusted = AXIsProcessTrusted();
     std::wstring s = L"Event tap: ";
@@ -1706,6 +1752,9 @@ std::wstring MacEngine::status() {
       else if (!g_cfg.scrollOn || !g_cfg.smoothness) s += L". Smooth scrolling off"; }
     if (m_hidOpen) s += L". Watching which mouse is in use";
     s += L".";
+    const std::wstring others = otherScrollTools();
+    if (!others.empty())
+        s += L" Also changing scrolling: " + others + L". Quit it or turn its scrolling off; two scroll tools fight, and smooly's scrolling settings will seem to do nothing.";
     return s;
 }
 
