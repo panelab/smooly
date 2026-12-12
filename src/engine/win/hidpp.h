@@ -15,8 +15,12 @@
 #pragma once
 #include <windows.h>
 #include <setupapi.h>
+// Older MinGW hidsdi.h / hidpi.h lack C linkage guards; nesting extern "C" is harmless
+// where they have them (MSVC, newer MinGW).
+extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
+}
 #include <tlhelp32.h>
 #include <string>
 #include <vector>

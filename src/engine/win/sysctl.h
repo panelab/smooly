@@ -134,7 +134,8 @@ static int ddcBrightnessStep(int pct) {
         if (!getB(pm[i].hPhysicalMonitor, &lo, &cur, &hi) || hi <= lo) continue;
         int span = (int)(hi - lo);
         int v = (int)cur + pct * span / 100;
-        if (v < (int)lo) v = (int)lo; if (v > (int)hi) v = (int)hi;
+        if (v < (int)lo) v = (int)lo;
+        if (v > (int)hi) v = (int)hi;
         if (setB(pm[i].hPhysicalMonitor, (DWORD)v)) result = (v - (int)lo) * 100 / span;
     }
     destroy(n, pm.data());
