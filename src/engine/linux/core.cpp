@@ -713,10 +713,10 @@ double Core::tick(double now, double dtMs) {
     }
     if (!scrollBusy && !autoOn_ && (accV_ != 0.0 || accH_ != 0.0)) {
         // The glide ended: pay out what rounding held back (whole-notch apps get the
-        // nearest notch), so N notches always add up to exactly N steps.
+        // nearest notch), so N notches always add up to exactly N steps. Half a notch counts even when float dust leaves it at 59.99999.
         if (whole) {
-            if (std::fabs(accV_) >= 60.0) wheelOut(false, accV_ > 0 ? 120 : -120);
-            if (std::fabs(accH_) >= 60.0) wheelOut(true,  accH_ > 0 ? 120 : -120);
+            if (std::fabs(accV_) >= 60.0 - 1e-6) wheelOut(false, accV_ > 0 ? 120 : -120);
+            if (std::fabs(accH_) >= 60.0 - 1e-6) wheelOut(true,  accH_ > 0 ? 120 : -120);
         } else {
             wheelOut(false, (int)std::lround(accV_));
             wheelOut(true,  (int)std::lround(accH_));

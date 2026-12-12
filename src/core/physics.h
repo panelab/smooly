@@ -22,16 +22,19 @@ struct Curve { double baseMs, a, b, vs; };
 // an immediate, controlled response; the drag tail is what makes the glide read as
 // real momentum rather than a timed animation landing on a mark.
 //
-// Constants are tuned in px/s and converted to smooly's units/ms (120 wheel units = one notch, ~2 units per pixel):
-//        a_ms = a_px · 500^(b-1) / 1000        v_ms = v_px · 0.002
-// e.g. drag coefficient 15, exponent 1.05 -> a_ms 0.0205.
-//   index: 0 Off · 1 Low · 2 Medium · 3 High · 4 Very High · 5 Buttery
-static const double kBaseMsBySmoothness[6] = { 0.0, 90.0,   140.0,  190.0,  220.0,   260.0   };
-static const double kDragExp[6]            = { 1.0, 1.05,   1.05,   1.00,   0.90,    0.70    };
-static const double kDragCoef[6]           = { 0.0, 0.0205, 0.0205, 0.0170, 0.01343, 0.00620 };
-// Speed below which the curve counts as stopped (units/ms). A sub-linear exponent
-// decays very slowly at the tail, so the gentler levels need this floor to settle.
-static const double kDragStop[6]           = { 0.0, 0.15,   0.10,   0.06,   0.06,    0.06    };
+// Each preset is two times, in ms: how long a notch cruises, and the friction time
+// constant tau of the tail. smooly's tail is plain exponential friction (b = 1,
+// v' = -v/tau, so a = 1/tau): after the cruise the speed falls by a factor e every tau
+// ms until it drops under the stop speed. Longer presets cruise longer and coast on
+// lighter friction. Units are smooly's own: 120 wheel units = one notch.
+//   index:                                     0 Off  1 Low   2 Medium 3 High  4 Very High 5 Buttery
+static const double kBaseMsBySmoothness[6] = { 0.0,   80.0,   120.0,   170.0,  210.0,      250.0  };
+static const double kTauMs[6]              = { 1.0,   45.0,   60.0,    75.0,   100.0,      140.0  };
+static const double kDragExp[6]            = { 1.0,   1.0,    1.0,     1.0,    1.0,        1.0    };
+static const double kDragCoef[6]           = { 0.0,   1.0 / kTauMs[1], 1.0 / kTauMs[2], 1.0 / kTauMs[3], 1.0 / kTauMs[4], 1.0 / kTauMs[5] };
+// Speed below which a glide counts as stopped (units/ms). Smoother presets settle later,
+// so their last pixels arrive more gently.
+static const double kDragStop[6]           = { 0.0,   0.15,   0.10,    0.06,   0.05,       0.04   };
 
 // Drag-to-scroll (pan/grab) uses the same machinery with a much heavier drag, so the
 // content stays glued to the hand instead of floating behind it.

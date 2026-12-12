@@ -65,7 +65,7 @@ struct NotchOut {
         int n = (int)(acc / 120.0);
         acc -= n * 120.0;
         if (!busy) {                                        // ended between notches: round it
-            if (std::fabs(acc) >= 60.0) n += acc > 0 ? 1 : -1;
+            if (std::fabs(acc) >= 60.0 - 1e-6) n += acc > 0 ? 1 : -1;
             acc = 0.0;
         }
         return n;
