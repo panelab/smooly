@@ -118,7 +118,7 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.3'
+          version: '6.10.1'   # 6.8 links AGL, which current Xcode no longer ships
           cache: true
       - name: Build and test
         run: |
