@@ -6,6 +6,7 @@
 #include "iconprovider.h"
 #include "store.h"
 #include <QAction>
+#include <QAnimationDriver>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCommandLineParser>
@@ -88,6 +89,54 @@ static void applyUiFont() {
 #endif
 }
 
+#ifdef Q_OS_MACOS
+// Animations at the display's rate under the software renderer.
+//
+// With no render thread, Qt Quick steps its animations from a 16 ms timer: 62 steps a second
+// whatever the display does, so on a 120 Hz panel a fade or a pop drew every other frame
+// (measured: 16.6 ms between frames, 64 a second). macOS already delivers the window's
+// update requests on the display's vsync, so this driver steps the animations there
+// instead: one step per frame the display shows, and each step is drawn in that same frame.
+// While nothing animates it asks for nothing: no update requests, no timer.
+//
+// A window that is not on screen gets no update requests, and an animation must still end
+// (a Behavior, a fade a Timer is waiting on), so while one runs a timer checks every 16 ms
+// that a step happened and steps it itself if not.
+class VsyncAnimationDriver final : public QAnimationDriver {
+public:
+    explicit VsyncAnimationDriver(QQuickWindow* w) : QAnimationDriver(w), win_(w) {
+        w->installEventFilter(this);
+        backstop_.setInterval(16);
+        backstop_.setTimerType(Qt::PreciseTimer);
+        connect(&backstop_, &QTimer::timeout, this, [this] { if (isRunning() && sinceStep_.elapsed() > 24) step(); });
+    }
+protected:
+    void start() override {
+        QAnimationDriver::start();
+        sinceStep_.start();
+        backstop_.start();
+        win_->requestUpdate();
+    }
+    void stop() override {
+        backstop_.stop();
+        QAnimationDriver::stop();
+    }
+    bool eventFilter(QObject* o, QEvent* e) override {
+        // Before the window handles the request, so what this step changes is drawn by it.
+        if (o == win_ && e->type() == QEvent::UpdateRequest && isRunning()) {
+            step();
+            if (isRunning()) win_->requestUpdate();   // the next vsync
+        }
+        return false;
+    }
+private:
+    void step() { sinceStep_.start(); advance(); }
+    QQuickWindow* win_;
+    QTimer backstop_;
+    QElapsedTimer sinceStep_;
+};
+#endif
+
 class App : public QObject {
 public:
     App(Backend* b, bool background) : b_(b) {
@@ -122,6 +171,11 @@ public:
             if (qml_->rootObjects().isEmpty()) return;
             win_ = qobject_cast<QQuickWindow*>(qml_->rootObjects().first());
             if (win_) {
+#ifdef Q_OS_MACOS
+                // The window owns the driver: it goes (and uninstalls itself) with the window.
+                if (win_->rendererInterface()->graphicsApi() == QSGRendererInterface::Software && !qEnvironmentVariableIsSet("SMOOLY_NO_VSYNC_ANIM"))
+                    (new VsyncAnimationDriver(win_))->install();
+#endif
 #if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
                 // One band, the modern macOS way: the toolbar runs up under the traffic lights.
                 win_->setFlags(win_->flags() | Qt::ExpandedClientAreaHint | Qt::NoTitleBarBackgroundHint);
