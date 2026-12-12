@@ -22,17 +22,22 @@ if [ -d "$plug/imageformats" ]; then
     find "$plug/imageformats" -type f ! -name 'libqsvg*' -delete
 fi
 
-# QML plugins: macdeployqt links the modules smooly's QML imports into Resources/qml, but
-# copies every Qt Quick plugin there is into PlugIns/quick (all eight control styles,
-# particles, dialogs...). Keep the ones a module links to.
+# QML plugins: macdeployqt copies every Qt Quick plugin there is into PlugIns/quick (all
+# eight control styles, particles, dialogs...) and links each from its module directory in
+# Resources/qml. smooly imports QtQuick, its Layouts, Window and Templates, and the Basic
+# controls; those and what they import themselves stay, every other module goes.
+keep="libqmlplugin libmodelsplugin libworkerscriptplugin libqtquick2plugin libqquicklayoutsplugin
+      libquickwindowplugin libqtquicktemplates2plugin libqtquickcontrols2plugin
+      libqtquickcontrols2implplugin libqtquickcontrols2basicstyleplugin
+      libqtquickcontrols2basicstyleimplplugin"
 qml="$app/Contents/Resources/qml"
-if [ -d "$qml" ] && [ -d "$plug/quick" ]; then
-    wanted=$(find "$qml" -type l -name '*.dylib' -exec basename {} \; | sort -u)
-    [ -n "$wanted" ] || { echo "no QML plugin links under $qml: layout changed, not trimming" >&2; exit 1; }
+if [ -d "$plug/quick" ]; then
     for f in "$plug/quick"/*.dylib; do
-        printf '%s\n' "$wanted" | grep -qxF "$(basename "$f")" || rm -f "$f"
+        case " $(echo $keep) " in *" $(basename "$f" .dylib) "*) ;; *) rm -f "$f";; esac
     done
-    echo "QML plugins kept: $(printf '%s' "$wanted" | tr '\n' ' ')"
+    # A module whose plugin is gone goes too (its link now points nowhere).
+    find "$qml" -type l ! -exec test -e {} \; -print 2>/dev/null | while read -r l; do rm -rf "$(dirname "$l")"; done
+    echo "QML plugins kept: $(ls "$plug/quick" | tr '\n' ' ')"
 fi
 
 # Frameworks: keep what something still links to (the app, the plugins and QML modules that
