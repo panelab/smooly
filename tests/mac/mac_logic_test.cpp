@@ -280,6 +280,83 @@ int main() {
         CHECK(rulePid(0, 0, me) == 0, "nothing known");
     }
 
+    // ---- FramePacer: one frame per app frame, whichever vsync the app's frames start at ----
+    {
+        auto lcg = [](unsigned& x) { x = x * 1664525u + 1013904223u; return (x >> 8) / 16777216.0; };
+        unsigned seed = 7;
+        for (double hz : { 60.0, 120.0, 144.0 }) {
+            const double p = 1000.0 / hz, h = p / 2, q = p / 4;
+            int bad = 0, coldBad = 0, atOnce = 0, waited = 0; double maxWait = 0, stepErr = 0;
+            for (int run = 0; run < 3000; run++) {
+                const double g0 = 1000.0 + lcg(seed) * p;          // the link's vsyncs: g0 + k p
+                const bool warm = run % 3 != 0;                    // a slot is known from the glide before
+                FramePacer pc;
+                if (warm) { double dt; pc.last = g0 - 9 * p; pc.locked = false; pc.next(g0 - 8 * p, p, g0 - 8 * p + 0.2, &dt); }
+                const double t0 = g0 + 3 * p + lcg(seed) * p;      // the notch
+                std::vector<double> sent; double steps = 0, slot = 0;
+                double armed = 0, armedDt = 0;
+                if (pc.begin(t0, p, &slot)) { sent.push_back(t0); steps += p; atOnce++; }
+                else { armed = slot; armedDt = p; waited++; if (slot - t0 > maxWait) maxWait = slot - t0;
+                       CHECK(slot > t0 && slot - t0 <= 0.75 * p + 0.7 + 1e-9, "a first frame that waits, waits 3/4 of a period and a bit at most"); }
+                CHECK(warm || slot == 0.0, "no slot known: the first frame goes at once");
+                // vsync callbacks from the first one after the notch; an armed slot fires in between
+                for (int k = 0; k < 40; k++) {
+                    const double g = g0 + k * p, cb = g + 0.2;
+                    if (cb < t0) continue;
+                    if (armed != 0.0 && armed <= cb) { sent.push_back(armed); steps += armedDt; pc.ran(armed); armed = 0.0; }
+                    double dt = 0; const double s = pc.next(g, p, cb, &dt);
+                    if (s != 0.0) { armed = s; armedDt = dt; }
+                }
+                stepErr += std::fabs(steps - sent.size() * p) > 1e-6;
+                for (size_t i = warm ? 1 : 2; i < sent.size(); i++)
+                    CHECK(std::fabs(std::fmod(sent[i] - g0 - 3 * q + 100 * p, p)) < 1e-6 || std::fabs(std::fmod(sent[i] - g0 - 3 * q + 100 * p, p) - p) < 1e-6,
+                          "slots sit 3/4 of a period after the link's vsync");
+                // An app whose frames start at the link's vsyncs, and one half a period off; it
+                // draws the line up to half a millisecond either side of the vsync.
+                const double off = (run % 5 - 2) * 0.25;
+                for (int par = 0; par < 2; par++) {
+                    const double b0 = g0 + par * h + off;
+                    std::vector<int> cnt(64, 0);
+                    for (double t : sent) { int f = (int)std::floor((t - b0) / p); if (f >= 0 && f < 64) cnt[f]++; }
+                    const int f0 = (int)std::floor((sent.front() - b0) / p), f1 = (int)std::floor((sent.back() - b0) / p);
+                    for (int f = f0; f <= f1; f++) if (cnt[f] != 1) { if (warm) bad++; else if (f > f0 + 1) coldBad++; }
+                }
+            }
+            CHECK(bad == 0, "%.0f Hz, slot known: every app frame gets exactly one event, both phases (%d bad)", hz, bad);
+            CHECK(coldBad == 0, "%.0f Hz, no slot known: exactly one per app frame after the first two (%d bad)", hz, coldBad);
+            CHECK(stepErr == 0, "%.0f Hz: the physics steps one period per frame", hz);
+            CHECK(atOnce > 1200 && waited > 1200 && maxWait > 0.7 * p, "%.0f Hz: both kinds of start were covered (%d at once, %d waited)", hz, atOnce, waited);
+        }
+        {
+            const double p = 1000.0 / 120.0, q = p / 4; FramePacer pc; double slot = 0, dt = 0;
+            CHECK(pc.begin(100.0, p, &slot), "cold start");
+            double s = pc.next(104.0, p, 104.2, &dt);
+            CHECK(std::fabs(s - (104.0 + 3 * q)) < 1e-9 && dt == p, "first slot 3/4 after the vsync (%.3f)", s);
+            pc.ran(s);
+            const double s2 = pc.next(104.0 + p, p, 104.2 + p, &dt);
+            CHECK(std::fabs(s2 - s - p) < 1e-9 && std::fabs(dt - p) < 1e-9, "next slot one period on");
+            CHECK(pc.next(104.0 + p, p, 104.3 + p, &dt) == s2, "the same vsync twice: the same slot");
+            pc.ran(s2);
+            const double s3 = pc.next(104.0 + 2 * p, p, s2 + p + 3.0, &dt);   // 3 ms past its slot
+            CHECK(std::fabs(s3 - s2 - 2 * p) < 1e-9 && std::fabs(dt - 2 * p) < 1e-9, "a missed slot: one frame later, two periods of physics");
+            pc.ran(s3);
+            const double s4 = pc.next(104.0 + 3.5 * p, p, 104.2 + 3.5 * p, &dt);   // the link moved half a period
+            CHECK(std::fabs(s4 - s3 - 1.5 * p) < 1e-9 && std::fabs(dt - 1.5 * p) < 1e-9, "the link moves half a period: the next frame 1.5 periods on, stepping 1.5 periods");
+            pc.ran(s4);
+            const double s5 = pc.next(104.0 + 5.5 * p, p, 104.2 + 5.5 * p, &dt);
+            CHECK(std::fabs(s5 - s4 - p) < 1e-9, "and one period from there");
+            pc.ran(s5);
+            // the next glide, 20 s later: the slot is still known
+            const double t1 = s5 + 2400 * p + 0.3 * p;                       // 0.7 of a period before a slot
+            CHECK(!pc.begin(t1, p, &slot) && std::fabs(slot - (s5 + 2401 * p)) < 1e-6, "the slot is remembered: this start waits for it");
+            CHECK(pc.begin(s5 + 2400 * p + 0.1 * p, p, &slot), "just after a slot: at once");
+            const double s6 = pc.next(s5 + 2400 * p + q, p, s5 + 2400 * p + q + 0.2, &dt);
+            CHECK(std::fabs(s6 - (s5 + 2401 * p)) < 1e-6 && dt == p, "and the next frame is the slot after it");
+            CHECK(pc.begin(s5 + 2 * FramePacer::kKeepMs, p, &slot) && pc.anchorP == 0.0, "too long ago: the slot is forgotten");
+            pc.next(0.0, p, 0.2, &dt); CHECK(pc.begin(50.0, 1000.0 / 60.0, &slot) && pc.anchorP == 0.0, "another refresh rate: forgotten");
+        }
+    }
+
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
