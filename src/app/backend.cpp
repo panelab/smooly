@@ -23,7 +23,8 @@ static const Field kFields[] = {
     { "glide", &Config::glide, 40, 250 },         { "accelAmt", &Config::accelAmt, 0, 40 },
     { "accelRamp", &Config::accelRamp, 2, 12 },   { "turbo", &Config::turbo, 15, 80 },
     { "precise", &Config::precise, 10, 80 },      { "reverse", &Config::reverse, 0, 1 },
-    { "reverseH", &Config::reverseH, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
+    { "reverseH", &Config::reverseH, 0, 1 },      { "tpDir", &Config::tpDir, 0, 2 },
+    { "tpSpeed", &Config::tpSpeed, 25, 300 },     { "tpMods", &Config::tpMods, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
     { "horizontal", &Config::horizontal, 0, 1 },  { "shiftHoriz", &Config::shiftHoriz, 0, 2 },
     { "hspeed", &Config::hspeed, 0, 3 },          { "modCtrl", &Config::modCtrl, 0, kNumModActions - 1 },
     { "modAlt", &Config::modAlt, 0, kNumModActions - 1 }, { "gestures", &Config::gestures, 0, 1 },
@@ -89,6 +90,8 @@ Backend::Backend(QObject* parent) : QObject(parent) {
         { "shake", c.shake }, { "logitech", c.logitech }, { "touchRotate", c.touchRotate },
         { "windowRules", c.windowRules }, { "deviceRules", c.deviceRules }, { "autoUpdate", c.autoUpdate },
         { "wholeNotch", c.wholeNotch }, { "appRuleHint", W(c.appRuleHint) },
+        { "trackpadDir", c.trackpadDir }, { "trackpadSpeed", c.trackpadSpeed }, { "trackpadMods", c.trackpadMods },
+        { "trackpadHint", W(c.trackpadHint) },
     };
     // Edits coalesce: a slider drag writes g_cfg every step (the engine sees it live), but
     // the file is written once, 400 ms after the last change, off the GUI thread.
@@ -188,6 +191,7 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "shiftHoriz") return list(kShiftModes);
     if (key == "hspeed") return list(kHSpeedNames);
     if (key == "modCtrl" || key == "modAlt") return list(kModActions);
+    if (key == "tpDir") return list(kTpDirNames);
     if (key == "shakeSens") return list(kShakeSensNames);
     if (key == "shakeSize") return list(kShakeSizeNames);
     if (key == "size") return list(kSizeNames);

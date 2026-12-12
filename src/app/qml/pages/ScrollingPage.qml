@@ -6,7 +6,7 @@ Page {
     Check {
         key: "scrollOn"
         text: "Smooth scrolling"
-        caption: "Each notch of the wheel glides to a stop instead of jumping. Touchpads, pens and touch screens are left alone."
+        caption: "Each notch of the wheel glides to a stop instead of jumping. Trackpads are smooth already; their settings are below."
     }
     ColumnLayout {
         Layout.fillWidth: true
@@ -21,7 +21,7 @@ Page {
             caption: "Stretches or shortens how long a glide coasts."
         }
     }
-    Check { key: "reverse"; text: "Reverse direction"; caption: "Content follows your finger, like on a touchpad. For mice; touchpads keep the system's own direction." }
+    Check { key: "reverse"; text: "Reverse direction"; caption: "For the mouse wheel: content follows the wheel like a finger on a trackpad. The trackpad has its own setting below." }
     Check { key: "reverseH"; text: "Reverse sideways scrolling"; visible: !!S.horizontal || S.tilt === 0 }
     Divider {}
 
@@ -68,6 +68,34 @@ Page {
         key: "precise"; text: "Precise strength"; from: 10; to: 80
         visible: S.modCtrl === 2 || S.modAlt === 2
         format: function (v) { return (v / 100).toFixed(2) + "×" }
+    }
+
+    // The trackpad: smooth already, so no glide; its own direction and speed, and the same
+    // keyboard modifiers, where the platform lets smooly change them.
+    Divider {}
+    SectionTitle { text: "Trackpad" }
+    Choice {
+        visible: App.caps.trackpadDir
+        key: "tpDir"; text: "Direction:"; minWidth: 250
+        caption: App.isMac ? "Separate from the mouse: macOS otherwise uses one Natural scrolling setting for both."
+                           : "Sets the system's own touchpad setting, so it also applies when smooly isn't running."
+    }
+    SliderRow {
+        visible: App.caps.trackpadSpeed
+        key: "tpSpeed"; text: "Speed"; from: 25; to: 300; stepSize: 5
+        format: function (v) { return Math.round(v) + "%" }
+    }
+    Check {
+        visible: App.caps.trackpadMods
+        key: "tpMods"
+        text: "Use the keyboard modifiers on the trackpad too"
+        caption: "Turbo, Precise, Scroll sideways and Smooth zoom work with two-finger scrolling as they do with the wheel."
+    }
+    Caption {
+        Layout.fillWidth: true
+        visible: !App.caps.trackpadMods && App.caps.trackpadHint !== ""
+        text: App.caps.trackpadDir ? App.caps.trackpadHint
+              : "smooly can't change touchpad scrolling here. " + App.caps.trackpadHint
     }
 
     Divider { visible: App.caps.logitech }

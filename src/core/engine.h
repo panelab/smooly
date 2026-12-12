@@ -30,6 +30,10 @@ struct Capabilities {
     bool deviceRules    = false;   // device: rules (a profile per mouse)
     bool autoUpdate     = false;   // the engine can check GitHub for a newer release itself
     bool wholeNotch     = false;   // "Scroll in whole notches" app mode
+    bool trackpadDir    = false;   // trackpad scroll direction (tpDir), separate from the mouse's
+    bool trackpadSpeed  = false;   // trackpad scroll speed (tpSpeed)
+    bool trackpadMods   = false;   // Ctrl / Alt + scroll actions on the trackpad (tpMods)
+    std::wstring trackpadHint;     // where the platform's own trackpad settings are, when smooly can't
     std::wstring appRuleHint;      // what an app pattern is called here ("program.exe", "window class")
 };
 

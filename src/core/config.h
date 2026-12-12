@@ -17,6 +17,9 @@ struct Config {
     int precise      = 30;  // Precise modifier distance multiplier, hundredths (10..80)
     int reverse      = 0;   // natural (reversed) vertical direction
     int reverseH     = 0;   // reverse the horizontal (tilt / thumb wheel) direction on its own
+    int tpDir        = 0;   // trackpad direction: index into kTpDirNames (0 = leave the system's)
+    int tpSpeed      = 100; // trackpad scroll speed, percent (25..300; where the platform allows)
+    int tpMods       = 1;   // Ctrl / Alt + scroll actions apply to the trackpad too (where allowed)
     int tilt         = 0;   // tilt / thumb wheel: index into kTiltActions
     int horizontal   = 1;   // smooth the horizontal (tilt) wheel too
     int shiftHoriz   = 1;   // Shift + vertical wheel scrolls horizontally
@@ -213,6 +216,7 @@ static const int kGestureToAction[] = {
 // modifier's own meaning intact — Ctrl+wheel keeps zooming, Alt+wheel keeps whatever the
 // app does with it — because overriding those by default would break muscle memory.
 //   0 Native · 1 Turbo · 2 Precise · 3 Horizontal · 4 Page by page · 5 Smooth zoom
+static const wchar_t* const kTpDirNames[3] = { L"Leave as is", L"Natural (content follows your fingers)", L"Traditional (like a mouse wheel)" };
 static const wchar_t* const kModActions[6] = { L"Native (app decides)", L"Turbo: scroll far", L"Precise: scroll slowly", L"Scroll sideways", L"Page by page", L"Smooth zoom" };
 static const int kNumModActions = 6;
 // Shift + wheel: 0 off · 1 vertical wheel the app flips (browsers, Office) · 2 send a real horizontal wheel

@@ -380,6 +380,7 @@ public:
         Capabilities c;
         c.deviceRules = true;
         c.wholeNotch  = true;
+        c.trackpadDir = c.trackpadSpeed = c.trackpadMods = true;   // the tap reshapes trackpad events
         c.appRuleHint = L"bundle id (com.apple.Safari)";
         return c;
     }
@@ -406,6 +407,7 @@ public:
 private:
     // --- tap side
     CGEventRef onWheel(CGEventRef ev, int mods, int excl);
+    CGEventRef onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase);
     CGEventRef onDown(int btn, int mods, CGEventRef ev, int excl);
     CGEventRef onUp(int btn, CGEventRef ev);
     int  exclFor(CGEventRef ev);               // Apps-list bits for the app an event goes to (8 = smooly itself)
@@ -476,6 +478,7 @@ private:
     bool         m_glideWhole = false;
     // wheel bookkeeping (tap thread)
     double m_lastV = 0, m_lastH = 0, m_burstV = 0, m_burstH = 0;
+    TrackpadShaper m_tp;                     // tap thread: trackpad gestures in flight
     double m_stopAt = 0; int m_stopDir = 0, m_stopAcc = 0;
     double m_tiltLastAt = 0, m_tiltNextAt = 0; int m_tiltDir = 0;
     double m_moveSinceNotch = 0;
@@ -943,6 +946,54 @@ void MacEngine::queueScroll(ScrollAxis& ax, double dist, double cap, double rOve
     planScroll(ax, dist, cap, cv);
 }
 
+CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase) {
+    if (excl & 1) return ev;   // the app opted out of smooly's scrolling
+    int tpDir, tpSpeed, tpMods, modCtrl, modAlt, turbo, precise;
+    { std::lock_guard<std::mutex> l(g_mutex);
+      tpDir = g_cfg.tpDir; tpSpeed = g_cfg.tpSpeed; tpMods = g_cfg.tpMods; modCtrl = g_cfg.modCtrl; modAlt = g_cfg.modAlt;
+      turbo = g_cfg.turbo; precise = g_cfg.precise; }
+    const bool ctrl = mods & 1, alt = mods & 4, cmd = mods & 8;
+    const int modAct = (tpMods && !cmd) ? (ctrl ? modCtrl : alt ? modAlt : 0) : 0;
+    // A modifier left on Native (or Command, or Page by page) keeps the system's meaning:
+    // Control + trackpad scroll is macOS's own zoom, for one.
+    if ((ctrl || alt) && (modAct == 0 || modAct == 4)) return ev;
+    if (cmd) return ev;
+    if (phase == 1 /* Began */ || phase == 128 /* MayBegin */) m_tp.reset();
+
+    bool flip = false;
+    if (tpDir != 0 && modAct != 5) {   // zoom keeps its own sense, as with the wheel
+        NSEvent* ne = [NSEvent eventWithCGEvent:ev];
+        flip = trackpadFlip(tpDir, ne.isDirectionInvertedFromDevice);
+    }
+    double scale = tpSpeed / 100.0;
+    if (modAct == 1) scale *= turbo / 10.0;
+    else if (modAct == 2) scale *= precise / 100.0;
+    const bool swap = modAct == 3;
+    if (!flip && scale == 1.0 && !swap && modAct != 5) return ev;
+
+    TrackpadIn in;
+    in.fy = CGEventGetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1);
+    in.fx = CGEventGetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2);
+    in.ly = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1);
+    in.lx = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2);
+    in.py = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1);
+    in.px = (long)CGEventGetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2);
+    const TrackpadOut o = m_tp.apply(in, flip, scale, swap);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, o.fy);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, o.fx);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, o.ly);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2, o.lx);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, o.py);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, o.px);
+    if (modAct != 0) {
+        // The action replaces the modifier: apps must not also read Control / Option.
+        CGEventFlags f = CGEventGetFlags(ev) & ~(kCGEventFlagMaskControl | kCGEventFlagMaskAlternate);
+        if (modAct == 5) f |= kCGEventFlagMaskCommand;   // Smooth zoom is Command + scroll on macOS
+        CGEventSetFlags(ev, f);
+    }
+    return ev;
+}
+
 // Flip a scroll event's direction in place, on every field apps read.
 static void flipScroll(CGEventRef ev, bool v, bool h) {
     auto flipI = [ev](CGEventField f) { CGEventSetIntegerValueField(ev, f, -CGEventGetIntegerValueField(ev, f)); };
@@ -952,12 +1003,13 @@ static void flipScroll(CGEventRef ev, bool v, bool h) {
 }
 
 CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
-    // Trackpads and Magic Mice send phased gestures: already smooth, and their direction is
-    // the system's Natural scrolling setting. They pass untouched.
-    if (CGEventGetIntegerValueField(ev, kCGScrollWheelEventScrollPhase) != 0
-        || CGEventGetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase) != 0)
-        return ev;
     if (excl & 8) return ev;   // smooly's own window scrolls natively
+    // Trackpads and Magic Mice send phased gestures: already smooth, so never re-timed.
+    // smooly reshapes each event instead: the trackpad's own direction and speed, and the
+    // Control / Option + scroll actions.
+    const int64_t phase = CGEventGetIntegerValueField(ev, kCGScrollWheelEventScrollPhase);
+    const int64_t momentum = CGEventGetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase);
+    if (phase != 0 || momentum != 0) return onTrackpad(ev, mods, excl, phase);
     // Continuous but unphased: a mouse whose wheel (free-spin, or its maker's software)
     // already sends smooth pixels, or another scroll tool in front of smooly. smooly doesn't
     // smooth it twice, but Reverse still applies, so the setting works on every mouse.

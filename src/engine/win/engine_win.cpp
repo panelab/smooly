@@ -377,6 +377,48 @@ static void SyncStartup() {
     SetStartup(true);
 }
 
+// ---- precision touchpad direction --------------------------------------------------
+// Windows doesn't route precision-touchpad scrolling through the wheel hook (modern apps
+// get it as DirectManipulation), so smooly can't reshape it. It sets Windows' own
+// "Scrolling direction" instead, through SPI_GET/SETTOUCHPADPARAMETERS (Windows 11 22H2
+// and later). Declared here so it builds with any SDK; layout per TOUCHPAD_PARAMETERS v1.
+namespace tp {
+struct Params {
+    UINT versionNumber;
+    UINT maxSupportedContacts;
+    INT  legacyTouchpadFeatures;
+    BOOL touchpadPresent : 1, legacyTouchpadPresent : 1, externalMousePresent : 1, touchpadEnabled : 1,
+         touchpadActive : 1, feedbackSupported : 1, clickForceSupported : 1, reserved1 : 25;
+    BOOL allowActiveWhenMousePresent : 1, feedbackEnabled : 1, tapEnabled : 1, tapAndDragEnabled : 1,
+         twoFingerTapEnabled : 1, rightClickZoneEnabled : 1, mouseAccelSettingHonored : 1, panEnabled : 1,
+         zoomEnabled : 1, scrollDirectionReversed : 1, reserved2 : 22;
+    INT  sensitivityLevel;
+    UINT cursorSpeed, feedbackIntensity, clickForceSensitivity, rightClickZoneWidth, rightClickZoneHeight;
+};
+static_assert(sizeof(Params) == 44, "TOUCHPAD_PARAMETERS v1 is 44 bytes");
+const UINT kGet = 0x00AE, kSet = 0x00AF;   // SPI_GETTOUCHPADPARAMETERS / SPI_SETTOUCHPADPARAMETERS
+
+static bool read(Params* p) {
+    ZeroMemory(p, sizeof *p);
+    p->versionNumber = 1;
+    return SystemParametersInfoW(kGet, sizeof *p, p, 0) && p->touchpadPresent;
+}
+// Is there a precision touchpad whose direction smooly can set?
+static bool available() { Params p; return read(&p); }
+// tpDir: 0 leave alone, 1 natural (content follows the fingers), 2 traditional.
+// Windows' default, "Down motion scrolls up", is natural; scrollDirectionReversed is the
+// other choice ("Down motion scrolls down").
+static void apply(int tpDir) {
+    if (tpDir == 0) return;
+    Params p;
+    if (!read(&p)) return;
+    const BOOL reversed = tpDir == 2;
+    if (p.scrollDirectionReversed == reversed) return;
+    p.scrollDirectionReversed = reversed;
+    SystemParametersInfoW(kSet, sizeof p, &p, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+}
+} // namespace tp
+
 static void ApplyPointerSpeed(int speed) {   // 1..20, the OS pointer sensitivity
     if (speed < 1) speed = 1; else if (speed > 20) speed = 20;
     // No SPIF_SENDCHANGE: the speed applies live immediately; broadcasting
@@ -3385,6 +3427,7 @@ static void OnSettingsChanged() {
     if (cur.logi != was.logi || cur.smartShift != was.smartShift || has9 != g_appliedHas9) logi::Apply();
     g_appliedHas9 = has9;
     if (cur.startup != was.startup) SetStartup(cur.startup != 0);
+    if (cur.tpDir != was.tpDir) tp::apply(cur.tpDir);
     const bool apps = cur.exclude != was.exclude || cur.exclMode != was.exclMode
                    || cur.exclProf != was.exclProf || cur.onlyListed != was.onlyListed;
     g_applied = cur;
@@ -3644,6 +3687,7 @@ public:
         }
         if (startup) SyncStartup();            // keep the registry pointing at a copy that exists
         RestoreCursors();                      // clear any leftover big cursor from a prior hard-kill
+        { int d; { std::lock_guard<std::mutex> lock(g_mutex); d = g_cfg.tpDir; } tp::apply(d); }
         ReapplyTheme();                        // re-assert theme + size (also fixes paths if the exe moved)
         ApplyPointerAll();
 
@@ -3721,6 +3765,8 @@ public:
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
         c.touchRotate = c.windowRules = c.deviceRules = c.autoUpdate = c.wholeNotch = true;
         c.appRuleHint = L"program.exe";
+        c.trackpadDir = tp::available();   // a precision touchpad on Windows 11 22H2+
+        c.trackpadHint = L"Touchpad speed and gestures are in Settings › Bluetooth & devices › Touchpad.";
         return c;
     }
     std::wstring platformName() const override { return L"Windows"; }

@@ -152,6 +152,10 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.shiftHoriz = clampIdx(I(L"scroll", L"shiftHoriz", 1), 3, 1);
     c.hspeed     = clampIdx(I(L"scroll", L"hspeed",     1), 4, 1);
     c.reverseH   = I(L"scroll", L"reverseH",   0);
+    c.tpDir      = clampIdx(I(L"scroll", L"tpDir", 0), 3, 0);
+    c.tpSpeed    = I(L"scroll", L"tpSpeed", 100);
+    if (c.tpSpeed < 25) c.tpSpeed = 25; else if (c.tpSpeed > 300) c.tpSpeed = 300;
+    c.tpMods     = I(L"scroll", L"tpMods", 1) ? 1 : 0;
     // Speed and acceleration became sliders; the old preset index seeds them once.
     c.speedPx    = I(L"scroll", L"speedPx", (int)kStepBySpeed[clampIdx(c.speed, 5, 1)]);
     c.accelAmt   = I(L"scroll", L"accelAmt", (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5));
@@ -301,6 +305,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     auto W = [&](const wchar_t* k, int v) { f.setInt(L"scroll", k, v); };
     W(L"scrollOn", c.scrollOn);     W(L"smoothness", c.smoothness);
     W(L"reverseH", c.reverseH);     W(L"tilt", c.tilt);
+    W(L"tpDir", c.tpDir);           W(L"tpSpeed", c.tpSpeed);     W(L"tpMods", c.tpMods);
     W(L"speedPx", c.speedPx);       W(L"accelAmt", c.accelAmt);   W(L"accelRamp", c.accelRamp);
     W(L"glide", c.glide);           W(L"turbo", c.turbo);         W(L"precise", c.precise);
     W(L"speed",   c.speed);         W(L"accel",      c.accel);
