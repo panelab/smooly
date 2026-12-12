@@ -1284,6 +1284,12 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
         const BtnMap* m = mapAt(mi);
         bool needs = m && (m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD]
                            || m->act[T_REL] || m->drag || m->scroll);
+        // The held half of a chord (Back in "Back + Forward") keeps its click until it is let
+        // go, so a chord doesn't also go back. Left and right always stay native.
+        if (!needs && btn >= 3 && !with)
+            for (const BtnMap& o : g_maps) if (o.with == btn) { needs = true; break; }
+        static const BtnMap kNoActions;
+        if (needs && !m) m = &kNoActions;
         if (needs) {
             // A press already in progress is taken over: its effects end now and its
             // release is swallowed, since its down never reached the app either.
