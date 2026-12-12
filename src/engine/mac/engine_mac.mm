@@ -119,6 +119,12 @@ static int nativeClick(int b) {
     return 6;
 }
 static bool isMouseBtnAction(int a) { return a == 1 || a == kActRawBack || a == kActRawFwd; }
+// Apple's own browsers and file windows ignore the mouse's back / forward buttons and go back
+// with Cmd+[ / Cmd+]: there the buttons' native click is sent as those keys.
+static bool navByKeys(const std::wstring& app) {
+    return app == L"com.apple.Safari" || app == L"com.apple.SafariTechnologyPreview" || app == L"com.apple.finder"
+        || app == L"com.apple.AppStore" || app == L"com.apple.systempreferences";
+}
 
 static int modsOf(CGEventFlags f) {
     int m = 0;
@@ -1259,7 +1265,14 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
             if (pressFire) { pa = m->act[T_CLICK]; pk = m->key[T_CLICK]; pt = m->txt[T_CLICK]; }
         }
     }
-    if (!managed) return ev;
+    if (!managed) {
+        if ((btn == 4 || btn == 5) && navByKeys(frontApp())) {   // Default Back / Forward
+            m_swallowUp |= 1u << btn;
+            fire(btn == 4 ? kActRawBack : kActRawFwd, 0, L"");
+            return NULL;
+        }
+        return ev;
+    }
     if (pressFire) {
         { std::lock_guard<std::mutex> p(m_pm); m_pPressFired = true; }
         if (actIsModifier(pa)) dispatch_async(m_actQ, ^{ holdMod(pa, true); m_modHeldAct = pa; });   // held until release
@@ -1444,8 +1457,8 @@ void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
     case 1: mouseClick(2); return;                                   // Middle click
     case 4: chord(8, mk::LeftBracket); return;                       // Back = Cmd+[
     case 5: chord(8, mk::RightBracket); return;                      // Forward = Cmd+]
-    case kActRawBack: mouseClick(3); return;                         // the back button's own click, replayed
-    case kActRawFwd:  mouseClick(4); return;
+    case kActRawBack: if (navByKeys(frontApp())) chord(8, mk::LeftBracket); else mouseClick(3); return;   // the back button's own click, replayed
+    case kActRawFwd:  if (navByKeys(frontApp())) chord(8, mk::RightBracket); else mouseClick(4); return;
     case ACT_NATIVE_LEFT:  mouseClick(0); return;
     case ACT_NATIVE_RIGHT: mouseClick(1); return;
     case ACT_SHORTCUT: {                                             // packed (mods<<8)|vk, Windows VK and mods
