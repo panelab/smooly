@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=smooly
+GenericName=Mouse settings
+Comment=Smooth scrolling, button remapping and gestures for any mouse
+Exec=smooly
+Icon=com.smooly.Smooly
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+Keywords=mouse;scroll;smooth;buttons;gestures;
+StartupWMClass=smooly

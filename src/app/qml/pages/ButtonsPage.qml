@@ -1,0 +1,224 @@
+import QtQuick
+import QtQuick.Layouts
+import Smooly
+
+Page {
+    id: page
+
+    // ---- the "+" field: buttons are captured only while the pointer is inside it
+    Rectangle {
+        id: capture
+        Layout.fillWidth: true
+        implicitHeight: 128
+        radius: 8
+        color: Theme.card
+        border.color: App.capturing ? Theme.accent : Theme.line
+        border.width: App.capturing ? 2 : 1
+        Accessible.name: "Add a mouse button: move the pointer here and press the button"
+        Image {
+            anchors.centerIn: parent
+            width: 46; height: 46
+            sourceSize: Qt.size(46 * Screen.devicePixelRatio, 46 * Screen.devicePixelRatio)
+            source: Theme.icon("plus", App.capturing ? Theme.accent : Theme.text2)
+        }
+        HoverHandler {
+            id: capHover
+            onHoveredChanged: App.capturing = hovered
+        }
+        Component.onDestruction: App.capturing = false
+    }
+    Caption {
+        Layout.fillWidth: true
+        Layout.topMargin: -6
+        horizontalAlignment: Text.AlignHCenter
+        text: App.engineError !== ""
+              ? "Buttons can be added once smooly can reach your mouse (see General)."
+              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Hold a key or another mouse button at the same time to add a combination."
+    }
+
+    // ---- the table
+    Rectangle {
+        Layout.fillWidth: true
+        visible: App.buttons.buttonCount > 0
+        implicitHeight: table.contentHeight + 2
+        radius: 8
+        color: Theme.card
+        border.color: Theme.line
+        clip: true
+
+        ListView {
+            id: table
+            x: 1; y: 1
+            width: parent.width - 2
+            height: contentHeight
+            interactive: false
+            model: App.buttons
+            delegate: Loader {
+                id: rowLoader
+                required property int index
+                required property int kind
+                required property int map
+                required property int slot
+                required property string title
+                required property var value
+                required property string valueText
+                required property var list
+                required property string detail
+                required property bool needsKey
+                required property bool needsText
+                required property string text
+                width: ListView.view.width
+                sourceComponent: kind === 0 ? headerRow : kind === 1 ? triggerRow : addRow
+            }
+        }
+    }
+
+    RowLayout {
+        Layout.fillWidth: true
+        Btn { text: "Options…"; onClicked: optionsLoader.active = true }
+        Item { Layout.fillWidth: true }
+        Btn {
+            text: "Restore Defaults…"
+            onClicked: confirm.ask("Put back the default buttons (Back = Back, Forward: scroll to zoom, drag to scroll)? Buttons you added are removed.", "Restore", true, function () { App.buttons.restoreDefaults() })
+        }
+    }
+
+    // ---- row kinds (each row reads its own model roles through the Loader)
+    Component {
+        id: headerRow
+        Rectangle {
+            readonly property Item row: parent
+            height: 28
+            color: Theme.header
+            Text {
+                x: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - 60
+                elide: Text.ElideRight
+                text: row.title
+                color: Theme.text
+                font.pixelSize: Theme.small + 0.5
+                font.weight: Font.DemiBold
+            }
+            IconButton {
+                anchors.right: parent.right; anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                icon: "more"; tip: "Button options"
+                onClicked: {
+                    const m = row.map
+                    const o = App.buttons.buttonOptions(m)
+                    const items = ["Rename…", (o.rep ? "✓ " : "") + "Repeat Hold while held", "Hold delay: " + ["Global", "Short", "Normal", "Long", "Very long"][o.holdDly],
+                                   "Double-click speed: " + ["Global", "Fast", "Normal", "Relaxed", "System"][o.dblSpd], "Remove this button"]
+                    choiceMenu.openFor(this, items, -1, function (i) {
+                        if (i === 0) prompt.ask("Name this button", "Shown in the table (empty = the default name).", App.buttons.buttonName(m), function (t) { App.buttons.renameButton(m, t) })
+                        else if (i === 1) App.buttons.setButtonOption(m, "rep", o.rep ? 0 : 1)
+                        else if (i === 2) choiceMenu.openFor(this, ["Global setting", "Short", "Normal", "Long", "Very long"], o.holdDly, function (k) { App.buttons.setButtonOption(m, "holdDly", k) })
+                        else if (i === 3) choiceMenu.openFor(this, ["Global setting", "Fast", "Normal", "Relaxed", "System"], o.dblSpd, function (k) { App.buttons.setButtonOption(m, "dblSpd", k) })
+                        else if (i === 4) App.buttons.removeButton(m)
+                    }.bind(this))
+                }
+            }
+        }
+    }
+
+    Component {
+        id: triggerRow
+        Rectangle {
+            readonly property Item row: parent
+            id: tr
+            height: 34 + (extra.visible ? extra.height + 6 : 0)
+            color: (row.index % 2) ? Theme.card : Theme.cardAlt
+            readonly property var actionNames: row.list === 1 ? scrollNames : row.list === 2 ? dragNames : buttonNames
+            IconButton {
+                x: 10; y: 8
+                visible: row.slot !== 0
+                tip: "Remove " + row.title
+                onClicked: App.buttons.removeTrigger(row.map, row.slot)
+            }
+            Text {
+                x: 36; y: 9
+                width: parent.width * 0.42 - 36
+                elide: Text.ElideRight
+                text: row.title
+                color: Theme.text
+                font.pixelSize: Theme.fontSize
+            }
+            Rectangle { x: parent.width * 0.45; width: 1; height: parent.height; color: Theme.line }
+            PopButton {
+                x: parent.width * 0.45 + 10; y: 4
+                width: parent.width * 0.55 - 20
+                model: tr.actionNames
+                currentIndex: row.value
+                displayText: row.valueText
+                onActivated: function (i) { App.buttons.setValue(row.map, row.slot, i) }
+            }
+            // Shortcut capture or text, under the action: built only for the actions that take one.
+            Loader {
+                id: extra
+                active: row.needsKey || row.needsText
+                visible: active
+                x: parent.width * 0.45 + 10; y: 34
+                width: parent.width * 0.55 - 20
+                height: 26
+                sourceComponent: row.needsKey ? keyEditor : textEditor
+            }
+            Component {
+                id: keyEditor
+                KeyField {
+                    label: row.detail
+                    onCaptured: function (packed) { App.buttons.setKey(row.map, row.slot, packed) }
+                }
+            }
+            Component {
+                id: textEditor
+                Btn {
+                    text: row.text !== "" ? row.text : "Set…"
+                    onClicked: {
+                        const v = row.value
+                        const hint = v === 8 ? "Text to type:" : v === 9 ? "Program, file or URL to open:" : v === 59 ? "Command to run (no window):"
+                                   : "Steps, comma-separated:  ctrl+c, wait 100, alt+tab, ctrl+v, \"text\""
+                        prompt.ask(buttonNames[v], hint, row.text, function (t) { App.buttons.setText(row.map, row.slot, t) })
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: addRow
+        Rectangle {
+            readonly property Item row: parent
+            height: 30
+            color: Theme.card
+            Rectangle { width: parent.width; height: 1; color: Theme.line; anchors.bottom: parent.bottom }
+            Text {
+                id: addText
+                x: 36
+                anchors.verticalCenter: parent.verticalCenter
+                text: "+ Add a trigger"
+                color: Theme.accent
+                font.pixelSize: Theme.small + 0.5
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler {
+                    onTapped: {
+                        const m = row.map
+                        const opts = App.buttons.addableTriggers(m)
+                        if (opts.length === 0) return
+                        choiceMenu.openFor(addText, opts.map(function (o) { return o.title }), -1, function (i) { App.buttons.addTrigger(m, opts[i].slot) })
+                    }
+                }
+            }
+        }
+    }
+
+    readonly property var buttonNames: App.choices("buttonActions")
+    readonly property var scrollNames: App.choices("scrollActions")
+    readonly property var dragNames: App.choices("dragActions")
+
+    Loader {
+        id: optionsLoader
+        active: false
+        sourceComponent: ButtonOptions { onClosed: optionsLoader.active = false }
+        onLoaded: item.open()
+    }
+}

@@ -1,0 +1,188 @@
+// backend.h: the bridge between the QML settings window and the engine + store.
+//
+// QML reads and writes simple settings through `S` (a SettingsMap: one property per Config
+// field, so a binding wakes only when its own field changes) and everything else through
+// `App` (Backend). Writes land in g_cfg / g_maps under g_mutex at once (the engine picks
+// them up on its next event), and are saved to disk coalesced, on a worker thread.
+#pragma once
+#include <QAbstractListModel>
+#include <QObject>
+#include <QQmlPropertyMap>
+#include <QStringList>
+#include <QTimer>
+#include <QVariantMap>
+#include <memory>
+#include "engine.h"
+
+class Backend;
+
+class SettingsMap : public QQmlPropertyMap {
+    Q_OBJECT
+public:
+    explicit SettingsMap(Backend* b);
+    void refresh();                                    // re-read g_cfg; notifies only fields that changed
+    void set(const QString& key, int v) { insert(key, updateValue(key, v)); }   // a write from C++ (tray)
+protected:
+    QVariant updateValue(const QString& key, const QVariant& input) override;
+private:
+    Backend* b_;
+};
+
+// The Buttons table: one header row per registered button, then one row per trigger that
+// does something (Click always), then an "add" row. Value edits emit dataChanged for that
+// row only; adding or removing triggers rebuilds the (tiny) row list.
+class ButtonsModel : public QAbstractListModel {
+    Q_OBJECT
+    Q_PROPERTY(int buttonCount READ buttonCount NOTIFY structureChanged)
+public:
+    enum Roles { KindRole = Qt::UserRole + 1, MapRole, SlotRole, TitleRole, ValueRole, ValueTextRole,
+                 ListRole, DetailRole, NeedsKeyRole, NeedsTextRole, TextRole, FirstRole, LastRole };
+    explicit ButtonsModel(Backend* b);
+    int rowCount(const QModelIndex& = {}) const override { return (int)rows_.size(); }
+    QVariant data(const QModelIndex& idx, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+    int buttonCount() const;
+
+    Q_INVOKABLE QVariantList addableTriggers(int map) const;   // [{slot, title}]
+    Q_INVOKABLE void addTrigger(int map, int slot);
+    Q_INVOKABLE void removeTrigger(int map, int slot);
+    Q_INVOKABLE void setValue(int map, int slot, int value);
+    Q_INVOKABLE void setKey(int map, int slot, int packed);
+    Q_INVOKABLE void setText(int map, int slot, const QString& text);
+    Q_INVOKABLE void removeButton(int map);
+    Q_INVOKABLE void renameButton(int map, const QString& name);
+    Q_INVOKABLE QString buttonName(int map) const;
+    Q_INVOKABLE QVariantMap buttonOptions(int map) const;      // holdDly, dblSpd, rep
+    Q_INVOKABLE void setButtonOption(int map, const QString& key, int value);
+    Q_INVOKABLE void restoreDefaults();
+
+    void rebuild();
+    void addCaptured(int code);                                 // button | mods<<4 | with<<8
+signals:
+    void structureChanged();
+    void message(const QString& text);
+private:
+    struct Row { int kind; int map; int slot; };               // kind 0 header · 1 trigger · 2 add
+    std::vector<Row> rows_;
+    Backend* b_;
+    void applyRows(std::vector<Row> rows, int mapShift);
+    void changedRow(int map, int slot);
+};
+
+class AppsModel : public QAbstractListModel {
+    Q_OBJECT
+public:
+    enum Roles { PatternRole = Qt::UserRole + 1, ModeRole, ModeTextRole, KindRole };
+    explicit AppsModel(Backend* b) : b_(b) {}
+    int rowCount(const QModelIndex& = {}) const override;
+    QVariant data(const QModelIndex& idx, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+    Q_INVOKABLE QStringList modeChoices() const;               // kExclModes, then "Use <profile>", then whole notch
+    Q_INVOKABLE void setMode(int row, int choice);
+    Q_INVOKABLE void remove(int row);
+    Q_INVOKABLE bool add(const QString& pattern, int mode = 0);
+    void reset() { beginResetModel(); endResetModel(); }
+private:
+    Backend* b_;
+    int choiceFor(int mode, int profId) const;
+};
+
+class Backend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString platform READ platform CONSTANT)
+    Q_PROPERTY(QString version READ version CONSTANT)
+    Q_PROPERTY(QVariantMap caps READ caps CONSTANT)
+    Q_PROPERTY(bool isMac READ isMac CONSTANT)
+    Q_PROPERTY(bool dark READ dark NOTIFY darkChanged)
+    Q_PROPERTY(QString engineError READ engineError NOTIFY engineErrorChanged)
+    Q_PROPERTY(QStringList profiles READ profiles NOTIFY profilesChanged)
+    Q_PROPERTY(int editProfile READ editProfile WRITE setEditProfile NOTIFY editProfileChanged)
+    Q_PROPERTY(int activeProfile READ activeProfile NOTIFY profilesChanged)
+    Q_PROPERTY(QString cursorTheme READ cursorTheme WRITE setCursorTheme NOTIFY cursorThemeChanged)
+    Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
+    Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
+    Q_PROPERTY(int lastSeen READ lastSeen NOTIFY seen)
+    Q_PROPERTY(QObject* buttons READ buttons CONSTANT)
+    Q_PROPERTY(QObject* apps READ apps CONSTANT)
+public:
+    explicit Backend(QObject* parent = nullptr);
+    ~Backend() override;
+
+    bool startEngine();
+    void stopEngine();
+    smooly::Engine* engine() const { return engine_.get(); }
+    SettingsMap* settings() const { return settings_; }
+
+    QString platform() const;
+    QString version() const;
+    QVariantMap caps() const { return caps_; }
+    bool isMac() const;
+    bool dark() const;
+    QString engineError() const { return engineError_; }
+    QStringList profiles() const;
+    int editProfile() const;
+    void setEditProfile(int k);
+    int activeProfile() const;
+    QString cursorTheme() const;
+    void setCursorTheme(const QString& t);
+    QString frontApp() const { return frontApp_; }
+    bool capturing() const { return capturing_; }
+    void setCapturing(bool on);
+    int lastSeen() const { return lastSeen_; }
+    QObject* buttons() const { return buttons_; }
+    QObject* apps() const { return apps_; }
+
+    Q_INVOKABLE QStringList choices(const QString& key) const;
+    Q_INVOKABLE QStringList cursorThemes() const;
+    Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
+    Q_INVOKABLE QStringList runningApps() const;
+    Q_INVOKABLE QString status() const;
+    Q_INVOKABLE QString keyLabel(int packed) const;
+    Q_INVOKABLE int packKey(int qtKey, int qtModifiers, quint32 nativeVirtualKey) const;
+    Q_INVOKABLE bool isModifierKey(int qtKey) const;
+    Q_INVOKABLE bool createProfile(const QString& name);
+    Q_INVOKABLE void renameProfile(const QString& name);
+    Q_INVOKABLE void deleteProfile();
+    Q_INVOKABLE void pinProfile(int k);                        // -1 = follow the Apps list
+    Q_INVOKABLE int pinnedProfile() const;
+    Q_INVOKABLE QString exportSettings(const QUrl& file);      // "" = ok, else an error
+    Q_INVOKABLE QString importSettings(const QUrl& file);
+    Q_INVOKABLE void openUrl(const QString& url);
+    Q_INVOKABLE void checkForUpdates();
+    Q_INVOKABLE void setStartup(bool on);
+    Q_INVOKABLE bool retryEngine();
+    Q_INVOKABLE void setWindowInFront(bool front);
+    Q_INVOKABLE void previewPointerSpeed(int v);
+
+    // Called by SettingsMap / models after they changed g_cfg / g_maps.
+    void touched(bool structural = false);
+    void suggestionClicked();
+
+signals:
+    void engineErrorChanged();
+    void profilesChanged();
+    void editProfileChanged();
+    void cursorThemeChanged();
+    void frontAppChanged();
+    void capturingChanged();
+    void seen();
+    void notify(const QString& text);                          // the tray shows it
+    void showSettingsRequested();
+    void masterChanged();
+    void devicesChanged();
+    void darkChanged();
+
+private:
+    std::unique_ptr<smooly::Engine> engine_;
+    SettingsMap* settings_ = nullptr;
+    ButtonsModel* buttons_ = nullptr;
+    AppsModel* apps_ = nullptr;
+    QVariantMap caps_;
+    QString engineError_, frontApp_;
+    bool capturing_ = false;
+    int lastSeen_ = 0;
+    QTimer saveTimer_;
+    std::wstring suggestPattern_; int suggestMode_ = 0;
+    void saveNow();
+    void onEngineSettingsChanged();
+};

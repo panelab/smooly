@@ -1,0 +1,40 @@
+import QtQuick
+import QtQuick.Layouts
+import Smooly
+
+Page {
+    spacing: 10
+    Image {
+        Layout.alignment: Qt.AlignHCenter
+        Layout.topMargin: 4
+        width: 64; height: 64
+        Layout.preferredWidth: 64; Layout.preferredHeight: 64
+        sourceSize: Qt.size(64 * Screen.devicePixelRatio, 64 * Screen.devicePixelRatio)
+        source: "qrc:/qt/qml/Smooly/icons/smooly.svg"
+    }
+    Label2 { Layout.alignment: Qt.AlignHCenter; text: "smooly"; font.pixelSize: 20; font.weight: Font.DemiBold }
+    Caption { Layout.alignment: Qt.AlignHCenter; text: "Version " + App.version + " for " + App.platform }
+    Caption { Layout.alignment: Qt.AlignHCenter; text: "Made by Nischal Dahal. Free and open source." }
+    Divider { Layout.topMargin: 8 }
+
+    GridLayout {
+        Layout.alignment: Qt.AlignHCenter
+        Layout.topMargin: 6
+        columns: 2
+        columnSpacing: 60
+        rowSpacing: 14
+        LinkItem { icon: "bug"; text: "Report a problem"; onClicked: App.openUrl("https://github.com/panelab/smooly/issues/new") }
+        LinkItem { icon: "github"; text: "Source on GitHub"; onClicked: App.openUrl("https://github.com/panelab/smooly") }
+        LinkItem { icon: "globe"; text: "Website"; onClicked: App.openUrl("https://nischal-dahal.com.np") }
+        LinkItem { icon: "mail"; text: "Send an email"; onClicked: App.openUrl("mailto:nischaldahal01395@gmail.com") }
+        LinkItem { icon: "refresh"; text: "Check for updates"; visible: App.caps.autoUpdate; onClicked: App.checkForUpdates() }
+        LinkItem { icon: "refresh"; text: "Releases"; visible: !App.caps.autoUpdate; onClicked: App.openUrl("https://github.com/panelab/smooly/releases") }
+        LinkItem { icon: "heart"; text: "Support smooly"; onClicked: App.openUrl("https://nischal-dahal.com.np/donate") }
+    }
+    Divider { Layout.topMargin: 8 }
+    Caption {
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignHCenter
+        text: "Scroll physics after Mac Mouse Fix by Noah Nuebling. Icons and cursor art credited in cursors/ATTRIBUTION.txt."
+    }
+}

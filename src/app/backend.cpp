@@ -1,0 +1,317 @@
+#include "backend.h"
+#include "keys.h"
+#include "store.h"
+#include <QDesktopServices>
+#include <QGuiApplication>
+#include <QPalette>
+#include <QStyleHints>
+#include <QMetaObject>
+#include <QThreadPool>
+#include <QUrl>
+
+static QString W(const std::wstring& s) { return QString::fromStdWString(s); }
+static std::wstring WS(const QString& s) { return s.toStdWString(); }
+template <size_t N> static QStringList list(const wchar_t* const (&a)[N]) {
+    QStringList l; for (auto* s : a) l << QString::fromWCharArray(s); return l;
+}
+
+// ---- the simple settings, by name ---------------------------------------------------
+struct Field { const char* name; int Config::* m; int lo, hi; };
+static const Field kFields[] = {
+    { "enabled", &Config::enabled, 0, 1 },        { "scrollOn", &Config::scrollOn, 0, 1 },
+    { "smoothness", &Config::smoothness, 0, 5 },  { "speedPx", &Config::speedPx, 30, 600 },
+    { "glide", &Config::glide, 40, 250 },         { "accelAmt", &Config::accelAmt, 0, 40 },
+    { "accelRamp", &Config::accelRamp, 2, 12 },   { "turbo", &Config::turbo, 15, 80 },
+    { "precise", &Config::precise, 10, 80 },      { "reverse", &Config::reverse, 0, 1 },
+    { "reverseH", &Config::reverseH, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
+    { "horizontal", &Config::horizontal, 0, 1 },  { "shiftHoriz", &Config::shiftHoriz, 0, 2 },
+    { "hspeed", &Config::hspeed, 0, 3 },          { "modCtrl", &Config::modCtrl, 0, kNumModActions - 1 },
+    { "modAlt", &Config::modAlt, 0, kNumModActions - 1 }, { "gestures", &Config::gestures, 0, 1 },
+    { "shake", &Config::shake, 0, 1 },            { "shakeSens", &Config::shakeSens, 0, 2 },
+    { "shakeSize", &Config::shakeSize, 0, 2 },    { "startup", &Config::startup, 0, 1 },
+    { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
+    { "pointerSpeed", &Config::pointerSpeed, 0, 20 }, { "noAccel", &Config::noAccel, 0, 1 },
+    { "holdDelay", &Config::holdDelay, 0, 3 },    { "dblSpeed", &Config::dblSpeed, 0, 3 },
+    { "dragZone", &Config::dragZone, 0, 3 },      { "invertDrag", &Config::invertDrag, 0, 1 },
+    { "reverseCS", &Config::reverseCS, 0, 1 },    { "autoSpeed", &Config::autoSpeed, 0, 2 },
+    { "deskDist", &Config::deskDist, 0, 2 },      { "debounce", &Config::debounce, 0, 2 },
+    { "autoClickHz", &Config::autoClickHz, 0, 3 },{ "trail", &Config::trail, 0, 1 },
+    { "holdPulse", &Config::holdPulse, 0, 1 },    { "altDrag", &Config::altDrag, 0, 2 },
+    { "onlyListed", &Config::onlyListed, 0, 1 },  { "stopRev", &Config::stopRev, 0, 1 },
+    { "stopMove", &Config::stopMove, 0, 1 },      { "curve", &Config::curve, 0, 1 },
+    { "curveSens", &Config::curveSens, 2, 30 },   { "curveAccel", &Config::curveAccel, 0, 50 },
+    { "curveCap", &Config::curveCap, 10, 60 },    { "curveOffset", &Config::curveOffset, 0, 10 },
+    { "logi", &Config::logi, 0, 1 },              { "smartShift", &Config::smartShift, 0, 5 },
+};
+static const Field* fieldByName(const QString& k) {
+    for (auto& f : kFields) if (k == QLatin1String(f.name)) return &f;
+    return nullptr;
+}
+
+SettingsMap::SettingsMap(Backend* b) : QQmlPropertyMap(this, b), b_(b) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    for (auto& f : kFields) insert(QString::fromLatin1(f.name), g_cfg.*(f.m));
+}
+
+void SettingsMap::refresh() {
+    std::vector<std::pair<QString, int>> now;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (auto& f : kFields) now.push_back({ QString::fromLatin1(f.name), g_cfg.*(f.m) });
+    }
+    for (auto& kv : now) if (value(kv.first).toInt() != kv.second) insert(kv.first, kv.second);   // only what changed
+}
+
+QVariant SettingsMap::updateValue(const QString& key, const QVariant& input) {
+    const Field* f = fieldByName(key);
+    if (!f) return value(key);
+    int v = input.toInt();
+    if (input.typeId() == QMetaType::Bool) v = input.toBool() ? 1 : 0;
+    if (v < f->lo) v = f->lo; if (v > f->hi) v = f->hi;
+    { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.*(f->m) = v; }
+    auto* e = b_->engine();
+    if (key == QLatin1String("enabled")) { if (e) e->setMaster(v != 0); emit b_->masterChanged(); }
+    else if (key == QLatin1String("startup")) { if (e) e->setStartup(v != 0); }
+    if (key == QLatin1String("onlyListed")) g_exclGen.fetch_add(1);
+    b_->touched();
+    return v;
+}
+
+// ---- Backend --------------------------------------------------------------------------
+Backend::Backend(QObject* parent) : QObject(parent) {
+    engine_ = smooly::createEngine();
+    settings_ = new SettingsMap(this);
+    buttons_ = new ButtonsModel(this);
+    apps_ = new AppsModel(this);
+    auto c = engine_->caps();
+    caps_ = {
+        { "pointerSpeed", c.pointerSpeed }, { "pointerCurve", c.pointerCurve }, { "cursorThemes", c.cursorThemes },
+        { "shake", c.shake }, { "logitech", c.logitech }, { "touchRotate", c.touchRotate },
+        { "windowRules", c.windowRules }, { "deviceRules", c.deviceRules }, { "autoUpdate", c.autoUpdate },
+        { "wholeNotch", c.wholeNotch }, { "appRuleHint", W(c.appRuleHint) },
+    };
+    // Edits coalesce: a slider drag writes g_cfg every step (the engine sees it live), but
+    // the file is written once, 400 ms after the last change, off the GUI thread.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &Backend::darkChanged);
+#endif
+    saveTimer_.setSingleShot(true);
+    saveTimer_.setInterval(400);
+    connect(&saveTimer_, &QTimer::timeout, this, &Backend::saveNow);
+}
+
+Backend::~Backend() {
+    if (saveTimer_.isActive()) { saveTimer_.stop(); saveNow(); }
+    QThreadPool::globalInstance()->waitForDone();
+    stopEngine();
+}
+
+bool Backend::startEngine() {
+    smooly::EngineEvents ev;
+    // Every callback may come from an engine thread: hop to the GUI thread first.
+    auto post = [this](std::function<void()> fn) { QMetaObject::invokeMethod(this, std::move(fn), Qt::QueuedConnection); };
+    ev.notify = [this, post](const std::wstring& t) { QString s = W(t); post([this, s] { emit notify(s); }); };
+    ev.suggest = [this, post](const std::wstring& t, const std::wstring& pat, int mode) {
+        QString s = W(t);
+        post([this, s, pat, mode] { suggestPattern_ = pat; suggestMode_ = mode; emit notify(s); });
+    };
+    ev.captured = [this, post](int code) { post([this, code] { buttons_->addCaptured(code); }); };
+    ev.seen = [this, post] { post([this] { lastSeen_++; emit seen(); }); };
+    ev.frontApp = [this, post](const std::wstring& a) {
+        QString s = W(a);
+        post([this, s] { if (s != frontApp_) { frontApp_ = s; emit frontAppChanged(); } });
+    };
+    ev.settingsChangedByEngine = [this, post] { post([this] { onEngineSettingsChanged(); }); };
+    ev.profileChanged = [this, post] { post([this] { onEngineSettingsChanged(); }); };
+    ev.showSettings = [this, post] { post([this] { emit showSettingsRequested(); }); };
+    ev.devicesChanged = [this, post] { post([this] { emit devicesChanged(); }); };
+
+    std::wstring err;
+    bool ok = engine_->start(ev, &err);
+    QString e = ok ? QString() : W(err);
+    if (e != engineError_) { engineError_ = e; emit engineErrorChanged(); }
+    if (ok) {
+        bool st = engine_->isStartupOn();
+        { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.startup = st ? 1 : 0; }
+        settings_->refresh();
+    }
+    return ok;
+}
+void Backend::stopEngine() { if (engine_) engine_->stop(); }
+bool Backend::retryEngine() { engine_->stop(); return startEngine(); }
+
+void Backend::onEngineSettingsChanged() {
+    settings_->refresh();
+    buttons_->rebuild();
+    apps_->reset();
+    emit profilesChanged();
+    emit cursorThemeChanged();
+    emit masterChanged();
+}
+
+void Backend::touched(bool structural) {
+    if (structural) apps_->reset();
+    saveTimer_.start();
+}
+
+void Backend::saveNow() {
+    PendingSave ps;
+    { std::lock_guard<std::mutex> lk(g_mutex); ps = BuildSave(); }
+    QThreadPool::globalInstance()->start([ps] { WriteSave(ps); });
+    if (engine_) engine_->settingsChanged();
+}
+
+QString Backend::platform() const { return W(engine_->platformName()); }
+QString Backend::version() const { return QStringLiteral(SMOOLY_VERSION); }
+bool Backend::dark() const {
+    const QByteArray force = qgetenv("SMOOLY_THEME");          // "dark" / "light": screenshots and tests
+    if (force == "dark") return true;
+    if (force == "light") return false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    auto cs = QGuiApplication::styleHints()->colorScheme();
+    if (cs != Qt::ColorScheme::Unknown) return cs == Qt::ColorScheme::Dark;
+#endif
+    return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
+}
+bool Backend::isMac() const {
+#ifdef Q_OS_MACOS
+    return true;
+#else
+    return false;
+#endif
+}
+
+QStringList Backend::choices(const QString& key) const {
+    static const wchar_t* const kSmooth[6] = { L"Off", L"Low", L"Medium", L"High", L"Very High", L"Buttery" };
+    if (key == "smoothness") return list(kSmooth);
+    if (key == "tilt") return list(kTiltActions);
+    if (key == "shiftHoriz") return list(kShiftModes);
+    if (key == "hspeed") return list(kHSpeedNames);
+    if (key == "modCtrl" || key == "modAlt") return list(kModActions);
+    if (key == "shakeSens") return list(kShakeSensNames);
+    if (key == "shakeSize") return list(kShakeSizeNames);
+    if (key == "size") return list(kSizeNames);
+    if (key == "holdDelay") return list(kHoldDelayNames);
+    if (key == "dblSpeed") {
+        QStringList l = list(kDblClickNames);
+        if (platform() != QLatin1String("Windows")) l[3] = QStringLiteral("System setting");
+        return l;
+    }
+    if (key == "dragZone") return list(kDragZoneNames);
+    if (key == "autoSpeed") return list(kAutoSpeedNames);
+    if (key == "deskDist") return list(kDeskDistNames);
+    if (key == "debounce") return list(kDebounceNames);
+    if (key == "autoClickHz") return list(kAutoClickNames);
+    if (key == "altDrag") return list(kAltDragNames);
+    if (key == "smartShift") return list(kSmartShiftNames);
+    if (key == "buttonActions") {
+        QStringList l; for (int i = 0; i < kNumButtonActions; i++) l << QString::fromWCharArray(kButtonActions[i]);
+        if (isMac()) { l[39] = QStringLiteral("Close window"); l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("Spotlight"); l[20] = QStringLiteral("Mission Control"); l[13] = QStringLiteral("Hold Command"); }
+        else if (platform() == "Linux") { l[32] = QStringLiteral("Lock screen"); l[45] = QStringLiteral("App launcher"); l[20] = QStringLiteral("Overview"); l[13] = QStringLiteral("Hold Super"); }
+        return l;
+    }
+    if (key == "scrollActions") return list(kScrollActions);
+    if (key == "dragActions") return list(kDragActions);
+    return {};
+}
+
+QStringList Backend::cursorThemes() const {
+    QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t); return l;
+}
+QString Backend::cursorTheme() const { std::lock_guard<std::mutex> lk(g_mutex); return W(g_cfg.theme); }
+void Backend::setCursorTheme(const QString& t) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (g_cfg.theme == WS(t)) return; g_cfg.theme = WS(t); }
+    emit cursorThemeChanged();
+    touched();
+}
+
+QVariantList Backend::mice() const {
+    QVariantList l;
+    for (auto& m : engine_->mice()) l << QVariantMap{ { "name", W(m.name) }, { "id", W(m.id) }, { "grabbed", m.grabbed } };
+    return l;
+}
+QStringList Backend::runningApps() const { QStringList l; for (auto& a : engine_->runningApps()) l << W(a); return l; }
+QString Backend::status() const { return W(engine_->status()); }
+QString Backend::keyLabel(int packed) const { return keys::label(packed, isMac()); }
+int Backend::packKey(int k, int m, quint32 nv) const { return keys::packFromQt(k, m, nv); }
+bool Backend::isModifierKey(int k) const { return keys::isModifierOnly(k); }
+
+// ---- profiles -------------------------------------------------------------------------
+QStringList Backend::profiles() const {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    QStringList l; for (auto& p : g_profiles) l << W(p.name); return l;
+}
+int Backend::editProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_rules.edit; }
+int Backend::activeProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_activeProf; }
+void Backend::setEditProfile(int k) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (k < 0 || k >= (int)g_profiles.size() || k == g_rules.edit) return;
+        g_rules.edit = k;
+    }
+    if (saveTimer_.isActive()) { saveTimer_.stop(); saveNow(); }   // finish edits to the old one first
+    engine_->applyProfileRules();
+    onEngineSettingsChanged();
+    emit editProfileChanged();
+}
+void Backend::setWindowInFront(bool front) {
+    { std::lock_guard<std::mutex> lk(g_mutex); if (g_rules.uiFront == front) return; g_rules.uiFront = front; }
+    engine_->applyProfileRules();
+}
+bool Backend::createProfile(const QString& name) {
+    if (saveTimer_.isActive()) { saveTimer_.stop(); saveNow(); }
+    int k;
+    { std::lock_guard<std::mutex> lk(g_mutex); k = CreateProfile(WS(name.trimmed().left(60))); }
+    if (k < 0) return false;
+    emit profilesChanged();
+    setEditProfile(k);
+    return true;
+}
+void Backend::renameProfile(const QString& name) {
+    { std::lock_guard<std::mutex> lk(g_mutex); RenameProfile(g_rules.edit, WS(name.trimmed().left(60))); }
+    emit profilesChanged();
+}
+void Backend::deleteProfile() {
+    { std::lock_guard<std::mutex> lk(g_mutex); DeleteProfile(g_rules.edit); }
+    engine_->applyProfileRules();
+    onEngineSettingsChanged();
+    emit editProfileChanged();
+}
+void Backend::pinProfile(int k) {
+    { std::lock_guard<std::mutex> lk(g_mutex); g_rules.pin = (k >= 0 && k < (int)g_profiles.size()) ? k : -1; }
+    engine_->applyProfileRules();
+    onEngineSettingsChanged();
+}
+int Backend::pinnedProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_rules.pin; }
+
+// ---- misc -----------------------------------------------------------------------------
+QString Backend::exportSettings(const QUrl& file) {
+    if (saveTimer_.isActive()) saveTimer_.stop();
+    bool ok;
+    { std::lock_guard<std::mutex> lk(g_mutex); ok = ExportSettings(WS(file.toLocalFile())); }
+    return ok ? QString() : QStringLiteral("Couldn't write the backup file.");
+}
+QString Backend::importSettings(const QUrl& file) {
+    std::wstring err; bool ok;
+    { std::lock_guard<std::mutex> lk(g_mutex); ok = ImportSettings(WS(file.toLocalFile()), &err); }
+    if (!ok) return W(err);
+    engine_->reloadAll();
+    onEngineSettingsChanged();
+    emit editProfileChanged();
+    return QString();
+}
+void Backend::openUrl(const QString& url) { QDesktopServices::openUrl(QUrl(url)); }
+void Backend::checkForUpdates() { engine_->checkForUpdates(false); }
+void Backend::setStartup(bool on) { settings_->setProperty("startup", on); engine_->setStartup(on); }
+void Backend::previewPointerSpeed(int v) { engine_->previewPointerSpeed(v); }
+void Backend::setCapturing(bool on) {
+    if (on == capturing_) return;
+    capturing_ = on;
+    engine_->setCapture(on);
+    emit capturingChanged();
+}
+void Backend::suggestionClicked() {
+    if (suggestPattern_.empty()) return;
+    apps_->add(W(suggestPattern_), suggestMode_);
+    suggestPattern_.clear();
+}
