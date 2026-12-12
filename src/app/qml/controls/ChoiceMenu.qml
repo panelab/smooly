@@ -1,5 +1,6 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic
+import QtQuick.Templates as T
 import Smooly
 
 // The one pop-up list every PopButton in the window shares. It opens over its button with
@@ -11,7 +12,7 @@ import Smooly
 // mouse press that opened it, which breaks the native press-drag-release gesture.
 FocusScope {
     id: root
-    parent: Overlay.overlay
+    parent: T.Overlay.overlay
     visible: false
     z: 1000
     readonly property bool opened: visible && !fade.running

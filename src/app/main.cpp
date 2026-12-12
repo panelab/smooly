@@ -163,7 +163,19 @@ private:
             QTimer::singleShot(300, this, [this, dir, page] {
                 win_->grabWindow().save(dir + QStringLiteral("/menu.png"));
                 QMetaObject::invokeMethod(win_, "shotMenuClose");
-                QTimer::singleShot(500, this, [this, dir, page] { shot(dir, page + 1); });   // past the close fade
+                // Then a notice: shown (toast.png), and gone by itself with the pointer left
+                // wherever it is (toast-gone.png must equal the page without it).
+                QTimer::singleShot(500, this, [this, dir, page] {   // past the close fade
+                    win_->grabWindow().save(dir + QStringLiteral("/toast-before.png"));
+                    qobject_cast<ButtonsModel*>(b_->buttons())->addCaptured(1);   // "Primary button can't be used"
+                    QTimer::singleShot(450, this, [this, dir, page] {
+                        win_->grabWindow().save(dir + QStringLiteral("/toast.png"));
+                        QTimer::singleShot(5400, this, [this, dir, page] {
+                            win_->grabWindow().save(dir + QStringLiteral("/toast-gone.png"));
+                            shot(dir, page + 1);
+                        });
+                    });
+                });
             });
             return;
         }

@@ -1,5 +1,6 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic
+import QtQuick.Templates as T
 import QtQuick.Layouts
 import Smooly
 
@@ -8,12 +9,12 @@ Popup {
     id: root
     modal: true
     focus: true
-    parent: Overlay.overlay
+    parent: T.Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(parent.width - 40, 460)
     height: Math.min(parent.height - 40, col.implicitHeight + 36)
     padding: 18
-    Overlay.modal: Rectangle { color: Theme.dark ? "#80000000" : "#40000000" }
+    T.Overlay.modal: Rectangle { color: Theme.dark ? "#80000000" : "#40000000" }
     background: Rectangle { color: Theme.card; radius: 10; border.color: Theme.line }
 
     contentItem: Flickable {

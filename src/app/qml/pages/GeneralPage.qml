@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Dialogs
 import QtQuick.Layouts
 import Smooly
 
@@ -98,8 +97,8 @@ Page {
     SectionTitle { text: "Backup" }
     RowLayout {
         spacing: 8
-        Btn { text: "Back up settings…"; onClicked: { fileDlg.saving = true; fileDlg.open() } }
-        Btn { text: "Restore…"; onClicked: { fileDlg.saving = false; fileDlg.open() } }
+        Btn { text: "Back up settings…"; onClicked: backup(true) }
+        Btn { text: "Restore…"; onClicked: backup(false) }
     }
     Caption { Layout.fillWidth: true; text: "The backup is smooly's own config.ini, so it stays readable. Restoring replaces every setting." }
 
@@ -114,16 +113,10 @@ Page {
         function onEngineErrorChanged() { statusText.text = App.status() }
     }
 
-    FileDialog {
-        id: fileDlg
-        property bool saving: true
-        fileMode: saving ? FileDialog.SaveFile : FileDialog.OpenFile
-        nameFilters: ["smooly settings (*.ini)", "All files (*)"]
-        defaultSuffix: "ini"
-        currentFile: saving ? "file:smooly-settings.ini" : ""
-        onAccepted: {
-            const err = saving ? App.exportSettings(selectedFile) : App.importSettings(selectedFile)
-            toast.show(err !== "" ? err : saving ? "Settings backed up." : "Settings restored.")
-        }
+    function backup(saving) {
+        const f = App.pickSettingsFile(saving)
+        if (f.toString() === "") return
+        const err = saving ? App.exportSettings(f) : App.importSettings(f)
+        toast.show(err !== "" ? err : saving ? "Settings backed up." : "Settings restored.")
     }
 }

@@ -1,11 +1,12 @@
 import QtQuick
 import Smooly
 
-// A notice card that drops in near the top of the window. Messages read
-// "kind|title\nexplanation": kind is ok (green tick), info (blue i) or warn (amber !), the
-// title may bold a part with <b>, the explanation is optional. It stays long enough to read
-// (longer text stays longer), holds while the pointer is over it, and a click dismisses it.
-// A new message replaces the one showing.
+// A small notice that rises from the bottom edge of the window, clear of what the pointer is
+// working on (the capture field, the tables). Messages read "kind|title\nexplanation": kind
+// is ok (green tick), info (blue i) or warn (amber !), the title may bold a part with <b>,
+// the explanation is optional. It always leaves by itself after long enough to read (longer
+// text stays longer), wherever the pointer is; a click dismisses it sooner. A new message
+// replaces the one showing.
 Item {
     id: root
     property string kind: "info"
@@ -18,7 +19,7 @@ Item {
         title.text = nl < 0 ? t : t.slice(0, nl)
         sub.text = nl < 0 ? "" : t.slice(nl + 1)
         const chars = title.text.replace(/<[^>]*>/g, "").length + sub.text.length
-        hideTimer.interval = Math.max(2600, Math.min(6500, 1800 + chars * 45))
+        hideTimer.interval = Math.max(2200, Math.min(5000, 1400 + chars * 40))
         leave.stop()
         if (!shown) { enter.restart() } else { pulse.restart() }
         shown = true
@@ -29,10 +30,11 @@ Item {
     property bool shown: false
     readonly property color tint: kind === "ok" ? Theme.success : kind === "warn" ? Theme.caution : Theme.accent
 
+    property real lift: 0      // the entrance slides this to 0
     anchors.horizontalCenter: parent.horizontalCenter
-    y: 92
-    width: Math.min(parent.width - 48, 460, Math.max(260, 32 + 26 + 12 + Math.max(mTitle.implicitWidth, sub.visible ? mSub.implicitWidth : 0)))
-    height: row.implicitHeight + 24
+    y: parent.height - height - 18 + lift
+    width: Math.min(parent.width - 48, 420, 24 + 20 + 10 + Math.max(mTitle.implicitWidth, sub.visible ? mSub.implicitWidth : 0) + 2)
+    height: row.implicitHeight + 16
     opacity: 0
     scale: 0.96
     visible: opacity > 0
@@ -45,7 +47,7 @@ Item {
         id: enter
         NumberAnimation { target: root; property: "opacity"; from: 0; to: 1; duration: 160; easing.type: Easing.OutCubic }
         NumberAnimation { target: root; property: "scale"; from: 0.94; to: 1; duration: 240; easing.type: Easing.OutBack; easing.overshoot: 1.6 }
-        NumberAnimation { target: root; property: "y"; from: 80; to: 92; duration: 240; easing.type: Easing.OutCubic }
+        NumberAnimation { target: root; property: "lift"; from: 12; to: 0; duration: 240; easing.type: Easing.OutCubic }
     }
     SequentialAnimation {
         id: pulse
@@ -59,11 +61,11 @@ Item {
     }
 
     // Soft layered shadow, then the card, with a hairline in the kind's colour on top.
-    Rectangle { anchors.fill: parent; anchors.margins: -6; anchors.topMargin: -2; radius: 20; color: Theme.shadow; opacity: Theme.dark ? 0.22 : 0.05 }
-    Rectangle { anchors.fill: parent; anchors.margins: -3; anchors.topMargin: 0; radius: 17; color: Theme.shadow; opacity: Theme.dark ? 0.30 : 0.07 }
-    Rectangle { anchors.fill: parent; anchors.margins: -1; radius: 15; color: Theme.shadow; opacity: Theme.dark ? 0.40 : 0.08 }
+    Rectangle { anchors.fill: parent; anchors.margins: -4; anchors.topMargin: -1; radius: 14; color: Theme.shadow; opacity: Theme.dark ? 0.22 : 0.05 }
+    Rectangle { anchors.fill: parent; anchors.margins: -2; anchors.topMargin: 0; radius: 12; color: Theme.shadow; opacity: Theme.dark ? 0.30 : 0.07 }
+    Rectangle { anchors.fill: parent; anchors.margins: -1; radius: 11; color: Theme.shadow; opacity: Theme.dark ? 0.40 : 0.08 }
     Rectangle {
-        anchors.fill: parent; radius: 14
+        anchors.fill: parent; radius: 10
         color: Theme.menu
         border.color: Theme.menuLine; border.width: 1
     }
@@ -71,32 +73,32 @@ Item {
     Row {
         id: row
         anchors.verticalCenter: parent.verticalCenter
-        x: 16
-        width: parent.width - 32
-        spacing: 12
+        x: 12
+        width: parent.width - 24
+        spacing: 10
         Rectangle {               // the badge: what kind of notice this is, at a glance
             id: badge
-            width: 26; height: 26; radius: 13
+            width: 20; height: 20; radius: 10
             anchors.verticalCenter: parent.verticalCenter
             color: root.tint
             Image {
                 anchors.centerIn: parent
-                width: 14; height: 14
-                sourceSize: Qt.size(14 * Screen.devicePixelRatio, 14 * Screen.devicePixelRatio)
+                width: 12; height: 12
+                sourceSize: Qt.size(12 * Screen.devicePixelRatio, 12 * Screen.devicePixelRatio)
                 source: Theme.icon(root.kind === "ok" ? "check" : root.kind === "warn" ? "warn" : "infoi", "#ffffff")
             }
         }
         Column {
             width: row.width - badge.width - row.spacing
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 2
+            spacing: 1
             Text {
                 id: title
                 width: parent.width
                 textFormat: Text.StyledText
                 wrapMode: Text.Wrap
                 color: Theme.text
-                font.pixelSize: Theme.title
+                font.pixelSize: Theme.fontSize
             }
             Text {
                 id: sub
@@ -111,9 +113,8 @@ Item {
     }
 
     // Unwrapped copies, only measured: the card fits short notices and wraps long ones.
-    Text { id: mTitle; visible: false; text: title.text; textFormat: Text.StyledText; font.pixelSize: Theme.title }
+    Text { id: mTitle; visible: false; text: title.text; textFormat: Text.StyledText; font.pixelSize: Theme.fontSize }
     Text { id: mSub; visible: false; text: sub.text; font.pixelSize: Theme.small }
-    HoverHandler { id: hov; onHoveredChanged: if (hovered) hideTimer.stop(); else if (root.shown) hideTimer.restart() }
     TapHandler { onTapped: root.hide() }
     // Runs only while a notice is showing; stops itself.
     Timer { id: hideTimer; onTriggered: root.hide() }
