@@ -137,8 +137,21 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Bundle
         run: |
-          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml
+          scripts/mac_bundle.sh build/src/app/smooly.app
           ditto -c -k --keepParent build/src/app/smooly.app smooly-macos-dev.zip
+          ls -l smooly-macos-dev.zip
+      - name: The trimmed bundle still opens every page
+        run: |
+          # Nothing but the bundle's own Qt may be found: a library the trim removed would
+          # otherwise be picked up from the Qt this job built against.
+          unset QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH DYLD_FRAMEWORK_PATH DYLD_LIBRARY_PATH
+          mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.away"
+          export SMOOLY_HOME=$RUNNER_TEMP/smooly-home SMOOLY_SHOT_DIR=$RUNNER_TEMP/mac-shots
+          perl -e 'alarm 120; exec @ARGV' build/src/app/smooly.app/Contents/MacOS/smooly 2>&1 | tee mac-ui.log
+          mv "$QT_ROOT_DIR.away" "$QT_ROOT_DIR"
+          ls $RUNNER_TEMP/mac-shots
+          test -f $RUNNER_TEMP/mac-shots/page-4.png
+          ! grep -E "is not installed|module .* not found|Cannot load library|failed to load" mac-ui.log
       - uses: actions/upload-artifact@v4
         with:
           name: smooly-macos-dev

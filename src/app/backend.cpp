@@ -5,6 +5,9 @@
 #include "keys.h"
 #include "store.h"
 #include <QDesktopServices>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QStandardPaths>
 #include <QGuiApplication>
 #include <QPalette>
 #include <QStyleHints>
@@ -348,6 +351,17 @@ void Backend::pinProfile(int k) {
 int Backend::pinnedProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_rules.pin; }
 
 // ---- misc -----------------------------------------------------------------------------
+// The platform's file panel through QFileDialog (Widgets is already here for the tray), so
+// the app ships no QML dialog module: that one pulled in seven more libraries for two buttons.
+QUrl Backend::pickSettingsFile(bool saving) {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QString filter = QStringLiteral("smooly settings (*.ini);;All files (*)");
+    QString f = saving ? QFileDialog::getSaveFileName(nullptr, QStringLiteral("Back up settings"), dir + QStringLiteral("/smooly-settings.ini"), filter)
+                       : QFileDialog::getOpenFileName(nullptr, QStringLiteral("Restore settings"), dir, filter);
+    if (f.isEmpty()) return {};
+    if (saving && QFileInfo(f).suffix().isEmpty()) f += QStringLiteral(".ini");
+    return QUrl::fromLocalFile(f);
+}
 QString Backend::exportSettings(const QUrl& file) {
     if (saveTimer_.isActive()) saveTimer_.stop();
     bool ok;

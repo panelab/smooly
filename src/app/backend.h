@@ -5,6 +5,7 @@
 // `App` (Backend). Writes land in g_cfg / g_maps under g_mutex at once (the engine picks
 // them up on its next event), and are saved to disk coalesced, on a worker thread.
 #pragma once
+#include <QUrl>
 #include <QAbstractListModel>
 #include <QObject>
 #include <QQmlPropertyMap>
@@ -162,6 +163,8 @@ public:
     Q_INVOKABLE int pinnedProfile() const;
     Q_INVOKABLE QString exportSettings(const QUrl& file);      // "" = ok, else an error
     Q_INVOKABLE QString importSettings(const QUrl& file);
+    // The system's own save / open panel for a settings backup; an empty URL = cancelled.
+    Q_INVOKABLE QUrl pickSettingsFile(bool saving);
     Q_INVOKABLE void openUrl(const QString& url);
     Q_INVOKABLE void checkForUpdates();
     Q_INVOKABLE void setStartup(bool on);

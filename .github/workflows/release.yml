@@ -164,10 +164,8 @@ jobs:
           [ "$got" = "${{ steps.ver.outputs.version }}" ] || { echo "::error::project VERSION is $got but the tag is ${{ steps.ver.outputs.version }}"; exit 1; }
       - name: Disk image
         run: |
-          macdeployqt build/src/app/smooly.app -qmldir=src/app/qml
-          # macdeployqt may rewrite libraries: sign the whole bundle again (ad-hoc), Sparkle inside it too.
-          codesign --force --deep --sign - build/src/app/smooly.app
-          codesign --verify --deep --strict build/src/app/smooly.app
+          # Qt copied in, what smooly never loads dropped, the whole bundle signed again (ad-hoc).
+          scripts/mac_bundle.sh build/src/app/smooly.app
           mkdir -p dmg && cp -R build/src/app/smooly.app dmg/ && ln -s /Applications dmg/Applications   # drag to install
           hdiutil create -volname smooly -srcfolder dmg -ov -format UDZO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
       - name: Update feed (Sparkle appcast)

@@ -1,5 +1,6 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic
+import QtQuick.Templates as T
 import QtQuick.Layouts
 import Smooly
 
@@ -20,7 +21,7 @@ Popup {
         root.message = message; root.okText = okText; root.destructive = destructive; root.onYes = cb
         open()
     }
-    Overlay.modal: Rectangle { color: Theme.dark ? "#80000000" : "#40000000" }
+    T.Overlay.modal: Rectangle { color: Theme.dark ? "#80000000" : "#40000000" }
     background: Rectangle { color: Theme.card; radius: 10; border.color: Theme.line }
     contentItem: ColumnLayout {
         spacing: 14
