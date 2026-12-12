@@ -17,6 +17,7 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QDir>
 #include <QElapsedTimer>
@@ -311,6 +312,13 @@ int main(int argc, char* argv[]) {
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication app(argc, argv);
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg")));
+#if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // A forced theme (SMOOLY_THEME) also sets the window's appearance, so the title bar
+    // and traffic lights match the app instead of the system.
+    const QByteArray theme = qgetenv("SMOOLY_THEME");
+    if (theme == "dark" || theme == "light")
+        QGuiApplication::styleHints()->setColorScheme(theme == "dark" ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+#endif
 
     QCommandLineParser p;
     p.addHelpOption(); p.addVersionOption();
