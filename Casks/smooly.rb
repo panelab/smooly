@@ -13,13 +13,13 @@ cask "smooly" do
   end
 
   auto_updates true
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "smooly.app"
 
   # The app isn't notarized yet: without this, macOS refuses to open a download from brew.
-  postflight do
-    system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/smooly.app"]
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/smooly.app"], must_succeed: false
   end
 
   uninstall quit:      "com.smooly.app",
