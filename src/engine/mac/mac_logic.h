@@ -5,6 +5,7 @@
 //              gesture scroll phase to stamp on the synthetic continuous scroll event
 //   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
 //   pickMap    which BtnMap a press belongs to
+//   HoverCache when to ask again which window the pointer is over; rulePid: whose rules apply
 //   gestSlot   which flick slot a Gesture drag lands in
 //
 // Sign conventions are macOS's own throughout: axis 1 positive = scroll up (content
@@ -154,6 +155,41 @@ struct TrackpadShaper {
 // (event.isDirectionInvertedFromDevice is true under the system's Natural scrolling).
 inline bool trackpadFlip(int tpDir, bool systemNatural) {
     return (tpDir == 1 && !systemNatural) || (tpDir == 2 && systemNatural);
+}
+
+// ---- the app under the pointer ----------------------------------------------------------
+// A wheel or button event goes to the window under the pointer, but at a session tap its
+// target process is the app in front. Taken at its word, an app's rules were applied to
+// other apps' windows while it was in front, and with smooly's own window in front nothing
+// was smoothed anywhere. So the engine asks the window server which window the pointer is
+// over, and HoverCache says when the last answer still stands:
+//   pointer still     for kHoverStillMs (a window can open or close under it)
+//   pointer moving    for kHoverMoveMs, so a scroll while moving asks 20 times a second at most
+//   gen changed       never (another app came to the front)
+static const double kHoverStillMs = 1000.0, kHoverMoveMs = 50.0;
+struct HoverCache {
+    double x = 0, y = 0, at = 0; int gen = -1; long pid = 0;
+    bool   valid = false;
+    bool fresh(double px, double py, double nowMs, int g) const {
+        if (!valid || g != gen) return false;
+        const double age = nowMs - at;
+        if (age < 0) return false;
+        return (px == x && py == y) ? age < kHoverStillMs : age < kHoverMoveMs;
+    }
+    void set(double px, double py, double nowMs, int g, long p) { x = px; y = py; at = nowMs; gen = g; pid = p; valid = true; }
+};
+
+// Event locations are in global display coordinates (origin at the top left of the main
+// display, y down); AppKit's screen coordinates start at its bottom left, y up.
+inline double cgToAppKitY(double y, double mainDisplayHeight) { return mainDisplayHeight - y; }
+
+// The process whose Apps-list rules an event gets: the owner of the window under the
+// pointer (`hover`, 0 = not known), else the event's own target. `own` back means smooly's
+// own window (always native). 0 means fall back to the app in front: also when the target
+// is smooly itself, since being in front does not put the pointer over its window.
+inline long rulePid(long hover, long target, long own) {
+    if (hover > 0) return hover;
+    return target == own ? 0 : target;
 }
 
 }} // namespace smooly::mac

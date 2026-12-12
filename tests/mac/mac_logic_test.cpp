@@ -245,6 +245,41 @@ int main() {
         CHECK(o.fy == 0 && o.py == 0 && o.fx == 2 && o.px == 10, "sideways moves vertical onto the horizontal axis");
     }
 
+    {   // The app under the pointer: when to ask the window server again, and whose rules apply.
+        HoverCache c;
+        CHECK(!c.fresh(10, 10, 0, 0), "nothing cached yet");
+        c.set(10, 10, 1000, 3, 42);
+        CHECK(c.fresh(10, 10, 1000, 3) && c.fresh(10, 10, 1000 + kHoverStillMs - 1, 3), "pointer at rest: the answer stands");
+        CHECK(!c.fresh(10, 10, 1000 + kHoverStillMs, 3), "...but not for ever: a window can open under it");
+        CHECK(c.fresh(11, 10, 1000 + kHoverMoveMs - 1, 3), "pointer moving: reused for a moment");
+        CHECK(!c.fresh(11, 10, 1000 + kHoverMoveMs, 3) && !c.fresh(10, 500, 1000 + kHoverMoveMs, 3), "pointer moved: ask again");
+        CHECK(!c.fresh(10, 10, 1001, 4), "another app came to the front: ask again");
+        CHECK(!c.fresh(10, 10, 999, 3), "a clock that went back never trusts the cache");
+        int asks = 0; double t = 0;                       // a 2 s scroll at 100 events a second
+        HoverCache still, moving;
+        for (int i = 0; i < 200; i++, t += 10) {
+            if (!still.fresh(300, 300, t, 0)) { asks++; still.set(300, 300, t, 0, 7); }
+        }
+        CHECK(asks == 2, "pointer at rest for 2 s: 2 lookups (got %d)", asks);
+        asks = 0; t = 0;
+        for (int i = 0; i < 200; i++, t += 10) {
+            if (!moving.fresh(300 + i, 300, t, 0)) { asks++; moving.set(300 + i, 300, t, 0, 7); }
+        }
+        CHECK(asks == 40, "pointer moving for 2 s: 20 lookups a second (got %d)", asks);
+
+        CHECK(cgToAppKitY(0, 982) == 982 && cgToAppKitY(982, 982) == 0 && cgToAppKitY(100, 982) == 882, "top-left y to bottom-left y");
+        CHECK(cgToAppKitY(-200, 982) == 1182, "a display above the main one");
+
+        const long me = 500, front = 600, other = 700;
+        CHECK(rulePid(other, front, me) == other, "the window under the pointer wins over the app in front");
+        CHECK(rulePid(other, me, me) == other, "smooly in front, pointer over another app: that app's rules");
+        CHECK(rulePid(me, front, me) == me, "pointer over smooly's window, another app in front: smooly's own window");
+        CHECK(rulePid(me, me, me) == me, "pointer over smooly's window, smooly in front");
+        CHECK(rulePid(0, front, me) == front, "window not known: the event's target");
+        CHECK(rulePid(0, me, me) == 0, "window not known, smooly in front: the app in front's rules, not 'own window'");
+        CHECK(rulePid(0, 0, me) == 0, "nothing known");
+    }
+
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

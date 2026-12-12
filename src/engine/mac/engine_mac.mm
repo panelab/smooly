@@ -11,7 +11,8 @@
 //   actions    keyboard / media / mouse events are posted from a serial dispatch queue, never
 //              from the tap callback, so a slow post can't time the tap out.
 //   rules      the app in front comes from NSWorkspace notifications (no polling); the app a
-//              wheel or button event goes to comes from the event itself (target pid).
+//              wheel or button event goes to is the owner of the window under the pointer,
+//              asked of the window server when the pointer or the app in front has changed.
 //
 // Every synthetic event carries kTag in kCGEventSourceUserData and the taps pass those on.
 // Sign conventions are macOS's: axis 1 positive = scroll up, axis 2 positive = scroll left.
@@ -427,6 +428,7 @@ private:
     CGEventRef onDown(int btn, int mods, CGEventRef ev, int excl);
     CGEventRef onUp(int btn, CGEventRef ev);
     int  exclFor(CGEventRef ev);               // Apps-list bits for the app an event goes to (8 = smooly itself)
+    pid_t hoverPid(CGEventRef ev);             // owner of the window under the pointer (cached), 0 = not known
     int  heldOther(int btn) const;
     void dropPressEffects();
     void updateMoveTap();
@@ -543,6 +545,9 @@ private:
     std::atomic<int> m_fgFlags{0};
     id           m_wsObs = nil;              // main thread
     pid_t        m_pidCache = -1; int m_pidFlags = 0, m_pidGen = -1;   // tap thread
+    std::atomic<int> m_frontGen{0};          // bumped when another app comes to the front
+    HoverCache   m_hover;                    // tap thread
+    long         m_hoverWin = 0; pid_t m_hoverWinPid = 0;   // tap thread: the last window asked about
     bool         m_trusted = false;
 };
 
@@ -631,6 +636,7 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
                                queue:[NSOperationQueue mainQueue]
                           usingBlock:^(NSNotification* n) {
         NSRunningApplication* app = n.userInfo[NSWorkspaceApplicationKey];
+        m_frontGen++;   // windows changed order: what is under the pointer may have too
         onFront(app);
     }];
     refreshFront();
@@ -790,13 +796,45 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     return r;
 }
 
+// The process that owns the window under the pointer: where a wheel or button event goes,
+// whichever app is in front. One round trip to the window server (about 0.06 ms; 0.2 ms
+// when the window is a new one), and only when HoverCache says the last answer is stale,
+// so a scroll with the pointer at rest asks once a second. The hit test is the window
+// server's own, so windows that let the mouse through don't count. Tap thread.
+pid_t MacEngine::hoverPid(CGEventRef ev) {
+    const CGPoint p = CGEventGetLocation(ev);
+    const double now = nowMs();
+    const int gen = m_frontGen.load();
+    if (m_hover.fresh(p.x, p.y, now, gen)) return (pid_t)m_hover.pid;
+    pid_t pid = 0;
+    @autoreleasepool {
+        const double h = CGDisplayBounds(CGMainDisplayID()).size.height;
+        const long win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, h)) belowWindowWithWindowNumber:0];
+        if (win > 0 && win == m_hoverWin) pid = m_hoverWinPid;
+        else if (win > 0) {
+            if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {
+                if (CFArrayGetCount(a) > 0) {
+                    CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)CFArrayGetValueAtIndex(a, 0), kCGWindowOwnerPID);
+                    if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);
+                }
+                CFRelease(a);
+            }
+            m_hoverWin = win; m_hoverWinPid = pid;
+        }
+    }
+    m_hover.set(p.x, p.y, now, gen, pid);
+    return pid;
+}
+
 // Apps-list bits for the app an event is going to: 1 scrolling off, 2 buttons off (3 = all),
-// 4 whole notches, 8 = smooly's own window (always native). The event names its target
-// process; the app in front is the fallback. One lookup per change of target.
+// 4 whole notches, 8 = smooly's own window (always native: the settings pages, its menus).
+// That app is the one under the pointer; the event's target process (the app in front) and
+// then the app in front's rules are the fallbacks. One lookup per change of app.
 int MacEngine::exclFor(CGEventRef ev) {
-    pid_t pid = (pid_t)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID);
+    const pid_t me = getpid();
+    pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
     if (pid <= 0) return m_fgFlags.load();
-    if (pid == getpid()) return 8 | 3;
+    if (pid == me) return 8 | 3;
     int gen = g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095);
     if (pid == m_pidCache && gen == m_pidGen) return m_pidFlags;
     std::wstring bundle, name;
