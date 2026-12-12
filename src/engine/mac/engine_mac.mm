@@ -543,7 +543,7 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     prompted = true;
     m_trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
     if (!m_trusted) {
-        if (error) *error = L"Allow smooly in System Settings > Privacy & Security > Accessibility, then reopen it";
+        if (error) *error = L"Turn on smooly in System Settings > Privacy & Security > Accessibility. If it is already on, macOS is remembering an older copy: select smooly there, remove it with the minus button, and allow it again.";
         return false;
     }
     const CGEventMask mainMask = CGEventMaskBit(kCGEventScrollWheel)
@@ -559,7 +559,7 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (!m_tap || !m_moveTap) {
         if (m_tap) { CFMachPortInvalidate(m_tap); CFRelease(m_tap); m_tap = nullptr; }
         if (m_moveTap) { CFMachPortInvalidate(m_moveTap); CFRelease(m_moveTap); m_moveTap = nullptr; }
-        if (error) *error = L"macOS refused smooly's event tap. Allow smooly in System Settings > Privacy & Security > Accessibility, then reopen it";
+        if (error) *error = L"macOS refused smooly's event tap. " "Turn on smooly in System Settings > Privacy & Security > Accessibility. If it is already on, macOS is remembering an older copy: select smooly there, remove it with the minus button, and allow it again.";
         return false;
     }
     m_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_tap, 0);

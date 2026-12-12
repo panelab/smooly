@@ -182,8 +182,12 @@ blocks that.
 ### macOS
 Open `smooly-x.y.z-macos.dmg` and drag smooly to Applications. On first launch macOS
 asks for **Accessibility** access (System Settings › Privacy & Security ›
-Accessibility); smooly needs it to see and send mouse events. Settings live in
-`~/.config/smooly/config.ini`.
+Accessibility); smooly needs it to see and send mouse events, and picks it up as soon
+as you come back to its window. Settings live in `~/.config/smooly/config.ini`.
+
+After an update, macOS can show smooly as allowed while still refusing it: the switch
+belongs to the previous copy. Select smooly in that list, remove it with **−**, and
+allow it again.
 
 ### Linux
 `smooly-x.y.z-x86_64.AppImage` runs on any distribution. smooly reads your mouse
@@ -238,6 +242,8 @@ ctest --test-dir build --output-on-failure
 
 - Windows: MSVC 2022 with Qt for MSVC; `windeployqt build\src\app\smooly.exe` makes it portable.
 - macOS: Xcode command line tools; `macdeployqt build/src/app/smooly.app` bundles Qt.
+  Add `-DSMOOLY_CODESIGN_IDENTITY="Apple Development: …"` to sign every build the same
+  way, so the Accessibility permission survives rebuilds.
 - Linux (Debian/Ubuntu): `apt install qt6-base-dev qt6-declarative-dev qt6-svg-dev
   qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs`.
 - `-DSMOOLY_STUB_ENGINE=ON` builds the app with an engine that touches no device,

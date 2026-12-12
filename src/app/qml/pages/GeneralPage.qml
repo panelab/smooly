@@ -19,7 +19,17 @@ Page {
             spacing: 8
             Label2 { Layout.fillWidth: true; font.weight: Font.DemiBold; text: "smooly can't reach your mouse yet" }
             Caption { Layout.fillWidth: true; color: Theme.text; text: App.engineError }
-            Btn { text: "Try again"; onClicked: App.retryEngine() }
+            RowLayout {
+                spacing: 8
+                Btn {
+                    visible: App.isMac
+                    primary: true
+                    text: "Open Accessibility Settings"
+                    onClicked: App.openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                }
+                Btn { text: "Try again"; onClicked: App.retryEngine() }
+            }
+            Caption { visible: App.isMac; Layout.fillWidth: true; text: "smooly checks again by itself when you come back to this window." }
         }
     }
 

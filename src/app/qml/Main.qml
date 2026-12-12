@@ -39,7 +39,12 @@ ApplicationWindow {
     Component.onCompleted: show(page)
 
     // Buttons are captured only while the pointer is over the "+" field on the Buttons page.
-    onActiveChanged: if (!active) App.capturing = false
+    onActiveChanged: {
+        if (!active) App.capturing = false
+        // Back from System Settings (or anywhere) with the engine still stopped: try again,
+        // so allowing access takes effect without a click or a relaunch.
+        else if (App.engineError !== "") App.retryEngine()
+    }
 
     header: Rectangle {
         id: toolbar

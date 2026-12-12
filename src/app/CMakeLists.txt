@@ -76,6 +76,18 @@ elseif(APPLE)
     MACOSX_BUNDLE_GUI_IDENTIFIER com.smooly.app
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+  # macOS ties the Accessibility permission to the code signature. The linker's ad-hoc
+  # signature changes with every build, so each rebuild looks like a new app and the
+  # old "allowed" switch no longer applies. Signing with a real identity (an "Apple
+  # Development" certificate is enough; see `security find-identity -v -p codesigning`)
+  # keeps the permission across rebuilds.
+  set(SMOOLY_CODESIGN_IDENTITY "" CACHE STRING "macOS: identity to sign smooly.app with after each build (empty = ad-hoc)")
+  if(SMOOLY_CODESIGN_IDENTITY)
+    add_custom_command(TARGET smooly POST_BUILD
+      COMMAND codesign --force --deep --sign "${SMOOLY_CODESIGN_IDENTITY}" "$<TARGET_BUNDLE_DIR:smooly>"
+      COMMENT "Signing smooly.app as ${SMOOLY_CODESIGN_IDENTITY}"
+      VERBATIM)
+  endif()
 endif()
 
 include(GNUInstallDirs)
