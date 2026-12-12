@@ -40,7 +40,7 @@ Page {
         horizontalAlignment: Text.AlignHCenter
         text: App.engineError !== ""
               ? "Buttons can be added once smooly can reach your mouse (see General)."
-              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Hold a key or another mouse button at the same time to add a combination.<br>Then use <b>+ Add a trigger</b> for Double Click, Press and Hold, Click and Drag and more."
+              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Or <b>double-click</b>, <b>hold</b>, <b>drag</b> or <b>scroll</b> with it there to add that gesture.<br>Hold a key or another mouse button at the same time to add a combination."
     }
 
     // ---- the table

@@ -67,6 +67,12 @@ private:
     Backend* b_;
     void applyRows(std::vector<Row> rows, int mapShift);
     void changedRow(int map, int slot);
+    // The gesture being performed in the "+" field: the press, how many clicks so far, and
+    // whether it is still down. Clicks wait out the double-click window; a long press is
+    // Press and Hold; travel or the wheel while down is Click and Drag / Click and Scroll.
+    int capCode_ = 0, capClicks_ = 0; bool capDown_ = false;
+    QTimer capClickTimer_, capHoldTimer_;
+    void capCommit(int code, int slot);
 };
 
 class AppsModel : public QAbstractListModel {

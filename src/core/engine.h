@@ -48,7 +48,10 @@ struct EngineEvents {
     // An offer the user can accept by clicking the notification: add `pattern` to the
     // Apps list with `mode` (kExclModes index, kExclWholeNotch, ...).
     std::function<void(const std::wstring& text, const std::wstring& pattern, int mode)> suggest;
-    std::function<void(int code)> captured;     // capture mode: button | mods<<4 | with<<8
+    // Capture mode: button | mods<<4 | with<<8 on the press, then the same code with one of
+    // the kCap* flags as that press goes on: dragged (once), wheel turned (once), let go.
+    // The Buttons page reads the gesture from these (click, double, hold, drag, scroll).
+    std::function<void(int code)> captured;
     std::function<void()> seen;                 // a managed button went down (live tester)
     std::function<void(const std::wstring& app)> frontApp;   // the app in front changed (tray "Ignore ...")
     std::function<void()> settingsChangedByEngine;           // e.g. "Cycle pointer speed", "Pause smooly" fired

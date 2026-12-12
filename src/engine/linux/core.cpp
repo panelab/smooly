@@ -232,7 +232,8 @@ bool Core::onPress(int b, double now) {
     const int mods = h_.mods();
     const int with = heldOther(b);
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
-        h_.captured(b | (mods << 4) | (with << 8));
+        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capMoved_ = 0; capWheeled_ = false;
+        h_.captured(capCode_);
         h_.seen();
         swallowUp_ |= 1u << b;
         return true;
@@ -282,6 +283,7 @@ bool Core::onRelease(int b, double now) {
     }
     downMask_ &= ~(1u << b);
     if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
+    if (b == capBtn_) { capBtn_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
     if (swallowUp_ & (1u << b)) { swallowUp_ &= ~(1u << b); return true; }
     if (pBtn_ != b) return false;
     pBtn_ = 0;
@@ -349,6 +351,10 @@ bool Core::onRelease(int b, double now) {
 }
 
 void Core::onMotion(int& dx, int& dy, double now) {
+    if (capBtn_ && capMoved_ >= 0) {                          // a captured press that travels is Click and Drag
+        capMoved_ += iabs(dx) + iabs(dy);
+        if (capMoved_ >= kCapDragPx) { capMoved_ = -1; h_.captured(capCode_ | kCapDrag); }
+    }
     if (pBtn_) {                                              // a managed button is held
         if (pPrecision_) {                                    // Precision: a smaller delta, the remainder kept
             double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
@@ -483,6 +489,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
     if (!delta) return;
     moveSinceNotch_ = 0.0;
     const Config& c = s_;
+    if (capBtn_) { if (!capWheeled_) { capWheeled_ = true; h_.captured(capCode_ | kCapScroll); } return; }   // Click and Scroll
     if (capture_ && horiz) { h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
     const int mods = h_.mods();
     const bool ctrl = mods & 1, shift = mods & 2, alt = mods & 4;

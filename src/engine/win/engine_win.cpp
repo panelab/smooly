@@ -1206,7 +1206,27 @@ static void noteSeen(int code) {
 // settings window's capture box. Hook thread only.
 //   returns -1 = not handled here · 0 = pass the event on · 1 = swallow it
 static unsigned g_capUp = 0;           // bit b: button b's press was captured, swallow its release
+static int  g_capBtn = 0, g_capCode = 0, g_capMoved = 0;   // the captured press, watched for drag / wheel / release
+static bool g_capWheeled = false;
+static POINT g_capPt = {};
 static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp) {
+    if (g_capBtn) {
+        if (wParam == WM_MOUSEMOVE) {             // travels far enough: Click and Drag (the pointer still moves)
+            if (g_capMoved >= 0 && std::abs(ms->pt.x - g_capPt.x) + std::abs(ms->pt.y - g_capPt.y) >= kCapDragPx) {
+                g_capMoved = -1; PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapDrag), 0);
+            }
+            return -1;
+        }
+        if (wParam == WM_MOUSEWHEEL) {            // the wheel turned: Click and Scroll
+            if (!g_capWheeled) { g_capWheeled = true; PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapScroll), 0); }
+            return 1;
+        }
+        if (isUp && btn == g_capBtn) {
+            g_capBtn = 0; g_capUp &= ~(1u << btn);
+            PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(g_capCode | kCapUp), 0);
+            return 1;
+        }
+    }
     if (isUp && btn && (g_capUp & (1u << btn))) { g_capUp &= ~(1u << btn); return 1; }
     if (!g_capture.load() || !g_wnd) return -1;
     if (wParam == WM_MOUSEHWHEEL) {
@@ -1235,7 +1255,8 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
         return 0;
     }
     g_capUp |= 1u << btn;
-    PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)(btn | (mods << 4) | (with << 8)), 0);
+    g_capBtn = btn; g_capCode = btn | (mods << 4) | (with << 8); g_capMoved = 0; g_capWheeled = false; g_capPt = ms->pt;
+    PostMessageW(g_wnd, WM_APP_CAPTURED, (WPARAM)g_capCode, 0);
     return 1;
 }
 static void trailPush(LONG x, LONG y) {
@@ -1378,7 +1399,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (isDown) noteSeen(btn | (modMask() << 4));
     // Capture mode first: it has to see presses even while smooly is paused or the
     // button is remapped, like the old capture box did.
-    if (isDown || isUp || wParam == WM_MOUSEHWHEEL) {
+    if (isDown || isUp || wParam == WM_MOUSEHWHEEL || (g_capBtn && (wParam == WM_MOUSEMOVE || wParam == WM_MOUSEWHEEL))) {
         int c = captureHook(wParam, ms, btn, isDown, isUp);
         if (c == 1) return 1;
         if (c == 0) return PASS;

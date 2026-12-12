@@ -174,6 +174,9 @@ enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, A
              ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
              ACT_NATIVE_LEFT = 100, ACT_NATIVE_RIGHT = 101 };
 static inline bool actTakesText(int a)  { return a == ACT_TEXT || a == ACT_OPEN || a == ACT_RUN || a == ACT_MACRO; }
+// Capture mode (Buttons page "+" field): flags on EngineEvents::captured codes after the press.
+enum : int { kCapUp = 0x1000, kCapScroll = 0x2000, kCapDrag = 0x4000 };
+static const int kCapDragPx = 12;   // travel during a captured press that makes it a drag
 static inline bool actIsModifier(int a) { return a >= ACT_HOLD_CTRL && a <= ACT_HOLD_WIN; }
 // Actions a held button keeps repeating, the way the key itself would autorepeat: volume,
 // undo / redo, zoom, paging and arrows, brightness. Others fire once per hold unless the

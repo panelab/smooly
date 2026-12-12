@@ -460,6 +460,9 @@ private:
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_capture{false};
+    std::atomic<int>  m_capBtn{0};            // a press taken by capture mode, until its release (tap thread)
+    std::atomic<bool> m_capWheeled{false};
+    int               m_capCode = 0, m_capMoved = 0;
     std::atomic<int>  m_cfgGen{0};            // bumped by settingsChanged: drops cached app lookups
     double m_startAt = 0.0;
 
@@ -699,10 +702,23 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         btn = (int)n + 1; down = type == kCGEventOtherMouseDown;
         break;
     }
-    case kCGEventScrollWheel: break;
+    case kCGEventScrollWheel:
+        if (int cb = m_capBtn.load()) {   // the wheel turned during a captured press: Click and Scroll
+            if (!m_capWheeled.exchange(true) && m_ev.captured) m_ev.captured(m_capCode | kCapScroll);
+            return NULL;
+        }
+        break;
     default: return ev;
     }
 
+    if (btn && !down && btn == m_capBtn.load()) {   // a captured press ends
+        m_held &= ~(1u << btn);
+        m_swallowUp &= ~(1u << btn);
+        m_capBtn.store(0);
+        if (m_ev.captured) m_ev.captured(m_capCode | kCapUp);
+        updateMoveTap();
+        return NULL;
+    }
     if (btn) {
         const unsigned bit = 1u << btn;
         if (down) m_held |= bit; else m_held &= ~bit;
@@ -710,8 +726,11 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         // Capture mode (Buttons page open): the next manageable press is reported, not acted on.
         if (down && m_capture.load() && (btn >= 3 || mods || with)) {
             m_swallowUp |= bit;
-            if (m_ev.captured) m_ev.captured(btn | (mods << 4) | (with << 8));
+            m_capCode = btn | (mods << 4) | (with << 8);
+            m_capMoved = 0; m_capWheeled.store(false); m_capBtn.store(btn);
+            if (m_ev.captured) m_ev.captured(m_capCode);
             if (m_ev.seen) m_ev.seen();
+            updateMoveTap();
             return NULL;
         }
         if (down && btn >= 3 && m_ev.seen) m_ev.seen();
@@ -814,7 +833,8 @@ int MacEngine::heldOther(int btn) const {
 // Click + Drag action, or a wheel glide that moving the mouse should stop.
 void MacEngine::updateMoveTap() {
     bool want = false;
-    if (m_pBtn.load() && m_pDragAct.load() != 0) want = true;
+    if (m_capBtn.load()) want = true;   // watch a captured press for a drag
+    else if (m_pBtn.load() && m_pDragAct.load() != 0) want = true;
     else if (m_pBtn.load() && m_pBtn.load() <= 2) want = true;   // retype the swallowed button's drags
     else {
         std::lock_guard<std::mutex> l(g_mutex);
@@ -845,6 +865,13 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     const int dy = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY);
     const int pb = m_pBtn.load();
 
+    if (m_capBtn.load()) {   // a captured press that travels far enough is Click and Drag
+        if (m_capMoved >= 0) {
+            m_capMoved += std::abs(dx) + std::abs(dy);
+            if (m_capMoved >= kCapDragPx) { m_capMoved = -1; if (m_ev.captured) m_ev.captured(m_capCode | kCapDrag); }
+        }
+        return ev;
+    }
     if (!pb) {   // "Moving the mouse stops the glide"
         m_moveSinceNotch += std::abs(dx) + std::abs(dy);
         if (m_moveSinceNotch > 24.0) {

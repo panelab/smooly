@@ -67,7 +67,15 @@ static std::vector<int> visibleSlots(const BtnMap& m) {
     return v;
 }
 
-ButtonsModel::ButtonsModel(Backend* b) : b_(b) { rebuild(); }
+ButtonsModel::ButtonsModel(Backend* b) : b_(b) {
+    rebuild();
+    capClickTimer_.setSingleShot(true); capClickTimer_.setInterval(400);
+    capHoldTimer_.setSingleShot(true);  capHoldTimer_.setInterval(500);
+    connect(&capClickTimer_, &QTimer::timeout, this, [this] {
+        if (capCode_) capCommit(capCode_, capClicks_ >= 3 ? T_TRI : capClicks_ == 2 ? T_DBL : T_CLICK);
+    });
+    connect(&capHoldTimer_, &QTimer::timeout, this, [this] { if (capCode_ && capDown_) capCommit(capCode_, T_HOLD); });
+}
 
 int ButtonsModel::buttonCount() const { std::lock_guard<std::mutex> lk(g_mutex); return (int)g_maps.size(); }
 
@@ -199,7 +207,7 @@ void ButtonsModel::addTrigger(int map, int slot) {
         BtnMap& m = g_maps[map];
         // A new row starts with the action people most often want there.
         if (slot == SLOT_SCROLL) m.scroll = 1;
-        else if (slot == SLOT_DRAG) m.drag = 7;
+        else if (slot == SLOT_DRAG) m.drag = 15;   // Desktops & Task View: works with no further setup
         else if (slot >= 0 && slot < T_NUM && !m.act[slot]) m.act[slot] = slot == T_HOLD ? 2 : slot == T_DBL ? 25 : 6;
     }
     rebuild(); b_->touched();
@@ -279,26 +287,75 @@ void ButtonsModel::restoreDefaults() {
     rebuild(); b_->touched();
 }
 
+// Capture codes arrive as the gesture happens in the "+" field: the press, then (flagged)
+// drag / wheel / release. See EngineEvents::captured.
 void ButtonsModel::addCaptured(int code) {
+    const int flags = code & (kCapUp | kCapScroll | kCapDrag);
+    code &= 0xFFF;
     int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
     if (btn < 1 || btn > 9) return;
     // Messages are "title\nexplanation"; the title may bold a part with <b>.
     const QString keysHint = b_->isMac() ? QStringLiteral("Hold ⌘, ⌥, ⌃ or ⇧ while you click it, or try another button")
                                          : b_->platform() == QLatin1String("Linux") ? QStringLiteral("Hold Ctrl, Shift, Alt or Super while you click it, or try another button")
                                          : QStringLiteral("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
-    if (btn == 1 && !mods && !with) { emit message(QStringLiteral("<b>Primary button</b> can't be used\n") + keysHint); return; }
-    if (btn == 2 && !mods && !with) { emit message(QStringLiteral("<b>Secondary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 1 && !mods && !with) { if (!flags) emit message(QStringLiteral("<b>Primary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 2 && !mods && !with) { if (!flags) emit message(QStringLiteral("<b>Secondary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 6 || btn == 7) { capCommit(code, T_CLICK); return; }   // a tilt has no release or drag
+    if (!flags) {                                       // a press
+        if (capClickTimer_.isActive() && capCode_ == code) capClicks_++;
+        else {
+            if (capClickTimer_.isActive() && capCode_) capCommit(capCode_, capClicks_ >= 3 ? T_TRI : capClicks_ == 2 ? T_DBL : T_CLICK);
+            capCode_ = code; capClicks_ = 1;
+        }
+        capClickTimer_.stop();
+        capDown_ = true;
+        capHoldTimer_.start();
+        return;
+    }
+    if (code != capCode_) return;                       // the rest of a gesture already added
+    if (flags & kCapDrag)   { capCommit(code, SLOT_DRAG); return; }
+    if (flags & kCapScroll) { capCommit(code, SLOT_SCROLL); return; }
+    if (flags & kCapUp) {
+        capDown_ = false;
+        capHoldTimer_.stop();
+        if (capClicks_ >= 3) capCommit(code, T_TRI);
+        else capClickTimer_.start();                     // wait for another click
+    }
+}
+
+// Add the captured button (if new) and the trigger the gesture showed, with a useful
+// starting action; say what happened.
+void ButtonsModel::capCommit(int code, int slot) {
+    capCode_ = 0; capClicks_ = 0; capDown_ = false;
+    capClickTimer_.stop(); capHoldTimer_.stop();
+    const int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
+    QString name, msg;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        for (auto& m : g_maps) if (m.button == btn && m.mods == mods && m.with == with) {   // already listed
-            emit message(QStringLiteral("<b>%1</b> is already in the list\nIts triggers are below").arg((m.name.empty() ? defaultBtnName(m, b_->isMac()) : W(m.name)).toHtmlEscaped()));
-            return;
+        int mi = -1;
+        for (size_t i = 0; i < g_maps.size(); i++) if (g_maps[i].button == btn && g_maps[i].mods == mods && g_maps[i].with == with) mi = (int)i;
+        const bool fresh = mi < 0;
+        if (fresh) {
+            if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
+            BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
+            g_maps.push_back(nm); mi = (int)g_maps.size() - 1;
         }
-        if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
-        BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
-        g_maps.push_back(nm);
+        BtnMap& m = g_maps[mi];
+        name = (m.name.empty() ? defaultBtnName(m, b_->isMac()) : W(m.name)).toHtmlEscaped();
+        const QString trig = slotTitle(slot);
+        bool had = false;
+        if (slot == SLOT_DRAG) { had = m.drag != 0; if (!had) m.drag = 15; }
+        else if (slot == SLOT_SCROLL) { had = m.scroll != 0; if (!had) m.scroll = 2; }
+        else if (slot != T_CLICK) {
+            had = m.act[slot] != 0;
+            if (!had) m.act[slot] = slot == T_HOLD ? 20 : slot == T_DBL ? 25 : 6;
+        }
+        if (slot == T_CLICK) msg = fresh ? QString() : QStringLiteral("<b>%1</b> is already in the list\nDouble-click, hold, drag or scroll in the field to add more").arg(name);
+        else if (had) msg = QStringLiteral("<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
+        else msg = QStringLiteral("Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
     }
     rebuild(); b_->touched();
+    if (!msg.isEmpty()) emit message(msg);
 }
 
 // ---- Apps list -------------------------------------------------------------------------
