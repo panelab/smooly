@@ -1,0 +1,705 @@
+// engine_linux.cpp: smooly's Linux engine. evdev grab + uinput virtual pointer, so it
+// works the same under X11 and every Wayland compositor.
+//
+// Threads, each blocked in the kernel while there is nothing to do (0 wakeups at idle):
+//   input   epoll over the grabbed mice + inotify on /dev/input + a stop eventfd. Reads a
+//           report, runs it through Core (motion goes straight back out), done.
+//   frame   the wheel glide / hold timers. Parked on an eventfd while nothing is in
+//           flight; runs at the display's frame rate only while an axis is moving.
+//   action  everything slow: key combos, Hyprland IPC, starting programs, settings writes.
+//   hypr    Hyprland's event socket (which window is in front). Blocking reads.
+//   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
+//   effect  the shake-to-locate zoom (Hyprland only), parked until a shake.
+#include "engine.h"
+#include "store.h"
+#include "ini.h"
+#include "core.h"
+#include "devices.h"
+#include "uinput.h"
+#include "actions.h"
+#include "hypr.h"
+#include "rules.h"
+#include "x11focus.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace smooly {
+namespace lnx {
+
+static double monoMs() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static void signalFd(int fd) { if (fd >= 0) { uint64_t one = 1; ssize_t r = ::write(fd, &one, sizeof one); (void)r; } }
+static void drainFd(int fd) { uint64_t v; ssize_t r = ::read(fd, &v, sizeof v); (void)r; }
+
+struct Dev {
+    std::string path;
+    DevCaps caps;
+    int fd = -1;
+    bool grabbed = false;
+    ReportReader rd;
+    std::atomic<int> prof{-1};     // profile its device: rule asks for (-1 none)
+};
+
+class LinuxEngine final : public Engine, private Host {
+public:
+    LinuxEngine() : core_(*this) {}
+    ~LinuxEngine() override { stop(); }
+
+    bool start(const EngineEvents& ev, std::wstring* error) override;
+    void stop() override;
+    Capabilities caps() const override;
+    std::wstring platformName() const override { return L"Linux"; }
+    void settingsChanged() override { refreshSnapshot(); reapplyFront(); }
+    void setMaster(bool on) override {
+        (void)on;                  // the app has already set g_cfg.enabled
+        refreshSnapshot();
+        std::lock_guard<std::mutex> lk(coreMx_);
+        core_.reset();
+    }
+    void reloadAll() override {
+        { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }
+        refreshSnapshot(); reapplyFront();
+    }
+    void setCapture(bool on) override { std::lock_guard<std::mutex> lk(coreMx_); core_.setCapture(on); }
+    void applyProfileRules() override {
+        bool swapped;
+        { std::lock_guard<std::mutex> lk(g_mutex); swapped = SwapProfile(g_rules.wanted()); }
+        if (swapped) { refreshSnapshot(); if (ev_.profileChanged) ev_.profileChanged(); }
+    }
+    std::vector<DeviceInfo> mice() override;
+    std::vector<std::wstring> runningApps() override;
+    std::wstring frontApp() override { std::lock_guard<std::mutex> lk(appMx_); return lastApp_; }
+    std::wstring status() override;
+    bool isStartupOn() override;
+    void setStartup(bool on) override;
+
+private:
+    // ---- Host (called by Core under coreMx_) ----
+    void pointer(const input_event* ev, int n) override { out_->pointer(ev, n); }
+    void keyboard(const input_event* ev, int n) override { out_->keyboard(ev, n); }
+    void run(Cmd&& c) override {
+        {
+            std::lock_guard<std::mutex> lk(qMx_);
+            if (q_.size() >= 256 && c.kind == Cmd::Act) return;   // a runaway spin: drop, never block
+            q_.push_back(std::move(c));
+        }
+        qCv_.notify_one();
+    }
+    int mods() override {
+        int m = actions_ ? actions_->heldMods() : 0;
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (int fd : kbds_) m |= keyboardMods(fd);
+        return m;
+    }
+    void shake(double holdMs) override {
+        if (!effect_.joinable()) return;
+        { std::lock_guard<std::mutex> lk(fxMx_); fxUntil_ = std::max(fxUntil_, monoMs() + holdMs); }
+        fxCv_.notify_one();
+    }
+    void captured(int code) override { if (ev_.captured) ev_.captured(code); }
+    void seen() override { if (ev_.seen) ev_.seen(); }
+    void notify(const std::wstring& t) override { if (ev_.notify) ev_.notify(t); }
+
+    // ---- state ----
+    EngineEvents ev_;
+    std::shared_ptr<VirtualDevices> out_ = std::make_shared<VirtualDevices>();
+    std::shared_ptr<Actions> actions_;
+    std::mutex coreMx_;
+    Core core_;
+    std::atomic<bool> running_{false};
+    bool hyprland_ = false;
+    std::atomic<int> frameHz_{kFrameHz};
+
+    std::mutex devMx_;                          // devs_ / kbds_ structure (the input thread is the only writer)
+    std::vector<std::unique_ptr<Dev>> devs_;
+    std::vector<int> kbds_;                     // nodes asked for modifier state
+    int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
+
+    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1;
+    char stopTag_ = 0, inoTag_ = 0;
+    std::thread input_, frame_, worker_, hyprThr_, effect_, x11_;
+
+    std::mutex qMx_; std::condition_variable qCv_; std::deque<Cmd> q_;
+    std::mutex stopMx_; std::condition_variable stopCv_;
+    std::atomic<int> hyprFd_{-1};
+    std::unique_ptr<X11Focus> x11focus_;
+
+    std::mutex fxMx_; std::condition_variable fxCv_; double fxUntil_ = 0; std::atomic<double> fxFactor_{2.9};
+
+    std::mutex appMx_;
+    std::string frontCls_, frontTitle_;          // what is in front now (UTF-8)
+    std::wstring lastApp_;                       // last app in front that isn't smooly
+    std::string desktop_;
+
+    // ---- pieces ----
+    bool addDevice(const std::string& path);
+    void removeDevice(Dev* d);
+    void inputLoop();
+    void handleInotify(Dev** gone, int* ng);
+    bool readDevice(Dev* d);
+    void frameLoop();
+    void workerLoop();
+    void execute(Cmd& c, bool stopping);
+    void hyprLoop();
+    void effectLoop();
+    void queryRefresh();
+    void refreshSnapshot();
+    void applyFront(const std::string& cls, const std::string& title);
+    void reapplyFront() { std::string c, t; { std::lock_guard<std::mutex> lk(appMx_); c = frontCls_; t = frontTitle_; } applyFront(c, t); }
+    bool waitStop(int ms) {
+        std::unique_lock<std::mutex> lk(stopMx_);
+        return stopCv_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !running_.load(); });
+    }
+};
+
+// ---- start / stop ---------------------------------------------------------------------
+static const wchar_t* kAccessHelp =
+    L" Add yourself to the input group (sudo usermod -aG input $USER, then log out and back in), and install "
+    L"the udev rule from packaging/linux/99-smooly-uinput.rules (sudo cp 99-smooly-uinput.rules /etc/udev/rules.d/ "
+    L"&& sudo udevadm control --reload-rules && sudo udevadm trigger).";
+
+bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
+    if (running_) return true;
+    ev_ = ev;
+    std::string err;
+    if (!out_->open(&err)) {
+        if (error) *error = L"smooly can't create its virtual mouse: /dev/uinput isn't writable (" + fromUtf8(err) + L")." + kAccessHelp;
+        return false;
+    }
+    hyprland_ = hypr::available();
+    const char* xdgDesk = std::getenv("XDG_CURRENT_DESKTOP");
+    desktop_ = hyprland_ ? "Hyprland" : xdgDesk && *xdgDesk ? xdgDesk : std::getenv("WAYLAND_DISPLAY") ? "Wayland" : std::getenv("DISPLAY") ? "X11" : "unknown";
+    actions_ = std::make_shared<Actions>(out_, hyprland_);
+
+    epfd_ = epoll_create1(EPOLL_CLOEXEC);
+    stopfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    framefd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    inofd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inofd_ >= 0) inotify_add_watch(inofd_, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
+    epoll_event e{}; e.events = EPOLLIN;
+    e.data.ptr = &stopTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, stopfd_, &e);
+    if (inofd_ >= 0) { e.data.ptr = &inoTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, inofd_, &e); }
+
+    refreshSnapshot();
+    int readable = 0;
+    if (DIR* d = opendir("/dev/input")) {
+        while (dirent* de = readdir(d))
+            if (!std::strncmp(de->d_name, "event", 5) && addDevice(std::string("/dev/input/") + de->d_name)) readable++;
+        closedir(d);
+    }
+    if (!readable) {
+        running_ = true;      // so stop() tears down what was set up
+        stop();
+        if (error) *error = L"smooly can't read any input device in /dev/input." + std::wstring(kAccessHelp);
+        return false;
+    }
+    running_ = true;
+    worker_ = std::thread([this] { workerLoop(); });
+    frame_ = std::thread([this] { frameLoop(); });
+    input_ = std::thread([this] { inputLoop(); });
+    if (hyprland_) {
+        hyprThr_ = std::thread([this] { hyprLoop(); });
+        effect_ = std::thread([this] { effectLoop(); });
+    } else if (std::getenv("DISPLAY")) {
+        x11focus_ = X11Focus::create();
+        if (x11focus_) x11_ = std::thread([this] {
+            x11focus_->run([this](const std::string& c, const std::string& t) { applyFront(c, t); });
+        });
+    }
+    return true;
+}
+
+void LinuxEngine::stop() {
+    if (!running_.exchange(false)) return;
+    signalFd(stopfd_);
+    if (input_.joinable()) input_.join();
+    { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }      // queues the release of anything held
+    signalFd(framefd_);
+    if (frame_.joinable()) frame_.join();
+    { std::lock_guard<std::mutex> lk(qMx_); } qCv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    if (actions_) actions_->releaseHeld();
+    { std::lock_guard<std::mutex> lk(stopMx_); } stopCv_.notify_all();
+    if (int fd = hyprFd_.load(); fd >= 0) ::shutdown(fd, SHUT_RDWR);
+    if (hyprThr_.joinable()) hyprThr_.join();
+    { std::lock_guard<std::mutex> lk(fxMx_); } fxCv_.notify_all();
+    if (effect_.joinable()) effect_.join();
+    if (x11focus_) x11focus_->stop();
+    if (x11_.joinable()) x11_.join();
+    x11focus_.reset();
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
+        devs_.clear(); kbds_.clear();
+    }
+    out_->close();
+    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+    curDevProf_ = -1;
+}
+
+Capabilities LinuxEngine::caps() const {
+    Capabilities c;
+    c.pointerSpeed = false;      // libinput / the compositor own pointer speed
+    c.pointerCurve = true;       // we own the device: the curve just scales its deltas
+    c.cursorThemes = false;      // XCursor themes are the desktop's
+    c.shake = hyprland_;         // the zoom effect needs Hyprland's IPC
+    c.logitech = false;
+    c.touchRotate = false;
+    c.windowRules = true;
+    c.deviceRules = true;
+    c.autoUpdate = false;        // distro packages / AppImage update themselves
+    c.wholeNotch = true;
+    c.appRuleHint = L"window class";
+    return c;
+}
+
+// ---- devices --------------------------------------------------------------------------
+bool LinuxEngine::addDevice(const std::string& path) {
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (auto& d : devs_) if (d->path == path) return true;
+    }
+    int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    auto d = std::make_unique<Dev>();
+    d->path = path;
+    if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return true; }
+    d->fd = fd;
+    d->rd.hiresV = d->caps.hiresV; d->rd.hiresH = d->caps.hiresH;
+    epoll_event e{}; e.data.ptr = d.get();
+    if (d->caps.mouse && wantMouse(d->caps) && ioctl(fd, EVIOCGRAB, 1) == 0) {
+        d->grabbed = true;
+        e.events = EPOLLIN;
+        epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
+    } else if (d->caps.keyboard) {
+        // Never read: only asked for its modifier state. Registered with no events so
+        // epoll still reports its unplug (EPOLLHUP) while typing wakes nothing.
+        e.events = 0;
+        epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
+    } else {
+        ::close(fd); d->fd = -1;      // a mouse we leave alone: listed, not driven
+    }
+    if (d->caps.mouse) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        d->prof.store(deviceProfileFor(g_cfg, fromUtf8(d->caps.name)));
+    }
+    bool mouse = d->caps.mouse;
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        if (d->caps.keyboard && d->fd >= 0) kbds_.push_back(d->fd);
+        devs_.push_back(std::move(d));
+    }
+    if (mouse && running_ && ev_.devicesChanged) ev_.devicesChanged();
+    return true;
+}
+
+void LinuxEngine::removeDevice(Dev* d) {
+    bool mouse = d->caps.mouse, grabbed = d->grabbed;
+    int fd = d->fd;
+    {
+        std::lock_guard<std::mutex> lk(devMx_);      // out of the lists first, so nobody asks a closed fd
+        kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end());
+        devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
+    }
+    if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); ::close(fd); }
+    if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }   // its release will never come
+    if (mouse && ev_.devicesChanged) ev_.devicesChanged();
+}
+
+void LinuxEngine::inputLoop() {
+    epoll_event evs[16];
+    for (;;) {
+        int n = epoll_wait(epfd_, evs, 16, -1);
+        if (n < 0) { if (errno == EINTR) continue; return; }
+        Dev* gone[32]; int ng = 0;
+        for (int i = 0; i < n; i++) {
+            void* p = evs[i].data.ptr;
+            if (p == &stopTag_) return;
+            if (p == &inoTag_) { handleInotify(gone, &ng); continue; }
+            Dev* d = static_cast<Dev*>(p);
+            bool alive = !(evs[i].events & (EPOLLHUP | EPOLLERR));
+            if (alive && (evs[i].events & EPOLLIN)) alive = readDevice(d);
+            if (!alive && ng < 32 && std::find(gone, gone + ng, d) == gone + ng) gone[ng++] = d;
+        }
+        for (int i = 0; i < ng; i++) removeDevice(gone[i]);
+    }
+}
+
+void LinuxEngine::handleInotify(Dev** gone, int* ng) {
+    alignas(inotify_event) char buf[4096];
+    for (;;) {
+        ssize_t len = ::read(inofd_, buf, sizeof buf);
+        if (len <= 0) return;
+        for (char* p = buf; p < buf + len;) {
+            auto* ie = reinterpret_cast<inotify_event*>(p);
+            p += sizeof(inotify_event) + ie->len;
+            if (!ie->len || std::strncmp(ie->name, "event", 5)) continue;
+            std::string path = std::string("/dev/input/") + ie->name;
+            if (ie->mask & IN_DELETE) {
+                std::lock_guard<std::mutex> lk(devMx_);
+                for (auto& d : devs_)
+                    if (d->path == path && *ng < 32 && std::find(gone, gone + *ng, d.get()) == gone + *ng) gone[(*ng)++] = d.get();
+            } else {
+                addDevice(path);     // IN_CREATE, or IN_ATTRIB once udev has set its permissions
+            }
+        }
+    }
+}
+
+bool LinuxEngine::readDevice(Dev* d) {
+    input_event buf[64];
+    for (;;) {
+        ssize_t r = ::read(d->fd, buf, sizeof buf);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN;              // ENODEV: unplugged
+        }
+        int n = (int)(r / (ssize_t)sizeof(input_event));
+        for (int i = 0; i < n; i++) {
+            if (!d->rd.feed(buf[i])) continue;
+            // The mouse in use decides the device profile.
+            int prof = d->prof.load(std::memory_order_relaxed);
+            if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; run(std::move(c)); }
+            bool wake;
+            { std::lock_guard<std::mutex> lk(coreMx_); wake = core_.onReport(d->rd.rep, monoMs()); }
+            d->rd.rep.clear();
+            if (wake) signalFd(framefd_);
+        }
+        if (r < (ssize_t)sizeof buf) return true;  // drained: epoll will say when there is more
+    }
+}
+
+// ---- frame thread ---------------------------------------------------------------------
+void LinuxEngine::frameLoop() {
+    bool wasParked = true;
+    double prev = monoMs(), nextDue = 0;
+    while (running_) {
+        const double frameMs = 1000.0 / frameHz_.load();
+        double now = monoMs();
+        // Waking from a park, the first frame moves a full frame's worth at once: the
+        // glide starts the moment the notch arrives instead of one frame later.
+        double dt = wasParked ? frameMs : std::min(now - prev, 100.0);
+        prev = now;
+        double wait;
+        { std::lock_guard<std::mutex> lk(coreMx_); wait = core_.tick(now, dt); core_.parked = wait != 0.0; }
+        pollfd pf{ framefd_, POLLIN, 0 };
+        if (wait == 0.0) {
+            // Pace to an absolute deadline so frames go out evenly spaced.
+            nextDue = (wasParked || nextDue == 0) ? now + frameMs : nextDue + frameMs;
+            if (nextDue < now) nextDue = now + frameMs;
+            wasParked = false;
+            double left = nextDue - monoMs();
+            if (left > 0) {
+                timespec ts{ (time_t)(left / 1000), (long)(std::fmod(left, 1000.0) * 1e6) };
+                if (ppoll(&pf, 1, &ts, nullptr) > 0) drainFd(framefd_);
+            }
+        } else {
+            wasParked = true; nextDue = 0;
+            timespec ts{ 0, 0 };
+            if (!std::isinf(wait)) ts = { (time_t)(wait / 1000), (long)(std::fmod(wait, 1000.0) * 1e6) };
+            if (ppoll(&pf, 1, std::isinf(wait) ? nullptr : &ts, nullptr) > 0) drainFd(framefd_);
+        }
+    }
+}
+
+// ---- action thread --------------------------------------------------------------------
+void LinuxEngine::workerLoop() {
+    std::unique_lock<std::mutex> lk(qMx_);
+    for (;;) {
+        qCv_.wait(lk, [&] { return !q_.empty() || !running_; });
+        if (q_.empty()) return;                  // stopping, and everything is released
+        Cmd c = std::move(q_.front()); q_.pop_front();
+        bool stopping = !running_;
+        lk.unlock();
+        execute(c, stopping);
+        lk.lock();
+    }
+}
+
+void LinuxEngine::execute(Cmd& c, bool stopping) {
+    switch (c.kind) {
+    case Cmd::BtnUp: actions_->button(c.a, false); return;    // releases always go out, even when stopping
+    case Cmd::KeyUp: actions_->key(c.a, false); return;
+    default: break;
+    }
+    if (stopping) return;
+    switch (c.kind) {
+    case Cmd::Act: actions_->perform(c.a, c.b, c.text); break;
+    case Cmd::BtnDown: actions_->button(c.a, true); break;
+    case Cmd::KeyDown: actions_->key(c.a, true); break;
+    case Cmd::Zoom: actions_->zoom(c.a); break;
+    case Cmd::Pause: {                                         // "Pause smooly": flip the master switch and save it
+        PendingSave ps; bool on;
+        { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.enabled = !g_cfg.enabled; on = g_cfg.enabled != 0; ps = BuildSave(); }
+        WriteSave(ps);
+        refreshSnapshot();
+        notify(on ? L"smooly is back on" : L"smooly is paused");
+        if (ev_.settingsChangedByEngine) ev_.settingsChangedByEngine();
+        break;
+    }
+    case Cmd::DevRule: {                                       // the mouse in use asks for a profile
+        bool swapped;
+        { std::lock_guard<std::mutex> lk(g_mutex); g_rules.dev = c.a; swapped = SwapProfile(g_rules.wanted()); }
+        if (swapped) { refreshSnapshot(); if (ev_.profileChanged) ev_.profileChanged(); }
+        break;
+    }
+    default: break;
+    }
+}
+
+// ---- settings -------------------------------------------------------------------------
+void LinuxEngine::refreshSnapshot() {
+    std::vector<std::pair<Dev*, std::wstring>> names;
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (auto& d : devs_) if (d->caps.mouse) names.emplace_back(d.get(), fromUtf8(d->caps.name));
+    }
+    Config c; std::vector<BtnMap> m; std::vector<int> profs;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        c = g_cfg; m = g_maps;
+        for (auto& n : names) profs.push_back(deviceProfileFor(g_cfg, n.second));
+    }
+    {
+        std::lock_guard<std::mutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
+        for (size_t i = 0; i < names.size(); i++)
+            for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
+    }
+    fxFactor_ = kShakeSizeMul[clampIdx(c.shakeSize, 3, 1)];
+    std::lock_guard<std::mutex> lk(coreMx_);
+    core_.setSettings(std::move(c), std::move(m));
+}
+
+// The window in front changed (or the Apps list did): exclusions and the app's profile.
+void LinuxEngine::applyFront(const std::string& cls, const std::string& title) {
+    std::wstring wc = fromUtf8(cls), wt = fromUtf8(title);
+    // smooly's own settings window keeps whatever was active (the app tracks it itself).
+    if (wildMatch(L"*smooly*", wc.c_str())) return;
+    int flags; bool swapped;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        int i = ruleIndexFor(g_cfg, wc, wt);
+        flags = exclFlagsFor(g_cfg, i, !wc.empty() || !wt.empty());
+        g_rules.fg = profileFor(g_cfg, i);
+        swapped = SwapProfile(g_rules.wanted());
+    }
+    if (swapped) refreshSnapshot();
+    bool moved;
+    {
+        std::lock_guard<std::mutex> lk(appMx_);
+        moved = cls != frontCls_;
+        frontCls_ = cls; frontTitle_ = title;
+        if (!wc.empty()) lastApp_ = wc;
+    }
+    {
+        std::lock_guard<std::mutex> lk(coreMx_);
+        core_.setExcl(flags);
+        if (moved) core_.stopGlide();           // momentum never carries into another window
+    }
+    if (swapped && ev_.profileChanged) ev_.profileChanged();
+    if (moved && !wc.empty() && ev_.frontApp) ev_.frontApp(wc);
+}
+
+// ---- Hyprland -------------------------------------------------------------------------
+void LinuxEngine::queryRefresh() {
+    std::string r;
+    if (!hypr::request("j/monitors", &r)) return;
+    // Pair each monitor's refreshRate with its focused flag, in order.
+    std::vector<double> rates; std::vector<bool> focused;
+    for (size_t p = 0; (p = r.find("\"refreshRate\":", p)) != std::string::npos; p++) rates.push_back(std::atof(r.c_str() + p + 14));
+    for (size_t p = 0; (p = r.find("\"focused\":", p)) != std::string::npos; p++) {
+        size_t v = r.find_first_not_of(" ", p + 10);
+        focused.push_back(v != std::string::npos && r.compare(v, 4, "true") == 0);
+    }
+    double hz = 0;
+    for (size_t i = 0; i < rates.size(); i++) if (i < focused.size() && focused[i]) hz = rates[i];
+    if (hz <= 0 && !rates.empty()) hz = *std::max_element(rates.begin(), rates.end());
+    if (hz > 1) frameHz_ = (int)std::lround(std::min(240.0, std::max(60.0, hz)));
+}
+
+void LinuxEngine::hyprLoop() {
+    int backoff = 1000;
+    while (running_) {
+        std::string r;
+        if (hypr::request("j/activewindow", &r)) {
+            auto c = hypr::jsonStrings(r, "class"), t = hypr::jsonStrings(r, "title");
+            applyFront(c.empty() ? std::string() : c[0], t.empty() ? std::string() : t[0]);
+        }
+        queryRefresh();
+        int fd = hypr::connectEvents();
+        if (fd >= 0) {
+            hyprFd_ = fd;
+            if (!running_) ::shutdown(fd, SHUT_RDWR);
+            backoff = 1000;
+            std::string pending;
+            char buf[4096];
+            for (;;) {
+                ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                pending.append(buf, (size_t)n);
+                size_t nl;
+                while ((nl = pending.find('\n')) != std::string::npos) {
+                    std::string line = pending.substr(0, nl);
+                    pending.erase(0, nl + 1);
+                    std::string cls, title;
+                    if (hypr::parseActiveWindow(line, &cls, &title)) applyFront(cls, title);
+                    else if (!line.compare(0, 12, "focusedmon>>") || !line.compare(0, 14, "monitoradded>>")
+                             || !line.compare(0, 16, "monitorremoved>>") || !line.compare(0, 16, "configreloaded>>"))
+                        queryRefresh();
+                }
+            }
+            hyprFd_ = -1;
+            ::close(fd);
+        }
+        if (waitStop(backoff)) break;            // Hyprland restarting: reconnect, backing off
+        backoff = std::min(backoff * 2, 30000);
+    }
+}
+
+// Shake to locate on Hyprland: ease cursor:zoom_factor up while shaken, back to 1 after.
+// Parked on a condition variable the rest of the time.
+void LinuxEngine::effectLoop() {
+    double scale = 1.0, lastZ = 1.0;
+    std::unique_lock<std::mutex> lk(fxMx_);
+    while (running_) {
+        if (fxUntil_ <= 0 && scale <= 1.0) { fxCv_.wait(lk); continue; }
+        const double now = monoMs(), f = fxFactor_.load(), dt = 1.0 / 60.0;
+        const bool big = fxUntil_ > now;
+        const double target = big ? f : 1.0;
+        scale += (target - scale) * (1.0 - std::exp(-(target > scale ? kShakeGrowRate : kShakeShrinkRate) * dt));
+        if (big && scale > f - 0.03) scale = f;
+        if (!big && scale < 1.03) { scale = 1.0; fxUntil_ = 0; }
+        double z = 1.0 + (scale - 1.0) * 0.25;   // a gentle magnification for the pointer's growth
+        if (std::fabs(z - lastZ) >= 0.005 || (z == 1.0 && lastZ != 1.0)) {   // step only while it changes
+            lastZ = z;
+            char v[32]; std::snprintf(v, sizeof v, "%.3f", z);
+            lk.unlock(); hypr::keyword("cursor:zoom_factor", v); lk.lock();
+        }
+        fxCv_.wait_for(lk, std::chrono::milliseconds(16));
+    }
+    if (lastZ != 1.0) { lk.unlock(); hypr::keyword("cursor:zoom_factor", "1"); }
+}
+
+// ---- queries --------------------------------------------------------------------------
+std::vector<DeviceInfo> LinuxEngine::mice() {
+    std::vector<DeviceInfo> out;
+    std::lock_guard<std::mutex> lk(devMx_);
+    for (auto& d : devs_) {
+        if (!d->caps.mouse) continue;
+        DeviceInfo di; di.name = fromUtf8(d->caps.name); di.id = di.name; di.grabbed = d->grabbed;
+        out.push_back(di);
+    }
+    return out;
+}
+
+std::vector<std::wstring> LinuxEngine::runningApps() {
+    std::vector<std::wstring> out;
+    std::string r;
+    if (hyprland_ && hypr::request("j/clients", &r)) {
+        for (auto& c : hypr::jsonStrings(r, "class")) {
+            std::wstring w = fromUtf8(c);
+            if (!w.empty() && std::find(out.begin(), out.end(), w) == out.end() && !wildMatch(L"*smooly*", w.c_str())) out.push_back(w);
+        }
+        std::sort(out.begin(), out.end());
+    }
+    return out;
+}
+
+std::wstring LinuxEngine::status() {
+    std::wstring grabbed, left;
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (auto& d : devs_) {
+            if (!d->caps.mouse) continue;
+            std::wstring& s = d->grabbed ? grabbed : left;
+            if (!s.empty()) s += L", ";
+            s += fromUtf8(d->caps.name);
+        }
+    }
+    std::wstring st;
+    if (!running_) st = L"Not running. ";
+    st += grabbed.empty() ? L"No mouse to drive yet (plug one in and smooly picks it up)." : L"Driving: " + grabbed + L".";
+    if (!left.empty()) st += L" Left alone: " + left + L".";
+    st += L" Desktop: " + fromUtf8(desktop_.empty() ? "unknown" : desktop_) + L".";
+    std::lock_guard<std::mutex> lk(appMx_);
+    if (!frontCls_.empty()) st += L" In front: " + fromUtf8(frontCls_) + L".";
+    else if (!hyprland_ && !x11focus_) st += L" The app in front isn't visible to smooly on this desktop, so app rules don't apply.";
+    {
+        std::lock_guard<std::mutex> lk2(coreMx_);
+        if (!core_.cfg().enabled) st += L" Paused.";
+    }
+    return st;
+}
+
+// ---- launch at login: an XDG autostart entry -------------------------------------------
+static std::string autostartPath() {
+    const char* x = std::getenv("XDG_CONFIG_HOME");
+    const char* h = std::getenv("HOME");
+    std::string base = x && *x ? x : std::string(h ? h : "") + "/.config";
+    return base + "/autostart/smooly.desktop";
+}
+static std::string selfExe() {
+    if (const char* ai = std::getenv("APPIMAGE")) if (*ai) return ai;     // the AppImage, not its mount
+    char buf[4096]; ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = 0; std::string p = buf;
+        size_t sl = p.find_last_of('/');
+        if (p.substr(sl + 1) == "smooly") return p;
+    }
+    return "smooly";
+}
+
+bool LinuxEngine::isStartupOn() {
+    FILE* f = std::fopen(autostartPath().c_str(), "r");
+    if (!f) return false;
+    char line[512]; bool on = true;
+    while (std::fgets(line, sizeof line, f))
+        if (!std::strncmp(line, "Hidden=true", 11) || !std::strncmp(line, "X-GNOME-Autostart-enabled=false", 31)) on = false;
+    std::fclose(f);
+    return on;
+}
+
+void LinuxEngine::setStartup(bool on) {
+    std::string p = autostartPath();
+    if (!on) { ::unlink(p.c_str()); return; }
+    std::string dir = p.substr(0, p.find_last_of('/'));
+    for (size_t i = 1; i <= dir.size(); i++) if (i == dir.size() || dir[i] == '/') ::mkdir(dir.substr(0, i).c_str(), 0755);
+    std::string exe = selfExe();
+    if (exe.find(' ') != std::string::npos) exe = "\"" + exe + "\"";
+    std::string tmp = p + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "[Desktop Entry]\nType=Application\nName=smooly\nComment=Smooth scrolling and mouse buttons\n"
+                    "Exec=%s --background\nIcon=smooly\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", exe.c_str());
+    bool ok = std::fclose(f) == 0;
+    if (ok) std::rename(tmp.c_str(), p.c_str()); else ::unlink(tmp.c_str());
+}
+
+} // namespace lnx
+
+std::unique_ptr<Engine> createEngine() { return std::make_unique<lnx::LinuxEngine>(); }
+
+} // namespace smooly

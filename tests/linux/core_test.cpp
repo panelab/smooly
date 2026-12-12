@@ -1,0 +1,450 @@
+// The Linux engine's input logic with a fake clock and a recording Host: wheel emission,
+// the button state machine, shake detection, app rules and the config migration.
+#include "core.h"
+#include "rules.h"
+#include "migrate.h"
+#include "ini.h"
+#include "check.h"
+#include <chrono>
+#include <cstdio>
+#include <unistd.h>
+#include <vector>
+
+using namespace smooly::lnx;
+
+struct FakeHost : Host {
+    long hi = 0, hiH = 0, lo = 0, loH = 0, writes = 0, relX = 0;
+    std::vector<input_event> keys;        // EV_KEY on the pointer
+    std::vector<Cmd> cmds;
+    int modState = 0, shakes = 0, captures = 0, lastCapture = 0, seens = 0;
+    void pointer(const input_event* ev, int n) override {
+        writes++;
+        CHECK(n > 0 && ev[n - 1].type == EV_SYN);          // every batch is a whole frame
+        for (int i = 0; i < n; i++) {
+            const input_event& e = ev[i];
+            if (e.type == EV_REL && e.code == REL_WHEEL_HI_RES) hi += e.value;
+            if (e.type == EV_REL && e.code == REL_WHEEL) lo += e.value;
+            if (e.type == EV_REL && e.code == REL_HWHEEL_HI_RES) hiH += e.value;
+            if (e.type == EV_REL && e.code == REL_HWHEEL) loH += e.value;
+            if (e.type == EV_KEY) keys.push_back(e);
+            if (e.type == EV_REL && e.code == REL_X) relX += e.value;
+        }
+    }
+    void keyboard(const input_event*, int) override {}
+    void run(Cmd&& c) override { cmds.push_back(std::move(c)); }
+    int  mods() override { return modState; }
+    void shake(double) override { shakes++; }
+    void captured(int code) override { captures++; lastCapture = code; }
+    void seen() override { seens++; }
+    void notify(const std::wstring&) override {}
+    int acts(int a) const { int n = 0; for (auto& c : cmds) if (c.kind == Cmd::Act && c.a == a) n++; return n; }
+};
+
+static Config baseCfg() {
+    Config c;
+    c.smoothness = 3; c.speedPx = 150; c.accelAmt = 0; c.glide = 100;
+    c.shake = 0; c.stopRev = 1;
+    return c;
+}
+static Report wheel(int units) { Report r; r.wheel = units; return r; }
+static Report hwheel(int units) { Report r; r.hwheel = units; return r; }
+static Report button(int code, int v) { Report r; r.btn[0] = { (uint16_t)code, v }; r.nbtn = 1; return r; }
+static Report motion(int dx, int dy) { Report r; r.dx = dx; r.dy = dy; return r; }
+
+// Run frames at 120 Hz from t0 to t1 on a fake clock.
+static double frames(Core& core, double t0, double t1) {
+    const double f = 1000.0 / 120.0;
+    double t = t0;
+    for (; t < t1; t += f) core.tick(t, f);
+    return t;
+}
+
+static void testWheelEmission() {
+    // N detents, spaced, accel off: exactly N * speedPx hi-res units and N*speedPx/120 legacy detents.
+    for (int smooth = 1; smooth <= 5; smooth++) {
+        for (int N : { 1, 3, 7, 20 }) {
+            FakeHost h; Core core(h);
+            Config c = baseCfg(); c.smoothness = smooth;
+            core.setSettings(c, {});
+            double t = 0;
+            for (int i = 0; i < N; i++) { core.onReport(wheel(-120), t); t = frames(core, t, t + 90); }   // 90 ms apart: mid-glide
+            t = frames(core, t, t + 3000);
+            CHECK_EQ(h.hi, -150L * N);
+            CHECK_EQ(h.lo, -(150L * N) / 120);
+            CHECK(!core.busy());
+            CHECK(std::isinf(core.tick(t, 8.3)));            // nothing in flight: the frame thread parks
+        }
+    }
+    {   // A hi-res wheel: one detent as 8 events of 15 units is still exactly one step.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        double t = 0;
+        for (int k = 0; k < 8; k++) { core.onReport(wheel(15), t); t = frames(core, t, t + 4); }
+        frames(core, t, t + 3000);
+        CHECK_EQ(h.hi, 150L);
+        CHECK_EQ(h.lo, 1L);
+    }
+    {   // Smoothing spreads a detent over many frames, it doesn't send it at once.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.onReport(wheel(120), 0);
+        CHECK_EQ(h.hi, 0L);                                  // nothing yet: the frame thread pays it out
+        CHECK_EQ(core.tick(0, 8.33), 0.0);                   // ...at frame rate while busy
+        CHECK(h.hi > 0 && h.hi < 150);
+        long writes0 = h.writes;
+        frames(core, 8.33, 3000);
+        CHECK(h.writes - writes0 > 10);
+        CHECK_EQ(h.hi, 150L);
+    }
+    {   // Reverse flips it; reverseH only the tilt wheel; horizontal speed multiplies.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.reverse = 1; c.hspeed = 0;   // 1.0x horizontal
+        core.setSettings(c, {});
+        core.onReport(wheel(120), 0); double t = frames(core, 0, 2000);
+        CHECK_EQ(h.hi, -150L);
+        core.onReport(hwheel(120), t); frames(core, t, t + 2000);
+        CHECK_EQ(h.hiH, 150L);
+    }
+    {   // Smoothing off: passed straight through (in the same report), reverse still applied.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.smoothness = 0; c.reverse = 1;
+        core.setSettings(c, {});
+        bool wake = core.onReport(wheel(120), 0);
+        CHECK(!wake);
+        CHECK_EQ(h.hi, -120L);
+        CHECK_EQ(h.lo, -1L);
+    }
+    {   // Ctrl + wheel on "Native": unsmoothed, so one detent is one zoom step.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        h.modState = 1;
+        core.onReport(wheel(120), 0);
+        CHECK_EQ(h.hi, 120L);
+        CHECK_EQ(h.lo, 1L);
+        CHECK(!core.busy());
+    }
+    {   // Ctrl on Turbo: smoothed, turbo/10 times further.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.modCtrl = 1; c.turbo = 30;
+        core.setSettings(c, {});
+        h.modState = 1;
+        core.onReport(wheel(120), 0); frames(core, 0, 3000);
+        CHECK_EQ(h.hi, 450L);
+    }
+    {   // Acceleration: a fast burst goes further than the same detents spread out.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.accelAmt = 16;
+        core.setSettings(c, {});
+        double t = 0;
+        for (int i = 0; i < 6; i++) { core.onReport(wheel(120), t); t = frames(core, t, t + 40); }
+        frames(core, t, t + 3000);
+        CHECK(h.hi > 6 * 150);
+    }
+    {   // A detent against a running glide stops it (stopRev) instead of reversing.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.onReport(wheel(120), 0); double t = frames(core, 0, 30);
+        long before = h.hi;
+        core.onReport(wheel(-120), t); frames(core, t, t + 2000);
+        CHECK(h.hi >= before && h.hi < 150);
+    }
+    {   // "Scroll in whole notches" apps get multiples of 120 only, and the total still adds up.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.setExcl(4);
+        core.onReport(wheel(120), 0); core.onReport(wheel(120), 1);
+        frames(core, 1, 3000);
+        CHECK_EQ(h.hi % 120, 0L);
+        CHECK_EQ(h.hi, 360L);     // 300 owed: the last half notch rounds up, as on Windows
+    }
+    {   // "Ignore scrolling" app: raw detents pass through.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.setExcl(1);
+        core.onReport(wheel(120), 0);
+        CHECK_EQ(h.hi, 120L);
+        CHECK(!core.busy());
+    }
+    {   // Master switch off: everything passes, nothing smoothed.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.enabled = 0;
+        core.setSettings(c, {});
+        core.onReport(wheel(240), 0);
+        CHECK_EQ(h.hi, 240L);
+        CHECK_EQ(h.lo, 2L);
+    }
+}
+
+static std::vector<BtnMap> backMap(int click, int dbl, int hold) {
+    BtnMap m; m.button = 4;
+    m.act[T_CLICK] = click; m.act[T_DBL] = dbl; m.act[T_HOLD] = hold;
+    return { m };
+}
+
+static void testButtons() {
+    {   // Click with a double mapped: deferred until the double-click window closes.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        CHECK_EQ(core.pressedButton(), 4);
+        CHECK(h.keys.empty());                               // swallowed
+        CHECK(std::fabs(core.tick(0, 0) - 220.0) < 1e-6);    // the frame thread sleeps until the hold delay
+        core.onReport(button(BTN_SIDE, 0), 50);
+        CHECK(h.keys.empty());
+        CHECK_EQ(h.acts(2), 0);
+        double w = core.tick(50, 0);
+        CHECK(std::fabs(w - 260.0) < 1e-6);                  // until the double-click window closes
+        core.tick(309, 0);
+        CHECK_EQ(h.acts(2), 0);
+        core.tick(310, 0);
+        CHECK_EQ(h.acts(2), 1);
+        CHECK_EQ(h.acts(3), 0);
+        CHECK(std::isinf(core.tick(311, 0)));
+    }
+    {   // Double click: fires at the second release (the top of the cycle), no single click.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+        core.onReport(button(BTN_SIDE, 1), 0);   core.onReport(button(BTN_SIDE, 0), 50);
+        core.tick(60, 0);
+        core.onReport(button(BTN_SIDE, 1), 100); core.onReport(button(BTN_SIDE, 0), 150);
+        CHECK_EQ(h.acts(3), 1);
+        core.tick(1000, 0);
+        CHECK_EQ(h.acts(2), 0);
+    }
+    {   // Hold: fires once the hold delay passes, nothing on release.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.tick(219, 0);
+        CHECK_EQ(h.acts(25), 0);
+        core.tick(220, 0);
+        CHECK_EQ(h.acts(25), 1);
+        core.onReport(button(BTN_SIDE, 0), 400);
+        core.tick(1000, 0);
+        CHECK_EQ(h.acts(2), 0); CHECK_EQ(h.acts(3), 0); CHECK_EQ(h.acts(25), 1);
+    }
+    {   // Hold delay setting and per-button override.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.holdDelay = 3;               // 500 ms
+        core.setSettings(c, backMap(2, 0, 25));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.tick(400, 0); CHECK_EQ(h.acts(25), 0);
+        core.tick(500, 0); CHECK_EQ(h.acts(25), 1);
+    }
+    {   // Click only: acts on the press, no waiting.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 0, 0));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        CHECK_EQ(h.acts(2), 1);
+        core.onReport(button(BTN_SIDE, 0), 30);
+        CHECK_EQ(h.acts(2), 1);
+        CHECK(h.keys.empty());
+    }
+    {   // Default click with a hold mapped: a short press gives the native click back.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(0, 0, 25));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(button(BTN_SIDE, 0), 80);
+        CHECK_EQ(h.acts(4), 1);                              // Back
+    }
+    {   // Hold repeat.
+        FakeHost h; Core core(h);
+        auto maps = backMap(0, 0, 47); maps[0].rep = 1;
+        core.setSettings(baseCfg(), maps);
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.tick(220, 0);
+        CHECK_EQ(h.acts(47), 1);
+        core.tick(220 + kHoldRepeatMs * 3, 0);
+        CHECK_EQ(h.acts(47), 2);
+        core.tick(220 + kHoldRepeatMs * 4, 0);
+        CHECK_EQ(h.acts(47), 3);
+        core.onReport(button(BTN_SIDE, 0), 1000);
+        core.tick(2000, 0);
+        CHECK_EQ(h.acts(47), 3);
+    }
+    {   // A plain left / right click always passes; unmapped buttons too.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 0, 0));
+        core.onReport(button(BTN_LEFT, 1), 0); core.onReport(button(BTN_LEFT, 0), 10);
+        core.onReport(button(BTN_RIGHT, 1), 20); core.onReport(button(BTN_RIGHT, 0), 30);
+        core.onReport(button(BTN_MIDDLE, 1), 40); core.onReport(button(BTN_MIDDLE, 0), 50);
+        CHECK_EQ((int)h.keys.size(), 6);
+        CHECK(h.cmds.empty());
+    }
+    {   // Ctrl + Back variant beats plain Back; a chord with the left button held.
+        FakeHost h; Core core(h);
+        BtnMap plain; plain.button = 4; plain.act[T_CLICK] = 2;
+        BtnMap ctrl;  ctrl.button = 4; ctrl.mods = 1; ctrl.act[T_CLICK] = 3;
+        BtnMap chord; chord.button = 4; chord.with = 1; chord.act[T_CLICK] = 33;
+        BtnMap ctrlLeft; ctrlLeft.button = 1; ctrlLeft.mods = 1; ctrlLeft.act[T_CLICK] = 36;
+        core.setSettings(baseCfg(), { plain, ctrl, chord, ctrlLeft });
+        h.modState = 1;
+        core.onReport(button(BTN_SIDE, 1), 0); core.onReport(button(BTN_SIDE, 0), 10);
+        CHECK_EQ(h.acts(3), 1); CHECK_EQ(h.acts(2), 0);
+        core.onReport(button(BTN_LEFT, 1), 20);              // Ctrl + left: managed variant
+        CHECK_EQ(h.acts(36), 1);
+        core.onReport(button(BTN_LEFT, 0), 30);
+        CHECK(h.keys.empty());
+        h.modState = 0;
+        core.onReport(button(BTN_LEFT, 1), 100);             // plain left: native, and held...
+        CHECK_EQ((int)h.keys.size(), 1);
+        core.onReport(button(BTN_SIDE, 1), 110);             // ...so Back is the chord variant
+        CHECK_EQ(h.acts(33), 1);
+        core.onReport(button(BTN_SIDE, 0), 120); core.onReport(button(BTN_LEFT, 0), 130);
+        CHECK_EQ((int)h.keys.size(), 2);
+    }
+    {   // Capture mode: reported and swallowed.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.setCapture(true);
+        h.modState = 2;
+        core.onReport(button(BTN_EXTRA, 1), 0); core.onReport(button(BTN_EXTRA, 0), 10);
+        CHECK_EQ(h.captures, 1);
+        CHECK_EQ(h.lastCapture, 5 | (2 << 4));
+        CHECK(h.keys.empty());
+        core.onReport(hwheel(-120), 20);
+        CHECK_EQ(h.lastCapture, 6);
+    }
+    {   // Debounce: a bounce within the window is dropped with its release.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.debounce = 1;                // 35 ms
+        core.setSettings(c, {});
+        core.onReport(button(BTN_MIDDLE, 1), 0); core.onReport(button(BTN_MIDDLE, 0), 50);
+        core.onReport(button(BTN_MIDDLE, 1), 60); core.onReport(button(BTN_MIDDLE, 0), 70);   // chatter
+        core.onReport(button(BTN_MIDDLE, 1), 200); core.onReport(button(BTN_MIDDLE, 0), 260);
+        CHECK_EQ((int)h.keys.size(), 4);
+    }
+    {   // Click + Scroll = horizontal: swallows the click and scrolls sideways.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 5; m.scroll = 1;
+        Config c = baseCfg(); c.hspeed = 0;
+        core.setSettings(c, { m });
+        core.onReport(button(BTN_EXTRA, 1), 0);
+        core.onReport(wheel(120), 10);
+        core.onReport(button(BTN_EXTRA, 0), 20);
+        frames(core, 20, 3000);
+        CHECK_EQ(h.hiH, -150L);                              // wheel up = left
+        CHECK_EQ(h.hi, 0L);
+        CHECK(h.keys.empty() && h.cmds.empty());             // no click on release
+    }
+    {   // Click + Drag = Scroll (pan): the pointer freezes and the content moves; a fast
+        // release coasts.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 5; m.drag = 1;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_EXTRA, 1), 0);
+        double t = 0;
+        long moved = 0;
+        for (int i = 0; i < 20; i++) { t += 8; Report r = motion(0, 10); core.onReport(r, t); core.tick(t, 8); }
+        moved = h.hi;
+        CHECK(moved > 0);
+        core.onReport(button(BTN_EXTRA, 0), t + 1);
+        frames(core, t + 1, t + 3000);
+        CHECK(h.hi > moved);                                 // inertia
+        CHECK(h.keys.empty());
+    }
+    {   // Click + Drag = Gesture: a flick right fires T_GR mid-drag, no click after.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 7; m.act[T_GR] = 23; m.act[T_CLICK] = 4;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 1; i <= 5; i++) core.onReport(motion(10, 1), i * 5.0);
+        CHECK_EQ(h.acts(23), 1);
+        core.onReport(button(BTN_SIDE, 0), 50);
+        CHECK_EQ(h.acts(4), 0);
+    }
+    {   // Precision drag scales the motion, keeping the fraction.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 6;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 0; i < 100; i++) core.onReport(motion(1, 0), i + 1.0);
+        CHECK(h.relX >= 34 && h.relX <= 35);                 // 100 px of hand at 0.35
+        core.onReport(button(BTN_SIDE, 0), 200);
+        CHECK(h.keys.empty());
+    }
+}
+
+static void testShake() {
+    ShakeDetector d;
+    CHECK(!d.feed(20, 0, 6, 3, 600));
+    CHECK(!d.feed(-20, 50, 6, 3, 600));
+    CHECK(!d.feed(20, 100, 6, 3, 600));
+    CHECK(d.feed(-20, 150, 6, 3, 600));                      // third reversal inside 600 ms
+    ShakeDetector slow;
+    for (int i = 0; i < 8; i++) CHECK(!slow.feed(i % 2 ? -20 : 20, i * 400.0, 6, 3, 600));
+    ShakeDetector jitter;
+    for (int i = 0; i < 10; i++) CHECK(!jitter.feed(i % 2 ? -2 : 2, i * 10.0, 6, 3, 600));
+    ShakeDetector sweep;
+    for (int i = 0; i < 20; i++) CHECK(!sweep.feed(30, i * 8.0, 6, 3, 600));
+
+    FakeHost h; Core core(h);
+    Config c = baseCfg(); c.shake = 1; c.shakeSens = 1;
+    core.setSettings(c, {});
+    for (int i = 0; i < 6; i++) core.onReport(motion(i % 2 ? -25 : 25, 0), i * 40.0);
+    CHECK(h.shakes >= 1);
+    FakeHost h2; Core off(h2);
+    off.setSettings(baseCfg(), {});
+    for (int i = 0; i < 6; i++) off.onReport(motion(i % 2 ? -25 : 25, 0), i * 40.0);
+    CHECK_EQ(h2.shakes, 0);
+}
+
+static void testRules() {
+    Config c;
+    c.exclude = { L"steam_app_*", L"class:firefox", L"title:*Figma*", L"device:Logitech*", L"gimp" };
+    c.exclMode = { 0, 1, 2, kExclUseProfile, kExclWholeNotch };
+    c.exclProf = { 0, 0, 0, 7, 0 };
+    CHECK_EQ(ruleIndexFor(c, L"steam_app_123", L""), 0);
+    CHECK_EQ(exclFlagsFor(c, 0, true), 3);
+    CHECK_EQ(ruleIndexFor(c, L"Firefox", L"x"), 1);
+    CHECK_EQ(exclFlagsFor(c, 1, true), 1);
+    CHECK_EQ(ruleIndexFor(c, L"chromium", L"Figma - Design"), 2);
+    CHECK_EQ(exclFlagsFor(c, 2, true), 2);
+    CHECK_EQ(ruleIndexFor(c, L"Logitech MX", L""), -1);     // device rules never match a window
+    CHECK_EQ(exclFlagsFor(c, ruleIndexFor(c, L"gimp", L""), true), 4);
+    CHECK_EQ(exclFlagsFor(c, -1, true), 0);
+    c.onlyListed = 1;
+    CHECK_EQ(exclFlagsFor(c, -1, true), 3);
+    CHECK_EQ(exclFlagsFor(c, -1, false), 0);                 // unknown front app: nothing applies
+}
+
+static void testMigration() {
+    char dir[] = "/tmp/smooly-migrate-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false); return; }
+    std::wstring ini = fromUtf8(std::string(dir) + "/config.ini");
+    const char* toml =
+        "enabled = true\n[scroll]\nsmoothness = \"very-high\"  # comment\nspeed = \"high\"\naccel = \"off\"\n"
+        "natural = true\nhorizontal = false\nshift_horizontal = false\nhorizontal_speed = \"fast\"\n"
+        "ctrl = \"turbo\"\nalt = \"precise\"\n[shake]\nenabled = false\n[exclude]\nclasses = [\n  \"gamescope\",\n  \"steam_app_*\",\n]\n"
+        "[[button]]\non = \"back\"\nclick = \"copy\"\n";
+    CHECK(smooly::migrateLegacyToml(toml, ini));
+    Ini f; CHECK(f.load(ini));
+    CHECK_EQ(f.getInt(L"scroll", L"smoothness", -1), 4);
+    CHECK_EQ(f.getInt(L"scroll", L"speedPx", -1), 240);
+    CHECK_EQ(f.getInt(L"scroll", L"accelAmt", -1), 0);
+    CHECK_EQ(f.getInt(L"scroll", L"reverse", -1), 1);
+    CHECK_EQ(f.getInt(L"scroll", L"tilt", -1), 1);
+    CHECK_EQ(f.getInt(L"scroll", L"shiftHoriz", -1), 0);
+    CHECK_EQ(f.getInt(L"scroll", L"hspeed", -1), 2);
+    CHECK_EQ(f.getInt(L"scroll", L"modCtrl", -1), 1);
+    CHECK_EQ(f.getInt(L"scroll", L"modAlt", -1), 2);
+    CHECK_EQ(f.getInt(L"scroll", L"shake", -1), 0);
+    CHECK_EQ(f.getInt(L"scroll", L"enabled", -1), 1);
+    CHECK_EQ(f.getInt(L"exclude", L"count", -1), 2);
+    CHECK(f.getStr(L"exclude", L"e1") == L"steam_app_*");
+    std::remove((std::string(dir) + "/config.ini").c_str());
+    rmdir(dir);
+}
+
+// Hot-path cost of one report through the core (motion only, and a wheel notch).
+static void benchHotPath() {
+    FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+    const int N = 2000000;
+    auto t0 = std::chrono::steady_clock::now();
+    Report r = motion(3, -2);
+    for (int i = 0; i < N; i++) core.onReport(r, i * 1.0);
+    auto t1 = std::chrono::steady_clock::now();
+    double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
+    std::printf("hot path: %.1f ns per motion report (core only, no syscalls)\n", ns);
+    t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < N; i++) { core.onReport(wheel(i % 2 ? 120 : -120), i * 300.0); core.tick(i * 300.0 + 8, 8); }
+    t1 = std::chrono::steady_clock::now();
+    std::printf("hot path: %.1f ns per wheel report + one frame\n", std::chrono::duration<double, std::nano>(t1 - t0).count() / N);
+}
+
+int main() {
+    testWheelEmission();
+    testButtons();
+    testShake();
+    testRules();
+    testMigration();
+    benchHotPath();
+    return finish("linux_core");
+}
