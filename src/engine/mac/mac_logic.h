@@ -4,7 +4,9 @@
 //   GlideOut   one animation frame of physics output (wheel units) -> whole pixels and the
 //              gesture scroll phase to stamp on the synthetic continuous scroll event
 //   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
+//   FramePacer when each frame of a glide goes out, against the display's vsync
 //   pickMap    which BtnMap a press belongs to
+//   HoverCache when to ask again which window the pointer is over; rulePid: whose rules apply
 //   gestSlot   which flick slot a Gesture drag lands in
 //
 // Sign conventions are macOS's own throughout: axis 1 positive = scroll up (content
@@ -91,6 +93,74 @@ struct NotchOut {
     }
 };
 
+// ---- frames locked to the display -------------------------------------------------------
+// When each frame of a glide goes out, given the display link's vsync times.
+//
+// An app takes the scroll events that reached it once per frame of its own, at a vsync. Two
+// events inside one of its frames move the page twice in that frame and none in the next
+// leaves it standing: judder, even with the right number of events a second. So frames go
+// out once per refresh, at a fixed point between vsyncs (a slot).
+//
+// The slot is three quarters of a period after the link's vsync. Measured on a 120 Hz panel:
+//   - An app's frames start at a vsync or half a period after one (two display links, even
+//     in one process, can run half a period apart). A quarter period after a half-period
+//     point is as far from both lines as a slot can be.
+//   - Of the two such points, the one in the first half is no good: for about 4 ms after a
+//     vsync the window server holds posted events until its own frame is done (1 to 4 ms,
+//     different every frame), which drops them right onto the half-period line. In the
+//     second half an event is through in 0.1 ms.
+//   - Moving the slot half a period in mid-glide does not help: the display's cadence moves
+//     after it within three frames.
+// The slot is remembered between glides (the link's clock and the display's drift apart by
+// a few millionths), so the next glide need not wait for the link's first vsync.
+//
+// The first frame: with a slot known, a glide that starts in the quarter period after one
+// sends its first frame at once (it reaches the app a frame sooner, whichever line the app
+// has); any other start waits for the slot, 5/6 of a period at most, since sending at once
+// would gain nothing or cost a doubled frame. With no slot known the first frame goes at
+// once and the link's first vsync places the next.
+//
+// All times are in ms on one clock; `last` is the slot itself, not when the timer fired, so
+// the physics steps by whole periods and the pixels do not wobble with the scheduler.
+struct FramePacer {
+    static constexpr double kKeepMs = 300000.0;   // how long a slot stays known without a vsync
+    double last = 0.0;       // when the last frame went out
+    bool   locked = false;   // `last` is a slot (not a frame sent at once)
+    double anchor = 0.0;     // a slot: every slot is anchor + n periods
+    double anchorP = 0.0;    // the period it was learnt at (0 = no slot known)
+    double anchorAt = 0.0;   // when a vsync last confirmed it
+    static double slack(double p) { return p < 8.4 ? p / 12.0 : 0.7; }   // where an app draws its line is known to this much
+    void forget() { anchorP = 0.0; }
+    // A glide starts. True = send the first frame now. False = it waits for *slot.
+    bool begin(double now, double p, double* slot) {
+        if (anchorP > 0.0 && std::fabs(p - anchorP) < 0.01 * p && now >= anchorAt && now - anchorAt < kKeepMs) {
+            const double s = anchor + std::ceil((now - anchor) / p) * p;
+            if (s - now <= 0.75 * p + slack(p)) { last = s - p; locked = true; *slot = s; return false; }
+        } else anchorP = 0.0;
+        last = now; locked = false; *slot = 0.0;
+        return true;
+    }
+    void ran(double slot) { last = slot; locked = true; }
+    // A vsync at `g`, period `p`. Returns the slot of the next frame (it may be `now` or
+    // just past: run it at once) and the time that frame steps the physics by in *dt.
+    double next(double g, double p, double now, double* dt) {
+        const double q = p * 0.25;
+        anchor = g + 3.0 * q; anchorP = p; anchorAt = now;
+        const double late = q - slack(p);            // how far past a slot a frame may still go out
+        double s;
+        if (!locked) {
+            s = anchor + std::ceil((last + 2.0 * q - anchor) / p) * p;   // half a period after the frame sent at once, at least
+            while (s + late <= now) s += p;
+            *dt = p;                                 // the frame sent at once stepped one period too
+        } else {
+            s = anchor + std::ceil((last + 3.0 * q - anchor) / p) * p;   // one period on (1.5 if the link moved half a period)
+            while (s + late <= now) s += p;          // missed it: the physics steps the time that passed
+            *dt = s - last;
+        }
+        return s;
+    }
+};
+
 // The map a press belongs to: the most specific one whose modifiers and chord partner
 // match (Ctrl + Back beats Back). Plain left and right are never managed on macOS (only
 // their modifier / chord variants), so a normal click always works. -1 = none.
@@ -154,6 +224,41 @@ struct TrackpadShaper {
 // (event.isDirectionInvertedFromDevice is true under the system's Natural scrolling).
 inline bool trackpadFlip(int tpDir, bool systemNatural) {
     return (tpDir == 1 && !systemNatural) || (tpDir == 2 && systemNatural);
+}
+
+// ---- the app under the pointer ----------------------------------------------------------
+// A wheel or button event goes to the window under the pointer, but at a session tap its
+// target process is the app in front. Taken at its word, an app's rules were applied to
+// other apps' windows while it was in front, and with smooly's own window in front nothing
+// was smoothed anywhere. So the engine asks the window server which window the pointer is
+// over, and HoverCache says when the last answer still stands:
+//   pointer still     for kHoverStillMs (a window can open or close under it)
+//   pointer moving    for kHoverMoveMs, so a scroll while moving asks 20 times a second at most
+//   gen changed       never (another app came to the front)
+static const double kHoverStillMs = 1000.0, kHoverMoveMs = 50.0;
+struct HoverCache {
+    double x = 0, y = 0, at = 0; int gen = -1; long pid = 0;
+    bool   valid = false;
+    bool fresh(double px, double py, double nowMs, int g) const {
+        if (!valid || g != gen) return false;
+        const double age = nowMs - at;
+        if (age < 0) return false;
+        return (px == x && py == y) ? age < kHoverStillMs : age < kHoverMoveMs;
+    }
+    void set(double px, double py, double nowMs, int g, long p) { x = px; y = py; at = nowMs; gen = g; pid = p; valid = true; }
+};
+
+// Event locations are in global display coordinates (origin at the top left of the main
+// display, y down); AppKit's screen coordinates start at its bottom left, y up.
+inline double cgToAppKitY(double y, double mainDisplayHeight) { return mainDisplayHeight - y; }
+
+// The process whose Apps-list rules an event gets: the owner of the window under the
+// pointer (`hover`, 0 = not known), else the event's own target. `own` back means smooly's
+// own window (always native). 0 means fall back to the app in front: also when the target
+// is smooly itself, since being in front does not put the pointer over its window.
+inline long rulePid(long hover, long target, long own) {
+    if (hover > 0) return hover;
+    return target == own ? 0 : target;
 }
 
 }} // namespace smooly::mac

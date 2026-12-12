@@ -7,6 +7,8 @@ target_link_libraries(smooly_engine_mac PUBLIC
   "-framework CoreFoundation"
   "-framework AppKit"
   "-framework IOKit"
-  "-framework Carbon")
+  "-framework Carbon"
+  "-framework QuartzCore"
+  "-framework CoreVideo")
 # engine_mac.mm keeps NSWorkspace observers and dispatch objects in C++ members: ARC owns them.
 target_compile_options(smooly_engine_mac PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
