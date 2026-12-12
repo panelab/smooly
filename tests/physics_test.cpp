@@ -103,6 +103,12 @@ int main() {
         CHECK(bn > 2.0, "sustained burst only reached %.2f", bn);
         double none = 0, b0 = accelBoost(none, 30, 1.0, 0.0, 5, 5.0);
         CHECK(b0 == 1.0, "acceleration off still boosted to %.2f", b0);
+        // Reading speed is untouched by the fast-spin curve; spinning faster goes further.
+        auto steady = [](double rate) { double bu = 0, b = 1; for (int i = 0; i < 40; i++) b = accelBoost(bu, i ? 1000.0 / rate : 1e9, 1.0, 2.1, 2, 5.0); return b; };
+        double slow = steady(6), mid = steady(15), fast = steady(30);
+        CHECK(slow < 3.2, "6 notches/s boosted to %.2f", slow);
+        CHECK(mid > 4.0 && fast > mid * 1.5, "fast spins don't go further: %.2f / %.2f", mid, fast);
+        CHECK(fast <= 1.0 + 2.1 * kAccelFastMax + 1e-9, "boost past its ceiling: %.2f", fast);
     }
     {   // pointer curve: flat below the offset, rising after it, capped, never below sensitivity
         CHECK(curveGain(0.5, 1.0, 0.08, 3.0, 2.0) == 1.0, "curve boosted a slow hand");
