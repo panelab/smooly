@@ -1,6 +1,6 @@
 cask "smooly" do
-  version "0.6.12"
-  sha256 "c2dcecbd5ef39e15dc3f231e27c27e4a6a920b94c4154340929f2be7eb227003"
+  version "0.6.13"
+  sha256 "24c8b2b1adc9fc0eadb698f747520c6d5fea81de9a507fce2dc46d58f9413671"
 
   url "https://github.com/panelab/smooly/releases/download/v#{version}/smooly-#{version}-macos.dmg"
   name "smooly"
