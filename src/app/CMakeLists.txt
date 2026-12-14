@@ -31,6 +31,7 @@ qt_add_qml_module(smooly
     qml/controls/KeyField.qml
     qml/controls/Label2.qml
     qml/controls/LinkItem.qml
+    qml/controls/ModifierKeys.qml
     qml/controls/Page.qml
     qml/controls/PopButton.qml
     qml/controls/SectionTitle.qml

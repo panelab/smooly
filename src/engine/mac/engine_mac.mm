@@ -1226,14 +1226,15 @@ pid_t MacEngine::hoverPid(CGEventRef ev) {
 }
 
 // Apps-list bits for the app an event is going to: 1 scrolling off, 2 buttons off (3 = all),
-// 4 whole notches, 8 = smooly's own window (always native: the settings pages, its menus).
+// 4 whole notches. smooly's own window gets smooth scrolling and buttons like any app (the
+// Buttons page's "+" field sees its presses first, in capture mode, before any of this).
 // That app is the one under the pointer; the event's target process (the app in front) and
 // then the app in front's rules are the fallbacks. One lookup per change of app.
 int MacEngine::exclFor(CGEventRef ev) {
     const pid_t me = getpid();
     pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
     if (pid <= 0) return m_fgFlags.load();
-    if (pid == me) return 8 | 3;
+    if (pid == me) return 0;
     int gen = g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095);
     if (pid == m_pidCache && gen == m_pidGen) return m_pidFlags;
     std::wstring bundle, name;
@@ -1655,16 +1656,15 @@ bool MacEngine::winFrame() {   // frameQ
 
 CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase) {
     if (excl & 1) return ev;   // the app opted out of smooly's scrolling
-    int tpDir, tpSpeed, tpMods, modCtrl, modAlt, turbo, precise;
+    int tpDir, tpSpeed, tpMods, modCtrl, modAlt, modCmd, turbo, precise;
     { std::lock_guard<std::mutex> l(g_mutex);
       tpDir = g_cfg.tpDir; tpSpeed = g_cfg.tpSpeed; tpMods = g_cfg.tpMods; modCtrl = g_cfg.modCtrl; modAlt = g_cfg.modAlt;
-      turbo = g_cfg.turbo; precise = g_cfg.precise; }
+      modCmd = g_cfg.modCmd; turbo = g_cfg.turbo; precise = g_cfg.precise; }
     const bool ctrl = mods & 1, alt = mods & 4, cmd = mods & 8;
-    const int modAct = (tpMods && !cmd) ? (ctrl ? modCtrl : alt ? modAlt : 0) : 0;
-    // A modifier left on Native (or Command, or Page by page) keeps the system's meaning:
+    const int modAct = tpMods ? (ctrl ? modCtrl : alt ? modAlt : cmd ? modCmd : 0) : 0;
+    // A modifier with no action here (or Page by page) keeps the system's meaning:
     // Control + trackpad scroll is macOS's own zoom, for one.
-    if ((ctrl || alt) && (modAct == 0 || modAct == 4)) return ev;
-    if (cmd) return ev;
+    if ((ctrl || alt || cmd) && (modAct == 0 || modAct == 4)) return ev;
     if (phase == 1 /* Began */ || phase == 128 /* MayBegin */) m_tp.reset();
 
     bool flip = false;
