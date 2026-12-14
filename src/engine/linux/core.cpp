@@ -555,11 +555,11 @@ void Core::onWheel(bool horiz, int delta, double now) {
             queueScroll(axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack, cv);
         } else if (sa == 2) {                                 // zoom: Ctrl + the same wheel
             zoomQ_ += delta; kick_ = true;
-        } else if (sa == 3) {                                 // fast scroll
+        } else if (sa == 3 || sa == 14) {                     // fast scroll / precise scroll
             int dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir;
-            double st = stepPx() * kSwiftMul;
+            double st = stepPx() * (sa == 3 ? (double)kSwiftMul : c.precise / 100.0);
             glideWheel_ = false;
-            queueScroll(axV, dir * st * notch, st * kMaxNotchStack, cv);
+            queueScroll(axV, dir * st * notch, st * kMaxNotchStack, sa == 3 ? cv : curveFor(1, 1.0));
         } else {                                              // step actions: one per full notch
             wheelAcc_ += delta;
             int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
@@ -637,8 +637,9 @@ void Core::onWheel(bool horiz, int delta, double now) {
     else                                { dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir; }
 
     double unit = stepPx() * boost * hm;
+    const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
-    else if (modAct == 2) unit *= c.precise / 100.0;
+    else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
 
     {   // A notch against a running glide stops it, the way a finger on a trackpad does;
@@ -656,7 +657,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
         }
     }
     // Precise drops to the snappiest curve: fine placement wants no long tail.
-    const Curve cv = modAct == 2 ? curveFor(1, 1.0) : curveFor(c.smoothness, c.glide / 100.0);
+    const Curve cv = (modAct == 2 || slow) ? curveFor(1, 1.0) : curveFor(c.smoothness, c.glide / 100.0);
     queueScroll(toHoriz ? axH : axV, dir * unit * notch, cap, cv);
     glideWheel_ = true; glideMods_ = mods;
     glideZoom_ = modAct == 5;

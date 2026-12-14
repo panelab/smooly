@@ -11,7 +11,7 @@ One C++ engine per platform, one Qt Quick settings window for all three:
 | How it sees the mouse | low-level hooks | event tap (Accessibility) | evdev grab + a uinput virtual pointer |
 | Momentum scrolling, speed, acceleration, glide | ✓ | ✓ (real wheels; trackpads untouched) | ✓ (hi-res wheel events) |
 | Modifier + wheel, tilt wheel, Shift + wheel | ✓ | ✓ | ✓ |
-| Buttons: click / double / triple / hold, Click + Scroll, Click + Drag, flicks, shapes, macros | ✓ | ✓ (no precision drag, window drag, rotate) | ✓ (no window drag, rotate, on-screen trail) |
+| Buttons: click / double / triple / hold, Click + Scroll, Click + Drag, flicks, shapes, macros | ✓ | ✓ (Spaces and Mission Control drags swipe like a trackpad) | ✓ (no window drag, rotate, on-screen trail) |
 | Per-app rules and profiles | ✓ program, path, class, title | ✓ bundle id or app name | ✓ window class / title (Hyprland, X11) |
 | A profile per mouse | ✓ | ✓ | ✓ |
 | Pointer speed, custom acceleration curve | ✓ | system setting | curve ✓, speed is the desktop's |
@@ -120,9 +120,12 @@ shows the last button pressed. Per button:
   while held** and **pause smooly**.
 - **Click + Scroll**: horizontal scroll, zoom, fast scroll, volume, tabs,
   desktops, brightness, **app switcher** (Alt+Tab while scrolling), undo / redo,
-  rotate, or a custom action per wheel direction.
+  rotate, resize the window under the pointer (macOS), or a custom action per
+  wheel direction.
 - **Click + Drag**: pan with release inertia, grab, **autoscroll** with an anchor
-  indicator, zoom or volume drag, switch desktop, Task View, back / forward swipes,
+  indicator, zoom or volume drag, switch desktop, Task View (on macOS a real
+  trackpad swipe: the Space slides with the hand and Mission Control opens as far
+  as you drag, then finishes or springs back on release), back / forward swipes,
   precision, **move or resize the window**, **rotate** (a two-finger touch rotation
   for photo viewers, maps and drawing apps), **flick gestures** with an action per
   direction (8 directions once a diagonal is mapped; pause mid-drag and flick again

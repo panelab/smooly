@@ -109,7 +109,7 @@ void copyGlobals(Config& dst, const Config& src) {
     dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
     dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize; dst.shakeZoom = src.shakeZoom;
     dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
-    dst.lockPointer = src.lockPointer;
+    dst.lockPointer = src.lockPointer; dst.trackpadSwipe = src.trackpadSwipe;
     dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
     dst.exclude = src.exclude; dst.exclMode = src.exclMode; dst.exclProf = src.exclProf;
 }
@@ -188,6 +188,8 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.ctrlTurbo  = I(L"scroll", L"ctrlTurbo",  0);
     c.modCtrl    = clampIdx(I(L"scroll", L"modCtrl", c.ctrlTurbo ? 1 : 0), kNumModActions, 0);
     c.modAlt     = clampIdx(I(L"scroll", L"modAlt",  0), kNumModActions, 0);
+    c.modCmd     = clampIdx(I(L"scroll", L"modCmd",  0), kNumModActions, 0);
+    c.slowPrecise = I(L"scroll", L"slowPrecise", 0);
     c.holdDelay  = clampIdx(I(L"buttons2", L"holdDelay", 1), 4, 1);
     c.dblSpeed   = clampIdx(I(L"buttons2", L"dblSpeed",  1), 4, 1);
     c.dragZone   = clampIdx(I(L"buttons2", L"dragZone",  1), 4, 1);
@@ -282,6 +284,7 @@ void LoadConfig() {
     c.trail      = I(L"buttons2", L"trail", 1);
     c.holdPulse  = I(L"buttons2", L"holdPulse", 1);
     c.lockPointer = I(L"buttons2", L"lockPointer", 0);
+    c.trackpadSwipe = I(L"buttons2", L"trackpadSwipe", 1) ? 1 : 0;
     c.onlyListed = I(L"exclude", L"onlyListed", 0);
     c.logi       = I(L"logitech", L"hidpp", 1) ? 1 : 0;
     c.smartShift = clampIdx(I(L"logitech", L"smartShift", 0), 6, 0);
@@ -336,6 +339,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     W(L"shiftHoriz", c.shiftHoriz); W(L"hspeed", c.hspeed);
     W(L"ctrlTurbo", c.ctrlTurbo);
     W(L"modCtrl", c.modCtrl);       W(L"modAlt", c.modAlt);
+    W(L"modCmd", c.modCmd);         W(L"slowPrecise", c.slowPrecise);
     W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
     f.setInt(L"pointer", L"speed",   c.pointerSpeed);
     f.setInt(L"pointer", L"noAccel", c.noAccel);
@@ -421,6 +425,7 @@ PendingSave BuildSave() {
     f.setInt(L"buttons2", L"trail",      g_cfg.trail);
     f.setInt(L"buttons2", L"holdPulse",  g_cfg.holdPulse);
     f.setInt(L"buttons2", L"lockPointer", g_cfg.lockPointer);
+    f.setInt(L"buttons2", L"trackpadSwipe", g_cfg.trackpadSwipe);
     f.setInt(L"logitech", L"hidpp",      g_cfg.logi);
     f.setInt(L"logitech", L"smartShift", g_cfg.smartShift);
     f.removeSection(L"exclude");

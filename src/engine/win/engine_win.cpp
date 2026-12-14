@@ -2098,12 +2098,13 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 queueScroll(g_axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack);
             }
             else if (sa == 2) { g_zoomDelta.fetch_add(delta); wakeAnim(); }
-            else if (sa == 3) {
+            else if (sa == 3 || sa == 14) {   // fast scroll / precise scroll
                 std::lock_guard<std::mutex> lock(g_mutex);
                 int dir = delta > 0 ? 1 : -1; if (g_cfg.reverse) dir = -dir;
-                double st = stepPx() * kSwiftMul;
+                double st = stepPx() * (sa == 3 ? (double)kSwiftMul : g_cfg.precise / 100.0);
                 g_glideWheel = false;
-                queueScroll(g_axV, dir * st * notch, st * kMaxNotchStack);
+                Curve pc = curveFor(1, 1.0);
+                queueScroll(g_axV, dir * st * notch, st * kMaxNotchStack, 0.0, sa == 3 ? nullptr : &pc);
             }
             else {   // step actions: one per full notch
                 g_wheelAcc += delta;
@@ -2216,8 +2217,9 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         else                  { dir = (delta > 0) ? 1 : -1; if (g_cfg.reverse) dir = -dir; }
 
         double unit = step * boost * hMul;
+        const bool slow = slowNotch(g_cfg.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
         if (modAct == 1)      unit *= g_cfg.turbo / 10.0;     // Turbo
-        else if (modAct == 2) unit *= g_cfg.precise / 100.0;  // Precise
+        else if (modAct == 2 || slow) unit *= g_cfg.precise / 100.0;  // Precise
         // Backlog cap: at most 9 FULL notches of this size owed. Sized from the notch, not
         // this message, or a hi-res wheel's tiny messages would clip the glide to nothing.
         double cap = unit * kMaxNotchStack;
@@ -2244,7 +2246,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             std::lock_guard<std::mutex> lock(g_mutex);
             // Precise drops to the snappiest curve too: fine placement wants no long tail.
             Curve pc = curveFor(1, 1.0);
-            queueScroll(toHoriz ? g_axH : g_axV, dir * unit * notch, cap, 0.0, modAct == 2 ? &pc : nullptr);
+            queueScroll(toHoriz ? g_axH : g_axV, dir * unit * notch, cap, 0.0, (modAct == 2 || slow) ? &pc : nullptr);
             g_glideWheel = true; g_glideRoot = ri.root; g_glideMods = mods;
             g_glideZoom = (modAct == 5);
             g_glideWhole.store((ri.excl & 4) != 0);             // "Scroll in whole notches" app
@@ -4199,7 +4201,7 @@ public:
 
     std::vector<int> unavailableActions() const override { return { ACT_APPWINDOWS, ACT_LOOKUP, ACT_SMARTZOOM }; }   // macOS only
     std::vector<int> unavailableDragActions() const override { return { 16 }; }     // Pinch zoom: macOS only
-    std::vector<int> unavailableScrollActions() const override { return { 12 }; }   // Pinch zoom: macOS only
+    std::vector<int> unavailableScrollActions() const override { return { 12, 13, 15 }; }   // Pinch zoom, Resize window, Desktop & Launchpad: macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;

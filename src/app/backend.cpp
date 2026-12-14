@@ -44,7 +44,8 @@ static const Field kFields[] = {
     { "tpSpeed", &Config::tpSpeed, 25, 300 },     { "tpMods", &Config::tpMods, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
     { "horizontal", &Config::horizontal, 0, 1 },  { "shiftHoriz", &Config::shiftHoriz, 0, 2 },
     { "hspeed", &Config::hspeed, 0, 3 },          { "modCtrl", &Config::modCtrl, 0, kNumModActions - 1 },
-    { "modAlt", &Config::modAlt, 0, kNumModActions - 1 }, { "gestures", &Config::gestures, 0, 1 },
+    { "modAlt", &Config::modAlt, 0, kNumModActions - 1 },
+    { "modCmd", &Config::modCmd, 0, kNumModActions - 1 }, { "slowPrecise", &Config::slowPrecise, 0, 1 }, { "gestures", &Config::gestures, 0, 1 },
     { "shake", &Config::shake, 0, 1 },            { "shakeSens", &Config::shakeSens, 0, 2 },
     { "shakeSize", &Config::shakeSize, 0, 2 },    { "startup", &Config::startup, 0, 1 },
     { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
@@ -56,7 +57,8 @@ static const Field kFields[] = {
     { "reverseCS", &Config::reverseCS, 0, 1 },    { "autoSpeed", &Config::autoSpeed, 0, 2 },
     { "deskDist", &Config::deskDist, 0, 2 },      { "debounce", &Config::debounce, 0, 2 },
     { "autoClickHz", &Config::autoClickHz, 0, 3 },{ "trail", &Config::trail, 0, 1 },
-    { "holdPulse", &Config::holdPulse, 0, 1 },    { "lockPointer", &Config::lockPointer, 0, 1 },    { "altDrag", &Config::altDrag, 0, 2 },
+    { "holdPulse", &Config::holdPulse, 0, 1 },    { "lockPointer", &Config::lockPointer, 0, 1 },    { "trackpadSwipe", &Config::trackpadSwipe, 0, 1 },
+    { "altDrag", &Config::altDrag, 0, 2 },
     { "onlyListed", &Config::onlyListed, 0, 1 },  { "stopRev", &Config::stopRev, 0, 1 },
     { "stopMove", &Config::stopMove, 0, 1 },      { "curve", &Config::curve, 0, 1 },
     { "curveSens", &Config::curveSens, 2, 30 },   { "curveAccel", &Config::curveAccel, 0, 50 },
@@ -299,7 +301,7 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "tilt") return list(kTiltActions);
     if (key == "shiftHoriz") return list(kShiftModes);
     if (key == "hspeed") return list(kHSpeedNames);
-    if (key == "modCtrl" || key == "modAlt") return list(kModActions);
+    if (key == "modCtrl" || key == "modAlt" || key == "modCmd") return list(kModActions);
     if (key == "tpDir") return list(kTpDirNames);
     if (key == "shakeSens") return list(kShakeSensNames);
     if (key == "shakeSize") return list(kShakeSizeNames);
