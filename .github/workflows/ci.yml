@@ -110,6 +110,11 @@ jobs:
           cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+      # A Python with prebuilt wheels for the pinned Pillow / resvg-py (the runner's own may
+      # be newer than any wheel, and Pillow won't build from source on Windows).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Cursor themes (render the vector themes into .cur / .ani)
         shell: pwsh
         run: |
