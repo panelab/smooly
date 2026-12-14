@@ -8,10 +8,11 @@ import Smooly
 // shiftHoriz for Shift), so this only translates between "action -> key" and "key -> action".
 GridLayout {
     id: root
-    Layout.fillWidth: true
+    Layout.alignment: Qt.AlignHCenter
+    Layout.topMargin: 4
     columns: 2                      // the window is never narrower than 520 px
-    columnSpacing: 16
-    rowSpacing: 12
+    columnSpacing: 36
+    rowSpacing: 18
 
     // kModActions ids: 1 Turbo · 2 Precise · 3 Scroll sideways · 4 Page by page · 5 Smooth zoom
     readonly property var actions: [
@@ -59,64 +60,87 @@ GridLayout {
 
     Repeater {
         model: root.actions
-        delegate: ColumnLayout {
+        // Label centred over its key box, the remove button to the box's left (Mac Mouse Fix's
+        // layout). "Page by page" only shows while a key is set to it (older settings).
+        delegate: Item {
             id: tile
             required property var modelData
             readonly property var bound: { S.modCtrl; S.modAlt; S.modCmd; S.shiftHoriz; return root.keysFor(modelData.id) }
             property bool listening: false
             property string note: ""
-            Layout.fillWidth: true
-            spacing: 6
+            visible: modelData.id !== 4 || bound.length > 0
+            implicitWidth: 34 + field.width
+            implicitHeight: name.height + 8 + field.height + (tile.note !== "" ? noteText.height + 4 : 0)
+
             Text {
-                Layout.alignment: Qt.AlignHCenter
+                id: name
+                anchors.horizontalCenter: field.horizontalCenter
+                anchors.top: parent.top
                 text: tile.modelData.name
                 color: Theme.text
                 font.pixelSize: Theme.fontSize
             }
-            RowLayout {
-                Layout.alignment: Qt.AlignHCenter
-                spacing: 8
-                IconButton {
-                    glyph: "×"
-                    tip: "Remove the key for " + tile.modelData.name
-                    opacity: tile.bound.length ? 1 : 0.35
-                    onClicked: { root.clear(tile.modelData.id); tile.note = "" }
+            Rectangle {   // remove: a grey disc with a cross
+                id: clearBtn
+                anchors.right: field.left
+                anchors.rightMargin: 12
+                anchors.verticalCenter: field.verticalCenter
+                width: 20; height: 20; radius: 10
+                color: Theme.text2
+                opacity: tile.bound.length ? (clearHover.hovered ? 1.0 : 0.75) : 0.3
+                Accessible.role: Accessible.Button
+                Accessible.name: "Remove the key for " + tile.modelData.name
+                Accessible.onPressAction: { root.clear(tile.modelData.id); tile.note = "" }
+                Text {
+                    anchors.centerIn: parent
+                    anchors.verticalCenterOffset: -1
+                    text: "×"
+                    color: Theme.window
+                    font.pixelSize: 16; font.bold: true
                 }
-                Rectangle {
-                    id: field
-                    implicitWidth: 150; implicitHeight: 40
-                    radius: Theme.radius
-                    color: Theme.control
-                    border.color: tile.listening ? Theme.accent : Theme.line
-                    border.width: tile.listening ? 2 : 1
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Button
-                    Accessible.name: tile.modelData.name + ": " + (tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : "no key")
-                    Text {
-                        anchors.centerIn: parent
-                        text: tile.listening ? "Press a key…" : tile.bound.length ? tile.bound.map(root.keyLabel).join("  ") : "—"
-                        color: tile.listening || !tile.bound.length ? Theme.text2 : Theme.text
-                        font.pixelSize: tile.listening ? Theme.fontSize : Theme.fontSize + 3
-                    }
-                    onActiveFocusChanged: if (!activeFocus) tile.listening = false
-                    Keys.onPressed: function (e) {
-                        if (!tile.listening) {
-                            if (e.key === Qt.Key_Space || e.key === Qt.Key_Return) { tile.listening = true; e.accepted = true }
-                            return
-                        }
-                        e.accepted = true
-                        if (e.key === Qt.Key_Escape) { tile.listening = false; return }
-                        const k = root.keyOf(e.key)
-                        if (k === "") { tile.note = App.isMac ? "Use ⇧, ⌃, ⌥ or ⌘." : "Use Shift, Ctrl or Alt."; return }
-                        tile.note = root.assign(tile.modelData.id, k)
-                        tile.listening = false
-                    }
-                    TapHandler { onTapped: { field.forceActiveFocus(); tile.listening = true; tile.note = "" } }
-                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                HoverHandler { id: clearHover }
+                TapHandler { enabled: tile.bound.length > 0; onTapped: { root.clear(tile.modelData.id); tile.note = "" } }
+            }
+            Rectangle {
+                id: field
+                anchors.right: parent.right
+                anchors.top: name.bottom
+                anchors.topMargin: 8
+                width: 148; height: 44
+                radius: 8
+                color: Theme.control
+                border.color: tile.listening ? Theme.accent : fieldHover.hovered ? Theme.controlLine : Theme.line
+                border.width: tile.listening ? 2 : 1
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: tile.modelData.name + ": " + (tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : "no key")
+                Text {
+                    anchors.centerIn: parent
+                    text: tile.listening ? "Press a key…" : tile.bound.length ? tile.bound.map(root.keyLabel).join("  ") : ""
+                    color: tile.listening ? Theme.text2 : Theme.text
+                    font.pixelSize: tile.listening ? Theme.fontSize : (App.isMac ? 20 : Theme.fontSize + 2)
                 }
+                onActiveFocusChanged: if (!activeFocus) tile.listening = false
+                Keys.onPressed: function (e) {
+                    if (!tile.listening) {
+                        if (e.key === Qt.Key_Space || e.key === Qt.Key_Return) { tile.listening = true; e.accepted = true }
+                        return
+                    }
+                    e.accepted = true
+                    if (e.key === Qt.Key_Escape) { tile.listening = false; return }
+                    const k = root.keyOf(e.key)
+                    if (k === "") { tile.note = App.isMac ? "Use ⇧, ⌃, ⌥ or ⌘." : "Use Shift, Ctrl or Alt."; return }
+                    tile.note = root.assign(tile.modelData.id, k)
+                    tile.listening = false
+                }
+                TapHandler { onTapped: { field.forceActiveFocus(); tile.listening = true; tile.note = "" } }
+                HoverHandler { id: fieldHover; cursorShape: Qt.PointingHandCursor }
             }
             Caption {
-                Layout.alignment: Qt.AlignHCenter
+                id: noteText
+                anchors.horizontalCenter: field.horizontalCenter
+                anchors.top: field.bottom
+                anchors.topMargin: 4
                 visible: tile.note !== ""
                 text: tile.note
             }
