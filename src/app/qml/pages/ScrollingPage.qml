@@ -30,6 +30,11 @@ Page {
         format: function (v) { return (v / 120).toFixed(2) + "×" }
         caption: "How far one notch moves. 1× is the system's own distance."
     }
+    Check {
+        key: "slowPrecise"
+        text: "Precision"
+        caption: "Turn the wheel slowly to scroll precisely, without holding a key. Quick turns scroll as usual. Uses the Precise strength below."
+    }
     SliderRow {
         key: "accelAmt"; text: "Acceleration"; from: 0; to: 40
         format: function (v) { return v === 0 ? "Off" : "+" + (v / 10).toFixed(1) + "×" }
@@ -59,14 +64,15 @@ Page {
     Caption { Layout.fillWidth: true; text: "What the wheel does while a key is held. Native keeps the app's own meaning (Ctrl + wheel zooms in most apps)." }
     Choice { key: "modCtrl"; text: App.isMac ? "⌃ Control + wheel:" : "Ctrl + wheel:"; minWidth: 190 }
     Choice { key: "modAlt"; text: App.isMac ? "⌥ Option + wheel:" : "Alt + wheel:"; minWidth: 190 }
+    Choice { key: "modCmd"; text: "⌘ Command + wheel:"; minWidth: 190; visible: App.isMac }
     SliderRow {
         key: "turbo"; text: "Turbo strength"; from: 15; to: 80
-        visible: S.modCtrl === 1 || S.modAlt === 1
+        visible: S.modCtrl === 1 || S.modAlt === 1 || S.modCmd === 1
         format: function (v) { return (v / 10).toFixed(1) + "×" }
     }
     SliderRow {
         key: "precise"; text: "Precise strength"; from: 10; to: 80
-        visible: S.modCtrl === 2 || S.modAlt === 2
+        visible: S.modCtrl === 2 || S.modAlt === 2 || S.modCmd === 2 || !!S.slowPrecise
         format: function (v) { return (v / 100).toFixed(2) + "×" }
     }
 

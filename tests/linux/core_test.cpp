@@ -232,6 +232,22 @@ static void testStopScroll() {
     CHECK(!core.busy());
 }
 
+// "Precision": a slow, lone notch scrolls at the Precise strength; quick notches don't.
+static void testSlowPrecise() {
+    auto run = [](int slow, double gapMs) {
+        Config c = baseCfg(); c.slowPrecise = slow; c.precise = 30; c.accelAmt = 0;
+        FakeHost h; Core core(h); core.setSettings(c, {});
+        double t = 1000;
+        for (int i = 0; i < 3; i++) { g_t = t; core.onReport(wheel(120), t); t = framesT(core, t, t + gapMs); }
+        framesT(core, t, t + 1500);
+        long total = 0; for (auto& e : h.log) if (e.kind == 'w') total += e.v;
+        return total;
+    };
+    const long slowOff = run(0, 400), slowOn = run(1, 400), fastOn = run(1, 40), fastOff = run(0, 40);
+    CHECK(slowOn > 0 && slowOn * 2 < slowOff);                  // slow turns: well under half the distance
+    CHECK(fastOn * 10 > fastOff * 6);                           // quick notches: only the first is precise
+}
+
 // Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
 // first wheel event and stay down until after the last, or the app scrolls instead.
 static void testZoomCtrl() {
@@ -597,6 +613,7 @@ int main() {
     testGlideLeave();
     testZoomCtrl();
     testStopScroll();
+    testSlowPrecise();
     testScrollNavigate();
     testGesturePointerMoves();
     testButtons();

@@ -44,7 +44,8 @@ static const Field kFields[] = {
     { "tpSpeed", &Config::tpSpeed, 25, 300 },     { "tpMods", &Config::tpMods, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
     { "horizontal", &Config::horizontal, 0, 1 },  { "shiftHoriz", &Config::shiftHoriz, 0, 2 },
     { "hspeed", &Config::hspeed, 0, 3 },          { "modCtrl", &Config::modCtrl, 0, kNumModActions - 1 },
-    { "modAlt", &Config::modAlt, 0, kNumModActions - 1 }, { "gestures", &Config::gestures, 0, 1 },
+    { "modAlt", &Config::modAlt, 0, kNumModActions - 1 },
+    { "modCmd", &Config::modCmd, 0, kNumModActions - 1 }, { "slowPrecise", &Config::slowPrecise, 0, 1 }, { "gestures", &Config::gestures, 0, 1 },
     { "shake", &Config::shake, 0, 1 },            { "shakeSens", &Config::shakeSens, 0, 2 },
     { "shakeSize", &Config::shakeSize, 0, 2 },    { "startup", &Config::startup, 0, 1 },
     { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
@@ -300,7 +301,7 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "tilt") return list(kTiltActions);
     if (key == "shiftHoriz") return list(kShiftModes);
     if (key == "hspeed") return list(kHSpeedNames);
-    if (key == "modCtrl" || key == "modAlt") return list(kModActions);
+    if (key == "modCtrl" || key == "modAlt" || key == "modCmd") return list(kModActions);
     if (key == "tpDir") return list(kTpDirNames);
     if (key == "shakeSens") return list(kShakeSensNames);
     if (key == "shakeSize") return list(kShakeSizeNames);

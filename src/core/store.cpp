@@ -188,6 +188,8 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.ctrlTurbo  = I(L"scroll", L"ctrlTurbo",  0);
     c.modCtrl    = clampIdx(I(L"scroll", L"modCtrl", c.ctrlTurbo ? 1 : 0), kNumModActions, 0);
     c.modAlt     = clampIdx(I(L"scroll", L"modAlt",  0), kNumModActions, 0);
+    c.modCmd     = clampIdx(I(L"scroll", L"modCmd",  0), kNumModActions, 0);
+    c.slowPrecise = I(L"scroll", L"slowPrecise", 0);
     c.holdDelay  = clampIdx(I(L"buttons2", L"holdDelay", 1), 4, 1);
     c.dblSpeed   = clampIdx(I(L"buttons2", L"dblSpeed",  1), 4, 1);
     c.dragZone   = clampIdx(I(L"buttons2", L"dragZone",  1), 4, 1);
@@ -337,6 +339,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     W(L"shiftHoriz", c.shiftHoriz); W(L"hspeed", c.hspeed);
     W(L"ctrlTurbo", c.ctrlTurbo);
     W(L"modCtrl", c.modCtrl);       W(L"modAlt", c.modAlt);
+    W(L"modCmd", c.modCmd);         W(L"slowPrecise", c.slowPrecise);
     W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
     f.setInt(L"pointer", L"speed",   c.pointerSpeed);
     f.setInt(L"pointer", L"noAccel", c.noAccel);

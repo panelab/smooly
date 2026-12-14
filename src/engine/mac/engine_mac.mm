@@ -375,6 +375,7 @@ static const HidApi& hidApi() {
     return a;
 }
 static bool dockSwipeReady() { return !atLeastMac27() || hidApi().ok(); }
+static void dockNotify(CFStringRef note, const char* appArg);
 
 // One dock swipe event. `vel` only goes out with Ended / Cancelled.
 static void postDockSwipe(int motion, double prog, int phase, double vel) {
@@ -722,6 +723,11 @@ private:
     // --- Dock swipes (Spaces & Mission Control drags)
     void queueSwipe(int motion, double px);    // tap thread: px of travel along the swipe, + = progress
     void endSwipe(bool cancel);                // tap thread: let go (finish or spring back), or cancel
+    void wheelSwipe(int ds);                   // tap thread: Move Between Spaces, one notch of a wheel swipe
+    void wheelDeskLaunch(int ds);              // tap thread: Desktop & Launchpad, one notch
+    std::atomic<unsigned> m_wheelSwGen{0};     // the latest wheel-swipe notch: a pause after it lets go
+    double m_dlLastAt = 0;                     // Desktop & Launchpad: last notch, its direction, what is open
+    int    m_dlLastDir = 0, m_dlState = 0;     //   (1 Launchpad, -1 the desktop, 0 neither)
     void finishSwipe(bool cancel, double now); // frameQ
     // --- Move / Resize window (the AX calls run on m_axQ)
     void winStart(int mode, CGPoint at);       // tap thread: 11 / 12 drag, 13 wheel resize
@@ -1521,6 +1527,39 @@ void MacEngine::queueSwipe(int motion, double px) {   // tap thread
     { std::lock_guard<std::mutex> l(g_mutex); m_swMotion = motion; m_swAdd += px; }
     kick();
 }
+// Move Between Spaces on the wheel (Click and Scroll): each notch slides the Spaces most of
+// the way, as a trackpad swipe does, and a short pause lets go: past half way, the move
+// finishes. Quick notches in a row stay one swipe, which stops at one Space.
+static const double kWheelSwipeShare  = 0.6;    // of a Space per notch (past half: one notch moves one Space)
+static const double kWheelSwipeIdleMs = 140.0;  // pause after the last notch that ends the swipe
+void MacEngine::wheelSwipe(int ds) {   // tap thread
+    CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
+    CGGetDisplaysWithPoint(cursorPos(), 1, &d, &n);
+    const double w = CGDisplayBounds(n ? d : CGMainDisplayID()).size.width;
+    double dmul; { std::lock_guard<std::mutex> l(g_mutex); dmul = deskMulOf(g_cfg); }
+    queueSwipe(kSwipeH, ds * (w + kSwipeGapPx) * dmul * kWheelSwipeShare);   // wheel up = the Space to the left
+    const unsigned gen = ++m_wheelSwGen;
+    auto alive = m_alive;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWheelSwipeIdleMs * NSEC_PER_MSEC)), m_actQ, ^{
+        if (alive->load() && gen == m_wheelSwGen.load() && !m_swAxis) endSwipe(false);
+    });
+}
+
+// Desktop & Launchpad on the wheel: up opens Launchpad (Apps), down shows the desktop, and
+// turning back closes what is open first, like a trackpad's thumb-and-three-fingers pinch.
+// One step per turn: notches the same way within 300 ms are the same turn.
+void MacEngine::wheelDeskLaunch(int ds) {   // tap thread
+    const double now = nowMs();
+    const bool sameTurn = ds == m_dlLastDir && now - m_dlLastAt < 300.0;
+    m_dlLastAt = now; m_dlLastDir = ds;
+    if (sameTurn) return;
+    bool launch;
+    if (ds > 0) { launch = m_dlState != -1; m_dlState = m_dlState == -1 ? 0 : m_dlState == 1 ? 0 : 1; }
+    else        { launch = m_dlState == 1;  m_dlState = m_dlState == 1 ? 0 : m_dlState == -1 ? 0 : -1; }
+    if (launch) dispatch_async(m_actQ, ^{ dockNotify(CFSTR("com.apple.launchpad.toggle"), nullptr); });
+    else fire(21, 0, L"");   // Show desktop (a toggle)
+}
+
 void MacEngine::endSwipe(bool cancel) {   // tap thread
     { std::lock_guard<std::mutex> l(g_mutex); if (m_swMotion) m_swEnd = cancel ? 2 : 1; }
     kick();   // a frame sends the Ended / Cancelled
@@ -1732,19 +1771,21 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     if (!horizWheel && sa != 0) {
         m_pScrolled.store(true);
         int ds = rcs ? -sv : sv;   // +1 = wheel up
-        if (sa == 1 || sa == 3) {
+        if (sa == 1 || sa == 3 || sa == 14) {
             std::lock_guard<std::mutex> l(g_mutex);
             m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false;
             if (sa == 1) {   // horizontal: wheel up = left
                 double st = stepPxOf(g_cfg) * hMulOf(g_cfg);
                 queueScroll(m_axH, ds * st, st * kMaxNotchStack);
-            } else {         // fast scroll
+            } else {         // fast scroll (3) / precise scroll (14): the snappiest curve for fine placement
                 int dir = g_cfg.reverse ? -ds : ds;
-                double st = stepPxOf(g_cfg) * kSwiftMul;
-                queueScroll(m_axV, dir * st, st * kMaxNotchStack);
+                double st = stepPxOf(g_cfg) * (sa == 3 ? (double)kSwiftMul : g_cfg.precise / 100.0);
+                Curve pc = curveFor(1, 1.0);
+                queueScroll(m_axV, dir * st, st * kMaxNotchStack, 0.0, sa == 3 ? nullptr : &pc);
             }
         }
-        if (sa == 1 || sa == 3) kick();
+        if (sa == 1 || sa == 3 || sa == 14) kick();
+        else if (sa == 15) wheelDeskLaunch(ds);                           // Desktop & Launchpad
         else if (sa == 12) { m_gestPress = true; queueGesture(kGestMagnify, ds * kPinchPerNotch, kGestWheel); }      // pinch: wheel up = closer
         else if (sa == 11) { m_gestPress = true; queueGesture(kGestRotate, ds * kRotateDegPerNotch, kGestWheel); }   // wheel down turns clockwise
         else if (sa == 13) {                                              // resize the window under the pointer: wheel up = bigger
@@ -1758,7 +1799,11 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         else if (sa == 2) fire(ds > 0 ? 37 : 38, 0, L"");                 // zoom in / out
         else if (sa == 4) fire(ds > 0 ? 14 : 15, 0, L"");                 // volume
         else if (sa == 5) fire(ds > 0 ? kActPrevTab : kActNextTab, 0, L"");   // wheel up = previous tab
-        else if (sa == 6) fire(ds > 0 ? 22 : 23, 0, L"");                 // wheel up = desktop to the left
+        else if (sa == 6) {                                               // wheel up = the Space to the left
+            bool swipeOn; { std::lock_guard<std::mutex> l(g_mutex); swipeOn = g_cfg.trackpadSwipe != 0; }
+            if (swipeOn && dockSwipeReady() && !m_swAxis) wheelSwipe(ds);  // slides, as a trackpad swipe does
+            else fire(ds > 0 ? 22 : 23, 0, L"");
+        }
         else if (sa == 7) fire(ds > 0 ? ACT_BRIGHTUP : ACT_BRIGHTDN, 0, L"");
         else if (sa == 8) {                                               // app switcher: Cmd held until the button is let go
             m_appSwOn.store(true);
@@ -1793,7 +1838,8 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
       c.tilt = g_cfg.tilt; c.reverse = g_cfg.reverse; c.reverseH = g_cfg.reverseH; c.scrollOn = g_cfg.scrollOn;
       c.smoothness = g_cfg.smoothness; c.modCtrl = g_cfg.modCtrl; c.modAlt = g_cfg.modAlt; c.shiftHoriz = g_cfg.shiftHoriz;
       c.speedPx = g_cfg.speedPx; c.hspeed = g_cfg.hspeed; c.accelAmt = g_cfg.accelAmt; c.accelRamp = g_cfg.accelRamp;
-      c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove; }
+      c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
+      c.modCmd = g_cfg.modCmd; c.slowPrecise = g_cfg.slowPrecise; }
 
     if (horizWheel && c.tilt >= 1) {   // tilt wheel used as buttons
         if (c.tilt == 1 || (excl & 3)) return ev;
@@ -1820,10 +1866,10 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         return ev;
     }
 
-    // Modifier Keys page: Control -> modCtrl, Option -> modAlt. "Native" keeps the app's own
-    // meaning, unsmoothed; Command + wheel is always the app's (no setting for it).
-    const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : 0;
-    if ((modAct == 0 && (ctrl || alt)) || cmd) return ev;
+    // Keyboard modifiers: Control -> modCtrl, Option -> modAlt, Command -> modCmd. "Native"
+    // keeps the app's own meaning, unsmoothed (Command + wheel zooms in some apps).
+    const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : cmd ? c.modCmd : 0;
+    if (modAct == 0 && (ctrl || alt || cmd)) return ev;
     if (shifted && c.shiftHoriz == 0 && modAct == 0) return ev;   // Shift + wheel left to macOS
 
     if (modAct == 4 && !horizWheel) {   // Page by page
@@ -1851,8 +1897,9 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     else                  { dir = sv; if (c.reverse) dir = -dir; }
 
     double unit = stepPxOf(c) * boost * hMul;
+    const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
-    else if (modAct == 2) unit *= c.precise / 100.0;
+    else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
 
     {   // A notch against a running glide stops it, like a finger on a trackpad.
@@ -1871,7 +1918,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     {
         std::lock_guard<std::mutex> l(g_mutex);
         Curve pc = curveFor(1, 1.0);   // Precise: the snappiest curve, no long tail
-        queueScroll(toHoriz ? m_axH : m_axV, dir * unit, cap, 0.0, modAct == 2 ? &pc : nullptr);
+        queueScroll(toHoriz ? m_axH : m_axV, dir * unit, cap, 0.0, (modAct == 2 || slow) ? &pc : nullptr);
         m_glideWheel = true;
         m_glideMods = mods;
         // The glide's events carry no modifiers (so Control or Option can't zoom the app),
