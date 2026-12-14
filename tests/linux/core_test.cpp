@@ -211,11 +211,50 @@ static double framesT(Core& core, double t0, double t1) {
     return t;
 }
 
+// "Stop scrolling" ends a running glide at once: no wheel output after the click lands.
+static void testStopScroll() {
+    BtnMap m; m.button = 4; m.act[T_CLICK] = ACT_STOPSCROLL;
+    FakeHost h; Core core(h); core.setSettings(baseCfg(), { m });
+    double t = 0;
+    for (int i = 0; i < 6; i++) { g_t = t; core.onReport(wheel(120), t); t = framesT(core, t, t + 12); }   // a fast spin
+    t = framesT(core, t, t + 30);
+    size_t during = h.log.size();
+    CHECK(during > 0);                                       // it is gliding
+    CHECK(core.busy());
+    g_t = t; core.onReport(button(BTN_SIDE, 1), t);
+    t = framesT(core, t, t + 20);
+    g_t = t; core.onReport(button(BTN_SIDE, 0), t);
+    double stopAt = t;
+    t = framesT(core, t, t + 600);
+    long after = 0;
+    for (auto& e : h.log) if (e.kind == 'w' && e.t > stopAt + 1000.0 / 120.0 + 1e-9) after += std::abs(e.v);
+    CHECK_EQ(after, 0L);                                     // nothing after the frame it landed in
+    CHECK(!core.busy());
+}
+
+// "Precision": a slow, lone notch scrolls at the Precise strength; quick notches don't.
+static void testSlowPrecise() {
+    auto run = [](int slow, double gapMs) {
+        Config c = baseCfg(); c.slowPrecise = slow; c.precise = 30; c.accelAmt = 0;
+        FakeHost h; Core core(h); core.setSettings(c, {});
+        double t = 1000;
+        for (int i = 0; i < 3; i++) { g_t = t; core.onReport(wheel(120), t); t = framesT(core, t, t + gapMs); }
+        framesT(core, t, t + 1500);
+        long total = 0; for (auto& e : h.log) if (e.kind == 'w') total += e.v;
+        return total;
+    };
+    const long slowOff = run(0, 400), slowOn = run(1, 400), fastOn = run(1, 40), fastOff = run(0, 40);
+    CHECK(slowOn > 0 && slowOn * 2 < slowOff);                  // slow turns: well under half the distance
+    CHECK(fastOn * 10 > fastOff * 6);                           // quick notches: only the first is precise
+}
+
 // Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
 // first wheel event and stay down until after the last, or the app scrolls instead.
 static void testZoomCtrl() {
+    for (int lock : { 0, 1 })
     for (int da : { 9, 17 }) {                             // Zoom up/down, Zoom left/right
-        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        Config c = baseCfg(); c.lockPointer = lock;
+        FakeHost h; Core core(h); core.setSettings(c, dragMap(da));
         double t = 0;
         g_t = t; core.onReport(button(BTN_SIDE, 1), t);
         for (int i = 0; i < 40; i++) {                     // 200 counts toward "zoom in"
@@ -235,7 +274,8 @@ static void testZoomCtrl() {
         CHECK(up >= lastW + 120.0 - 1e-9);                  // ...and held past the last step
         CHECK(total > 0 && total % 120 == 0);              // whole zoom-in notches
         CHECK_EQ(presses, 1);                              // one Ctrl for the whole drag
-        CHECK(std::abs(h.relY + h.relX) <= 10);           // the pointer held still (past the drag dead zone)
+        if (lock) CHECK(std::abs(h.relY + h.relX) <= 10);   // locked: held still (past the drag dead zone)
+        else      CHECK(std::abs(h.relY + h.relX) >= 190);  // default: the pointer travels with the hand
         CHECK(!core.busy());
     }
     {   // Button + Scroll = zoom: the same, on the wheel
@@ -572,6 +612,8 @@ int main() {
     testWheelEmission();
     testGlideLeave();
     testZoomCtrl();
+    testStopScroll();
+    testSlowPrecise();
     testScrollNavigate();
     testGesturePointerMoves();
     testButtons();

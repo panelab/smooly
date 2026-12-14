@@ -8,6 +8,9 @@
 //   pickMap    which BtnMap a press belongs to
 //   HoverCache when to ask again which window the pointer is over; rulePid: whose rules apply
 //   gestSlot   which flick slot a Gesture drag lands in
+//   SwipeTrack a Dock swipe's progress and release velocity; swipeCompletes decides the end
+//   PrecisePointer  the slowed pointer of a Precision drag
+//   winDragRect / winStepRect  where Move / Resize window put the window
 //
 // Sign conventions are macOS's own throughout: axis 1 positive = scroll up (content
 // moves down), axis 2 positive = scroll left (content moves right).
@@ -23,8 +26,8 @@ namespace smooly { namespace mac {
 // default Speed (150) is 75 px a notch.
 static const double kPxPerUnit = 0.5;
 
-// Phases of a synthetic magnify / rotate gesture (IOHIDEventPhase bits).
-enum : int { kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4 };
+// Phases of a synthetic gesture or dock swipe (IOHIDEventPhase bits).
+enum : int { kPhaseBegan = 1, kPhaseChanged = 2, kPhaseEnded = 4, kPhaseCancelled = 8 };
 
 struct FrameOut {
     int dy = 0, dx = 0;        // pixels to post this frame (0, 0 = no event)
@@ -222,6 +225,140 @@ inline int gestSlot(const BtnMap& m, double dx, double dy) {
     if ((oct & 1) && m.act[k8[oct]]) return k8[oct];
     if (std::fabs(dx) >= std::fabs(dy)) return dx > 0 ? T_GR : T_GL;
     return dy > 0 ? T_GD : T_GU;
+}
+
+// ---- Dock swipes: Spaces and Mission Control the way a trackpad does them ----------------
+// A three or four finger swipe reaches the Dock as a stream of dock swipe events: Began,
+// Changed per frame, then Ended (finish the move) or Cancelled (spring back). Each carries
+// the progress so far, and the last one the release velocity. The Dock draws the progress it
+// is given, so the Space slides with the hand and Mission Control opens as far as it went.
+//   progress  horizontal: positive = the Spaces slide right (the one on the left comes in),
+//             one Space is swipeUnit() of it. Vertical: positive = up (Mission Control),
+//             negative = down (App Exposé), 1 = fully open.
+//   velocity  progress per second, with the progress's sign. A release velocity pointing
+//             against the progress makes macOS 27 animate back, then on (a rebound), so it
+//             is never flipped on its own.
+enum : int { kSwipeH = 1, kSwipeV = 2 };      // the motion: IOHIDGestureMotion HorizontalX / VerticalY
+static const double kSwipeGapPx    = 63.0;    // the gap the Dock draws between two Spaces
+static const double kSwipeOpenFrac = 0.5;     // vertical: this much of the display's height opens fully
+static const double kSwipeVelMs    = 60.0;    // the release velocity is the hand's over this long
+static const double kSwipeStillMs  = 50.0;    // no movement this long before letting go = velocity 0
+static const double kSwipeCarryS   = 0.15;    // how far ahead a release looks to decide (seconds)
+static const double kSwipeBackV    = 0.5;     // moving back faster than this (units / s) springs back
+static const double kSwipeMinExitV = 1.0;     // a completed swipe leaves at least this fast
+
+// One Space's worth of horizontal progress: the Dock spreads the strip of Spaces over a
+// fixed range, so with fewer Spaces each takes more of it (with one there is nowhere to go).
+inline double swipeUnit(int spaces) { return spaces <= 1 ? 2.0 : 1.0 + 1.0 / (spaces - 1); }
+// Progress per pixel of hand travel. At the Normal swipe distance (distMul 1) the Space
+// moves exactly as far as the hand; Short and Long make the hand go less or further.
+inline double swipePerPx(int axis, double w, double h, int spaces, double distMul) {
+    if (distMul <= 0.0) distMul = 1.0;
+    if (axis == kSwipeH) return swipeUnit(spaces) / ((w > 1.0 ? w : 1440.0) + kSwipeGapPx) / distMul;
+    return 1.0 / ((h > 1.0 ? h : 900.0) * kSwipeOpenFrac) / distMul;
+}
+
+// The progress of one swipe and the last few frames of it, for the release velocity. The
+// progress stops at `lim` either way (one Space, or fully open): a swipe goes one step, as
+// on a trackpad, and coming back starts undoing it at once, however far the hand went on.
+struct SwipeTrack {
+    static const int kN = 8;
+    double prog = 0.0, lim = 1.0;
+    bool   live = false;      // Began went out, its Ended / Cancelled has not
+    double t[kN] = {}, p[kN] = {};
+    int    n = 0;
+    void reset() { prog = 0.0; live = false; n = 0; }
+    double clamp(double v) const { return v > lim ? lim : v < -lim ? -lim : v; }
+    void push(double now, double v) {
+        if (n == kN) { for (int i = 1; i < kN; i++) { t[i - 1] = t[i]; p[i - 1] = p[i]; } n--; }
+        t[n] = now; p[n] = v; n++;
+    }
+    void begin(double now, double p0, double limit) { reset(); live = true; lim = limit; prog = clamp(p0); push(now, prog); }
+    void add(double now, double d) { prog = clamp(prog + d); push(now, prog); }
+    // Units per second over the last kSwipeVelMs; 0 once the hand has stopped.
+    double velocity(double now) const {
+        if (n < 2) return 0.0;
+        const int last = n - 1;
+        if (now - t[last] > kSwipeStillMs) return 0.0;
+        int first = last - 1;
+        while (first > 0 && t[last] - t[first - 1] <= kSwipeVelMs) first--;
+        const double dt = t[last] - t[first];
+        return dt > 0.5 ? (p[last] - p[first]) * 1000.0 / dt : 0.0;
+    }
+};
+// Let go: finish the move or spring back, as a trackpad decides. Where the hand would be a
+// moment later must be past half of `unit` on the side the progress is on, and a hand
+// already heading back springs back however far it went.
+inline bool swipeCompletes(double prog, double vel, double unit) {
+    if (prog == 0.0) return false;
+    const bool pos = prog > 0.0;
+    if ((pos ? -vel : vel) > kSwipeBackV) return false;
+    const double to = prog + vel * kSwipeCarryS;
+    return (to > 0.0) == pos && std::fabs(to) >= 0.5 * unit;
+}
+// The velocity the last event carries: on along the progress when it completes, and only a
+// hand already moving back when it springs back (never a push the wrong way).
+inline double swipeExitVelocity(double prog, double vel, bool completes) {
+    const double s = prog > 0.0 ? 1.0 : -1.0;
+    if (completes) { const double a = vel * s; return s * (a > kSwipeMinExitV ? a : kSwipeMinExitV); }
+    return vel * s < 0.0 ? vel : 0.0;
+}
+
+// ---- Precision drag ------------------------------------------------------------------------
+// The pointer moves at `f` of the hand while the button is held, sub-pixel travel kept so a
+// slow hand still gets somewhere. It may cross onto another display but never off them all:
+// a step that would leave every display stops at the edge of the one it is on.
+struct PxRect {
+    double x = 0, y = 0, w = 0, h = 0;
+    bool has(double px, double py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+};
+struct PrecisePointer {
+    static const int kMaxDisplays = 8;
+    double x = 0.0, y = 0.0;
+    PxRect disp[kMaxDisplays];
+    int nd = 0;
+    void begin(double px, double py) { x = px; y = py; }
+    void move(double dx, double dy, double f) {
+        double nx = x + dx * f, ny = y + dy * f;
+        bool on = nd == 0;
+        for (int i = 0; i < nd && !on; i++) on = disp[i].has(nx, ny);
+        if (!on) {
+            for (int i = 0; i < nd; i++) {
+                const PxRect& d = disp[i];
+                if (!d.has(x, y)) continue;
+                const double r = d.x + d.w - 0.001, b = d.y + d.h - 0.001;
+                nx = nx < d.x ? d.x : nx > r ? r : nx;
+                ny = ny < d.y ? d.y : ny > b ? b : ny;
+                break;
+            }
+        }
+        x = nx; y = ny;
+    }
+};
+
+// ---- Move / Resize window ------------------------------------------------------------------
+// A drag moves the window by the hand's travel (Move window, 11), or sizes it from its top
+// left corner (Resize window, 12). Click and Scroll "Resize window" grows or shrinks it by
+// kWinStep of its size per notch, around its centre, no bigger than its display.
+static const double kWinMinW = 160.0, kWinMinH = 100.0;
+static const double kWinStep = 0.08;
+inline PxRect winDragRect(const PxRect& start, int mode, double tx, double ty) {
+    PxRect r = start;
+    if (mode == 11) { r.x += tx; r.y += ty; return r; }
+    r.w = start.w + tx; r.h = start.h + ty;
+    if (r.w < kWinMinW) r.w = kWinMinW;
+    if (r.h < kWinMinH) r.h = kWinMinH;
+    return r;
+}
+inline PxRect winStepRect(const PxRect& start, int notches, double maxW, double maxH) {
+    const double f = std::pow(1.0 + kWinStep, notches);
+    auto fit = [](double v, double lo, double hi) { if (hi < lo) hi = lo; return v < lo ? lo : v > hi ? hi : v; };
+    PxRect r = start;
+    r.w = fit(start.w * f, kWinMinW, maxW);
+    r.h = fit(start.h * f, kWinMinH, maxH);
+    r.x = start.x + (start.w - r.w) * 0.5;
+    r.y = start.y + (start.h - r.h) * 0.5;
+    return r;
 }
 
 // ---- trackpad -------------------------------------------------------------------------

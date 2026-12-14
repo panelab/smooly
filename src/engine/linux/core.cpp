@@ -90,6 +90,7 @@ double Core::deskMul() const { return kDeskDistMul[clampIdx(s_.deskDist, 3, 1)];
 // The map a press belongs to: the most specific one whose modifiers and chord partner
 // match (Ctrl + Back beats Back). A plain left or right click is never managed.
 int Core::pickMap(int btn, int mods, int with) const {
+    if (!s_.buttonsOn) return -1;                       // Buttons off: every button is stock
     int best = -1, bestScore = -1;
     for (int i = 0; i < (int)maps_.size(); i++) {
         const BtnMap& m = maps_[i];
@@ -131,6 +132,7 @@ void Core::fire(int a, int combo, const std::wstring& text) {
     case ACT_AUTOCLICK: autoClickLatch_ = !autoClickLatch_; autoClickNext_ = 0; kick_ = true; return;
     case ACT_FIND: h_.shake(kShakeHoldMs * 1.5); return;
     case ACT_PAUSE: { Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); return; }
+    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); glideWheel_ = false; kick_ = true; return;   // a finger on the trackpad
     }
     Cmd c; c.kind = Cmd::Act; c.a = a; c.b = combo;
     if (actTakesText(a)) c.text = text;
@@ -478,14 +480,13 @@ void Core::onMotion(int& dx, int& dy, double now) {
             break;
         }
         case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
-        // Rotate does nothing on Linux (uinput can't inject touch at a window), and Gesture /
-        // Shapes have no trail overlay here (no compositor surface): freezing the pointer for
-        // them only made it look stuck, so it keeps moving. The flick and the shape are read
-        // from the hand's travel either way.
-        case 13: return;
-        default: return;
+        // Rotate does nothing on Linux (uinput can't inject touch at a window); Gesture and
+        // Shapes are read from the hand's travel (no trail overlay here).
+        default: break;
         }
-        dx = dy = 0;                                          // consume the move (freeze the pointer)
+        // Everything here only reads the hand's travel, so the pointer moves along unless
+        // "Keep the pointer still" is on (Scroll / Autoscroll held it above already).
+        if (dragHoldsPointer(mode, s_.lockPointer)) dx = dy = 0;   // consume the move (freeze the pointer)
         return;
     }
     // Real hand movement with nothing held.
@@ -554,11 +555,11 @@ void Core::onWheel(bool horiz, int delta, double now) {
             queueScroll(axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack, cv);
         } else if (sa == 2) {                                 // zoom: Ctrl + the same wheel
             zoomQ_ += delta; kick_ = true;
-        } else if (sa == 3) {                                 // fast scroll
+        } else if (sa == 3 || sa == 14) {                     // fast scroll / precise scroll
             int dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir;
-            double st = stepPx() * kSwiftMul;
+            double st = stepPx() * (sa == 3 ? (double)kSwiftMul : c.precise / 100.0);
             glideWheel_ = false;
-            queueScroll(axV, dir * st * notch, st * kMaxNotchStack, cv);
+            queueScroll(axV, dir * st * notch, st * kMaxNotchStack, sa == 3 ? cv : curveFor(1, 1.0));
         } else {                                              // step actions: one per full notch
             wheelAcc_ += delta;
             int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
@@ -636,8 +637,9 @@ void Core::onWheel(bool horiz, int delta, double now) {
     else                                { dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir; }
 
     double unit = stepPx() * boost * hm;
+    const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
-    else if (modAct == 2) unit *= c.precise / 100.0;
+    else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
 
     {   // A notch against a running glide stops it, the way a finger on a trackpad does;
@@ -655,7 +657,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
         }
     }
     // Precise drops to the snappiest curve: fine placement wants no long tail.
-    const Curve cv = modAct == 2 ? curveFor(1, 1.0) : curveFor(c.smoothness, c.glide / 100.0);
+    const Curve cv = (modAct == 2 || slow) ? curveFor(1, 1.0) : curveFor(c.smoothness, c.glide / 100.0);
     queueScroll(toHoriz ? axH : axV, dir * unit * notch, cap, cv);
     glideWheel_ = true; glideMods_ = mods;
     glideZoom_ = modAct == 5;

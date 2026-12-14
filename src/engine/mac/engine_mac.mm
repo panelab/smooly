@@ -41,6 +41,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <future>
 #include <memory>
@@ -132,6 +133,8 @@ static int dblMsFor(const BtnMap* m) {
     return (m && m->dblSpd) ? dblMsIdx(clampIdx(m->dblSpd - 1, 4, 1)) : dblMsOf(g_cfg);
 }
 static const BtnMap* mapAt(int i) { return (i >= 0 && i < (int)g_maps.size()) ? &g_maps[i] : nullptr; }
+// The map a press belongs to, or -1 (also while Buttons is switched off: stock buttons).
+static int pickBtn(int btn, int mods, int with) { return g_cfg.buttonsOn ? pickMap(g_maps, btn, mods, with) : -1; }
 
 // The action that gives a remapped button its native click back.
 static int nativeClick(int b) {
@@ -326,6 +329,188 @@ static void postGesture(int type, double value, int phase, const GestTarget& t) 
     CFRelease(e);
 }
 
+// ---- Dock swipes ----------------------------------------------------------------------
+// What a three or four finger swipe sends the Dock (SwipeTrack in mac_logic.h says what the
+// numbers mean). Up to macOS 26 the Dock reads it from fields of two events, a gesture
+// (type 29) and a dock control event (type 30). macOS 27 ignores those fields: it reads an
+// IOHIDEvent of type DockSwipe attached to the type 30 event, with a Velocity event as its
+// child on the last one. None of it is public, so the functions are looked up at run time,
+// and without them the drags press the keyboard shortcuts as before.
+static const CGEventType kEvDock = (CGEventType)30;
+enum : int { kHidVelocity = 9, kHidDockSwipe = 23, kFlavorDockPrimary = 3 };
+static const int    kHidPhaseShift = 24;      // an IOHIDEvent's phase lives in its options, this far up
+static const double kDockMagic = 33231.0;     // field 41 of a trackpad's dock swipe events, meaning unknown
+static uint32_t hidField(int type, int i) { return ((uint32_t)type << 16) | (uint32_t)i; }
+enum : int { kDsMotion = 1, kDsProgress = 2, kDsFlavor = 5, kVelX = 0, kVelY = 1 };   // hidField indexes
+struct HidApi {
+    using Create   = CFTypeRef (*)(CFAllocatorRef, uint32_t type, uint64_t time, uint32_t options);
+    using SetInt   = void (*)(CFTypeRef, uint32_t field, CFIndex);
+    using SetFloat = void (*)(CFTypeRef, uint32_t field, double);
+    using Append   = void (*)(CFTypeRef parent, CFTypeRef child, uint32_t options);
+    using Attach   = void (*)(CGEventRef, CFTypeRef);   // takes a copy: the caller still releases its own
+    Create create = nullptr; SetInt setInt = nullptr; SetFloat setFloat = nullptr; Append append = nullptr; Attach attach = nullptr;
+    bool ok() const { return create && setInt && setFloat && append && attach; }
+};
+static bool atLeastMac27() {
+    static const bool v = [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 27, 0, 0 }];
+    return v;
+}
+static void* findSym(const char* lib, const char* name) {
+    if (void* f = dlsym(RTLD_DEFAULT, name)) return f;
+    void* h = dlopen(lib, RTLD_LAZY);   // kept open for good: these live as long as the app
+    return h ? dlsym(h, name) : nullptr;
+}
+static const char* const kSkyLight = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+static const HidApi& hidApi() {
+    static const HidApi a = [] {
+        const char* io = "/System/Library/Frameworks/IOKit.framework/IOKit";
+        HidApi h;
+        h.create   = reinterpret_cast<HidApi::Create>(findSym(io, "IOHIDEventCreate"));
+        h.setInt   = reinterpret_cast<HidApi::SetInt>(findSym(io, "IOHIDEventSetIntegerValue"));
+        h.setFloat = reinterpret_cast<HidApi::SetFloat>(findSym(io, "IOHIDEventSetFloatValue"));
+        h.append   = reinterpret_cast<HidApi::Append>(findSym(io, "IOHIDEventAppendEvent"));
+        h.attach   = reinterpret_cast<HidApi::Attach>(findSym(kSkyLight, "SLEventSetIOHIDEvent"));
+        return h;
+    }();
+    return a;
+}
+static bool dockSwipeReady() { return !atLeastMac27() || hidApi().ok(); }
+static void dockNotify(CFStringRef note, const char* appArg);
+
+// One dock swipe event. `vel` only goes out with Ended / Cancelled.
+static void postDockSwipe(int motion, double prog, int phase, double vel) {
+    const bool last = phase == kPhaseEnded || phase == kPhaseCancelled;
+    if (atLeastMac27()) {
+        const HidApi& h = hidApi();
+        if (!h.ok()) return;
+        const uint64_t now = mach_absolute_time();   // a zero time stamp makes the Dock lag behind
+        CFTypeRef sw = h.create(kCFAllocatorDefault, kHidDockSwipe, now, (uint32_t)phase << kHidPhaseShift);
+        if (!sw) return;
+        h.setInt(sw, hidField(kHidDockSwipe, kDsMotion), motion);
+        h.setInt(sw, hidField(kHidDockSwipe, kDsFlavor), kFlavorDockPrimary);
+        h.setFloat(sw, hidField(kHidDockSwipe, kDsProgress), prog);
+        if (last) {
+            if (CFTypeRef v = h.create(kCFAllocatorDefault, kHidVelocity, now, 0)) {
+                h.setFloat(v, hidField(kHidVelocity, kVelX), vel);
+                h.setFloat(v, hidField(kHidVelocity, kVelY), vel);
+                h.append(sw, v, 0);
+                CFRelease(v);
+            }
+        }
+        if (CGEventRef e = CGEventCreate(nullptr)) { CGEventSetType(e, kEvDock); h.attach(e, sw); post(e); }
+        CFRelease(sw);
+        return;
+    }
+    // Up to macOS 26: the same in event fields. 135 holds the progress again as the bits of a
+    // 32-bit float; 119 and 139 the motion as the bits of one (read back as a tiny float).
+    auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, sizeof u); return (int64_t)u; };
+    auto floatOfBits = [](uint32_t u) { float f; std::memcpy(&f, &u, sizeof f); return (double)f; };
+    CGEventRef d = CGEventCreate(nullptr);
+    CGEventRef g = CGEventCreate(nullptr);
+    if (d) {
+        CGEventSetType(d, kEvDock);
+        CGEventSetIntegerValueField(d, kGestFieldType, kHidDockSwipe);
+        CGEventSetIntegerValueField(d, kGestFieldPhase, phase);
+        CGEventSetIntegerValueField(d, (CGEventField)134, phase);
+        CGEventSetDoubleValueField(d, (CGEventField)124, prog);
+        CGEventSetIntegerValueField(d, (CGEventField)135, bitsOf((float)prog));
+        CGEventSetIntegerValueField(d, (CGEventField)123, motion);
+        CGEventSetIntegerValueField(d, (CGEventField)165, motion);
+        CGEventSetDoubleValueField(d, (CGEventField)119, floatOfBits((uint32_t)motion));
+        CGEventSetDoubleValueField(d, (CGEventField)139, floatOfBits((uint32_t)motion));
+        CGEventSetIntegerValueField(d, (CGEventField)136, 0);   // not inverted: progress and velocity are as given
+        CGEventSetDoubleValueField(d, (CGEventField)41, kDockMagic);
+        if (last) { CGEventSetDoubleValueField(d, (CGEventField)129, vel); CGEventSetDoubleValueField(d, (CGEventField)130, vel); }
+        post(d);
+    }
+    if (g) { CGEventSetType(g, kEvGesture); CGEventSetDoubleValueField(g, (CGEventField)41, kDockMagic); post(g); }
+}
+
+// How many Spaces the Dock lays out side by side (the most on any display, with "Displays
+// have separate Spaces"). It sets how far one Space is in progress (swipeUnit). 0 = unknown.
+static int countSpaces() {   // main thread
+    using Conn = int (*)();
+    using Copy = CFArrayRef (*)(int);
+    static const Conn conn = reinterpret_cast<Conn>(findSym(kSkyLight, "CGSMainConnectionID"));
+    static const Copy copy = reinterpret_cast<Copy>(findSym(kSkyLight, "CGSCopyManagedDisplaySpaces"));
+    if (!conn || !copy) return 0;
+    CFArrayRef a = copy(conn());
+    if (!a) return 0;
+    int most = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(a); i++) {
+        CFTypeRef d = CFArrayGetValueAtIndex(a, i);
+        if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+        CFTypeRef s = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("Spaces"));
+        if (s && CFGetTypeID(s) == CFArrayGetTypeID()) most = std::max(most, (int)CFArrayGetCount((CFArrayRef)s));
+    }
+    CFRelease(a);
+    return most;
+}
+
+// ---- windows (Accessibility) ----------------------------------------------------------
+// Move / Resize window talk to the app that owns the window, which answers when it gets to
+// it: every call here runs on the window queue (m_axQ), never on the tap thread.
+static const float kAxTimeoutS = 0.25f;   // a hung app costs a drag at most this per call
+static bool axRect(AXUIElementRef w, PxRect* r) {
+    CFTypeRef p = nullptr, s = nullptr;
+    CGPoint pt = CGPointZero; CGSize sz = CGSizeZero;
+    bool ok = AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &p) == kAXErrorSuccess && p
+           && AXValueGetValue((AXValueRef)p, kAXValueTypeCGPoint, &pt)
+           && AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &s) == kAXErrorSuccess && s
+           && AXValueGetValue((AXValueRef)s, kAXValueTypeCGSize, &sz);
+    if (p) CFRelease(p);
+    if (s) CFRelease(s);
+    if (ok) { r->x = pt.x; r->y = pt.y; r->w = sz.width; r->h = sz.height; }
+    return ok;
+}
+static void axSetPos(AXUIElementRef w, double x, double y) {
+    CGPoint p = CGPointMake(x, y);
+    if (AXValueRef v = AXValueCreate(kAXValueTypeCGPoint, &p)) { AXUIElementSetAttributeValue(w, kAXPositionAttribute, v); CFRelease(v); }
+}
+static void axSetSize(AXUIElementRef w, double cx, double cy) {
+    CGSize s = CGSizeMake(cx, cy);
+    if (AXValueRef v = AXValueCreate(kAXValueTypeCGSize, &s)) { AXUIElementSetAttributeValue(w, kAXSizeAttribute, v); CFRelease(v); }
+}
+// The window at `p` (global display coordinates), retained, or null: nothing there, a
+// full-screen window, one that can't be moved, or smooly's own.
+static AXUIElementRef axWindowAt(CGPoint p) {
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return nullptr;
+    AXUIElementSetMessagingTimeout(sys, kAxTimeoutS);   // on the system-wide element: every call of ours
+    AXUIElementRef el = nullptr;
+    const AXError err = AXUIElementCopyElementAtPosition(sys, (float)p.x, (float)p.y, &el);
+    CFRelease(sys);
+    if (err != kAXErrorSuccess || !el) return nullptr;
+    AXUIElementRef win = nullptr;
+    for (int i = 0; i < 16 && el && !win; i++) {   // the element itself, its window, or up the tree
+        CFTypeRef v = nullptr;
+        if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &v) == kAXErrorSuccess && v) {
+            const bool isWin = CFEqual(v, kAXWindowRole);
+            CFRelease(v); v = nullptr;
+            if (isWin) { win = el; el = nullptr; break; }
+        }
+        if (AXUIElementCopyAttributeValue(el, kAXWindowAttribute, &v) == kAXErrorSuccess && v && CFGetTypeID(v) == AXUIElementGetTypeID()) {
+            win = (AXUIElementRef)v; break;
+        }
+        if (v) { CFRelease(v); v = nullptr; }
+        AXUIElementCopyAttributeValue(el, kAXParentAttribute, &v);
+        CFRelease(el);
+        el = (v && CFGetTypeID(v) == AXUIElementGetTypeID()) ? (AXUIElementRef)v : nullptr;
+        if (v && !el) CFRelease(v);
+    }
+    if (el) CFRelease(el);
+    if (!win) return nullptr;
+    pid_t pid = 0;
+    AXUIElementGetPid(win, &pid);
+    CFTypeRef fs = nullptr;
+    const bool full = AXUIElementCopyAttributeValue(win, CFSTR("AXFullScreen"), &fs) == kAXErrorSuccess && fs == kCFBooleanTrue;
+    if (fs) CFRelease(fs);
+    Boolean movable = false;
+    AXUIElementIsAttributeSettable(win, kAXPositionAttribute, &movable);
+    if (pid == getpid() || full || !movable) { CFRelease(win); return nullptr; }
+    return win;
+}
+
 // ---- processes ---------------------------------------------------------------------
 // Start a program detached; a throwaway thread reaps it so no zombie is left.
 static void spawnDetached(std::vector<std::string> argv) {
@@ -450,6 +635,8 @@ public:
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         m_actQ = dispatch_queue_create("com.smooly.actions",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        m_axQ = dispatch_queue_create("com.smooly.windows",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         m_slot = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);
         dispatch_source_set_timer(m_slot, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(m_slot, ^{ slotFired(); });
@@ -461,6 +648,7 @@ public:
         dispatch_sync(m_actQ, ^{ m_alive->store(false); });
         dispatch_source_cancel(m_slot);
         dispatch_sync(m_frameQ, ^{});
+        dispatch_sync(m_axQ, ^{ axDrop(); });
     }
 
     bool start(const EngineEvents& ev, std::wstring* error) override;
@@ -488,8 +676,6 @@ public:
     std::vector<int> unavailableActions() const override {
         return { 40, 42, 43, 44, 46, ACT_SPEEDCYCLE, ACT_FIND, ACT_PRECISION, ACT_MICMUTE, ACT_AUDIOOUT };
     }
-    // Precision (needs pointer warping), Move / Resize window.
-    std::vector<int> unavailableDragActions() const override { return { 6, 11, 12 }; }
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
     // Accessibility switched off while running: the tap goes quiet without an error, so
@@ -534,6 +720,20 @@ private:
     void holdFire(unsigned gen);               // actQ
     void holdRepeat(unsigned gen);             // actQ
     void togglePause();
+    // --- Dock swipes (Spaces & Mission Control drags)
+    void queueSwipe(int motion, double px);    // tap thread: px of travel along the swipe, + = progress
+    void endSwipe(bool cancel);                // tap thread: let go (finish or spring back), or cancel
+    void wheelSwipe(int ds);                   // tap thread: Move Between Spaces, one notch of a wheel swipe
+    void wheelDeskLaunch(int ds);              // tap thread: Desktop & Launchpad, one notch
+    std::atomic<unsigned> m_wheelSwGen{0};     // the latest wheel-swipe notch: a pause after it lets go
+    double m_dlLastAt = 0;                     // Desktop & Launchpad: last notch, its direction, what is open
+    int    m_dlLastDir = 0, m_dlState = 0;     //   (1 Launchpad, -1 the desktop, 0 neither)
+    void finishSwipe(bool cancel, double now); // frameQ
+    // --- Move / Resize window (the AX calls run on m_axQ)
+    void winStart(int mode, CGPoint at);       // tap thread: 11 / 12 drag, 13 wheel resize
+    void winEnd();                             // tap thread
+    bool winFrame();                           // frameQ: hand the window queue the latest, once per frame
+    void axDrop();                             // m_axQ: let go of the window
     // --- frames
     void queueScroll(ScrollAxis& ax, double dist, double cap, double rOverride = 0.0, const Curve* c = nullptr);
     void queueGesture(int kind, double amount, int hold);
@@ -586,6 +786,7 @@ private:
 
     // queues
     dispatch_queue_t  m_frameQ = nil, m_actQ = nil;
+    dispatch_queue_t  m_axQ = nil;           // Move / Resize window: Accessibility calls can block
     dispatch_source_t m_timer = nil;         // frameQ: the frame timer, when no display link drives the frames
     dispatch_source_t m_slot = nil;          // frameQ: one shot, the next frame's slot or the watchdog
     enum : int { kSrcNone = 0, kSrcLink, kSrcCv, kSrcTimer };
@@ -616,6 +817,35 @@ private:
     int        m_gestLive = 0;               // frameQ: its kind (kGestMagnify / kGestRotate)
     GestTarget m_gestTo;                     // frameQ: the window it began over
     NotchOut m_nv, m_nh;                     // frameQ
+    // Dock swipe. The tap thread hands travel over under g_mutex; the frame loop sends at most
+    // one event a frame, carrying everything that came in since the last.
+    double     m_swAdd = 0.0;                // g_mutex: px along the swipe since the last frame
+    int        m_swMotion = 0;               // g_mutex: kSwipeH / kSwipeV while one is wanted
+    int        m_swEnd = 0;                  // g_mutex: 1 let go · 2 cancel
+    SwipeTrack m_sw;                         // frameQ: the swipe in flight
+    int        m_swLive = 0;                 // frameQ: its motion
+    double     m_swPerPx = 0.0, m_swUnit = 1.0;   // frameQ: progress per px; what one Space is
+    unsigned   m_swGen = 0;                  // frameQ: bumped per swipe (a late resend of the last one drops out)
+    std::atomic<int> m_spaces{0};            // Spaces in the Dock's strip (main thread counts them)
+    id         m_spaceObs = nil;             // main thread
+    // Move / Resize window. The tap thread publishes the travel, the frame loop passes the
+    // latest to m_axQ once a frame while none is in flight, so a slow app never queues up.
+    std::atomic<int>      m_winMode{0};      // 11 move · 12 resize (drag) · 13 resize (wheel) · 0 none
+    std::atomic<unsigned> m_winGen{0};       // bumped as one starts and ends: stale window work drops out
+    std::atomic<int>      m_winTx{0}, m_winTy{0};   // the hand's travel since the press
+    std::atomic<int>      m_winSteps{0};     // wheel notches not yet sent
+    std::atomic<bool>     m_axBusy{false};   // an update is queued on m_axQ or running
+    int        m_winSentX = 0, m_winSentY = 0;   // frameQ: the travel of the last update sent
+    unsigned   m_winSentGen = 0;             // frameQ: the drag those belong to
+    int        m_winBtn = 0;                 // tap thread: the button holding a wheel resize
+    AXUIElementRef m_axWin = nullptr;        // m_axQ: the window, for one drag or one held button
+    PxRect     m_axStart, m_axCur;           // m_axQ: its frame when found / now
+    double     m_axMaxW = 0, m_axMaxH = 0;   // m_axQ: its display's size
+    // Precision drag: the cursor is detached and put where the slowed hand is, once a frame.
+    PrecisePointer m_prec;                   // tap thread
+    std::atomic<bool>   m_precOn{false};
+    std::atomic<double> m_warpX{0.0}, m_warpY{0.0};
+    std::atomic<bool>   m_warpDue{false};
 
     // scroll physics (g_mutex)
     ScrollAxis   m_axV, m_axH;
@@ -656,6 +886,10 @@ private:
     std::atomic<unsigned> m_pendGen{0};
     bool     m_frozen = false;
     int      m_dragTotal = 0, m_dragAccX = 0, m_dragAccY = 0;
+    int      m_pressDx = 0, m_pressDy = 0;   // the hand's travel since the press
+    CGPoint  m_pressAt = CGPointZero;        // where the press was
+    int      m_swAxis = 0;                   // this drag's swipe motion, once picked (0 = not a swipe)
+    double   m_swSign = 1.0;                 // Mission Control drag: the first direction opens it
     DragLock m_lock;                                   // Scroll & Navigate: scroll or swipe
     double   m_dragVX = 0, m_dragVY = 0, m_dragLastT = 0;
     int      m_gestDx = 0, m_gestDy = 0; bool m_gestArmed = true, m_gestFired = false; double m_gestLastT = 0;
@@ -789,6 +1023,12 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         m_frontGen++;   // windows changed order: what is under the pointer may have too
         onFront(app);
     }];
+    // Spaces are added and removed in Mission Control, which a Space change follows.
+    m_spaceObs = [nc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
+                                  queue:[NSOperationQueue mainQueue]
+                             usingBlock:^(NSNotification*) { m_spaces.store(countSpaces()); }];
+    m_spaces.store(countSpaces());
+    (void)dockSwipeReady();   // looks its functions up now, not on the tap thread mid-drag
     refreshFront();
     if (isStartupOn()) writeLaunchAgent();   // keep the path current if the app was moved
     // Say once, in the tray, when another app also rewrites scrolling: the usual reason
@@ -804,6 +1044,7 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
 void MacEngine::stop() {
     if (!m_running.exchange(false)) return;
     if (m_wsObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_wsObs]; m_wsObs = nil; }
+    if (m_spaceObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_spaceObs]; m_spaceObs = nil; }
     if (m_rl) {   // queued, so it can't be lost if the loop hasn't started running yet
         CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
         CFRunLoopWakeUp(m_rl);
@@ -815,8 +1056,11 @@ void MacEngine::stop() {
     if (m_src) { CFRelease(m_src); m_src = nullptr; }
     if (m_moveSrc) { CFRelease(m_moveSrc); m_moveSrc = nullptr; }
     // Let go of everything: the press, the glide, held keys and buttons, the pointer.
-    { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; m_gestAdd = 0.0; }
-    m_autoOn.store(false); m_autoClickLatch.store(false); m_autoClickHeld.store(false);
+    { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; m_gestAdd = 0.0;
+      m_swAdd = 0.0; m_swMotion = 0; m_swEnd = 0; }
+    m_autoOn.store(false); m_precOn.store(false); m_warpDue.store(false);
+    m_swAxis = 0;
+    m_winMode.store(0); m_winGen++; m_autoClickLatch.store(false); m_autoClickHeld.store(false);
     { std::lock_guard<std::mutex> l(m_pm); m_pBtn.store(0); m_pressGen++; }
     m_pendGen++;
     if (m_frozen) freeze(false);
@@ -826,9 +1070,12 @@ void MacEngine::stop() {
         stopFrames(false);
         if (m_cv) { CVDisplayLinkRelease(m_cv); m_cv = nullptr; m_cvDisplay.store(0); }
         if (m_gest.active) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+        if (m_sw.live) postDockSwipe(m_swLive, m_sw.prog, kPhaseCancelled, 0.0);   // the Dock springs back
+        m_sw.reset(); m_swGen++;
         m_gest.reset(); m_out.reset(); m_nv = NotchOut{}; m_nh = NotchOut{};
         m_frameOn.store(false);
     });
+    dispatch_async(m_axQ, ^{ axDrop(); });
     vsyncThreadStop();
 }
 
@@ -1034,11 +1281,9 @@ void MacEngine::updateMoveTap() {
     if (want != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, want); m_moveOn = want; }
 }
 
-// Click + Drag modes that keep the pointer still while they act (the hand drives them).
-static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 13 || da == 14 || da == 15 || da == 16 || da == 17 || da == 18; }
-// Modes macOS can do. 6 Precision would need pointer warping, 11 / 12 window moves need
-// the Accessibility window API per drag: not those.
-static bool dragSupported(int da) { return da >= 1 && da <= 18 && da != 6 && da != 11 && da != 12; }
+// Every mode: 6 Precision warps the detached cursor, 11 / 12 go through the Accessibility
+// window API on the window queue.
+static bool dragSupported(int da) { return da >= 1 && da <= 18; }
 
 void MacEngine::freeze(bool on) {
     if (on == m_frozen) return;
@@ -1083,12 +1328,15 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     const int da = m_pDragAct.load();
     if (!dragSupported(da)) return ev;
     if (!dragLive(m_pScrolled.load(), m_pDragged.load())) return ev;   // this press is a Click and Scroll
-    int zone, gpx, inv; double pu, dmul;
+    int zone, gpx, inv; double pu, dmul; bool holds, swipeOn;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         zone = dragPxOf(g_cfg); gpx = gestPxOf(g_cfg); inv = g_cfg.invertDrag ? -1 : 1;
+        holds = dragHoldsPointer(da, g_cfg.lockPointer);   // gestures let the pointer move unless locked
         pu = kDragPanUnits * stepPxOf(g_cfg) / 150.0; dmul = deskMulOf(g_cfg);
+        swipeOn = g_cfg.trackpadSwipe != 0;
     }
+    m_pressDx += dx; m_pressDy += dy;
     if (da == 7) {   // Gesture (flick): act the moment the direction is clear
         double now = nowMs();
         if (!m_gestArmed && now - m_gestLastT > kGestRearmMs) { m_gestDx = m_gestDy = 0; m_gestArmed = true; }   // flick, pause, flick again
@@ -1109,7 +1357,48 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     m_dragTotal += std::abs(dx) + std::abs(dy);
     if (m_dragTotal < zone && !m_pDragged.load()) return ev;
     bool first = !m_pDragged.exchange(true);
-    if (first && dragFreezes(da)) freeze(true);
+    if (first && holds) freeze(true);
+
+    if (da == 6) {   // Precision: the cursor is detached and put where the slowed hand is
+        if (first) {
+            const CGPoint p = CGEventGetLocation(ev);
+            CGDirectDisplayID ids[PrecisePointer::kMaxDisplays]; uint32_t n = 0;
+            if (CGGetActiveDisplayList(PrecisePointer::kMaxDisplays, ids, &n) != kCGErrorSuccess) n = 0;
+            m_prec.nd = (int)n;
+            for (uint32_t i = 0; i < n; i++) { const CGRect b = CGDisplayBounds(ids[i]); m_prec.disp[i] = { b.origin.x, b.origin.y, b.size.width, b.size.height }; }
+            m_prec.begin(p.x, p.y);
+            freeze(true);
+            m_precOn.store(true);
+        }
+        // The fractional deltas where there are any: whole ones lose what acceleration made of a slow hand.
+        double fx = CGEventGetDoubleValueField(ev, kCGMouseEventDeltaX), fy = CGEventGetDoubleValueField(ev, kCGMouseEventDeltaY);
+        if (fx == 0.0 && fy == 0.0) { fx = dx; fy = dy; }
+        m_prec.move(fx, fy, kPrecisionFactor);
+        CGEventSetLocation(ev, CGPointMake(m_prec.x, m_prec.y));   // apps see where the cursor is going
+        m_warpX.store(m_prec.x); m_warpY.store(m_prec.y); m_warpDue.store(true);
+        kick();   // the frame loop warps, once a frame
+        return ev;
+    }
+    if (da == 11 || da == 12) {   // Move / Resize window: the window follows the hand from the press
+        if (first) winStart(da, m_pressAt);
+        m_winTx.store(m_pressDx); m_winTy.store(m_pressDy);
+        kick();
+        return ev;
+    }
+    if ((da == 3 || da == 4 || da == 15) && first) {   // Spaces / Mission Control: a trackpad swipe, when it can be
+        m_swAxis = 0; m_swSign = 1.0;
+        if (swipeOn && dockSwipeReady()) {
+            m_swAxis = da == 3 ? kSwipeH : da == 4 ? kSwipeV : std::abs(m_pressDx) >= std::abs(m_pressDy) ? kSwipeH : kSwipeV;
+            if (da == 4 && inv * m_pressDy > 0) m_swSign = -1.0;   // Mission Control opens whichever way the hand goes
+            // The travel it took to start the drag counts: the Space starts moving where the hand did.
+            queueSwipe(m_swAxis, m_swAxis == kSwipeH ? inv * m_pressDx : -inv * m_swSign * m_pressDy);
+            return holds ? NULL : ev;
+        }
+    }
+    if (m_swAxis) {   // hand right = the Spaces slide right; hand up = Mission Control
+        queueSwipe(m_swAxis, m_swAxis == kSwipeH ? inv * dx : -inv * m_swSign * dy);
+        return holds ? NULL : ev;
+    }
 
     int mode = da;
     if (da == 18) {   // Scroll & Navigate: lock the direction first
@@ -1197,7 +1486,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         break;
     default: break;   // 7 / 14 work above
     }
-    return dragFreezes(da) ? NULL : ev;
+    return holds ? NULL : ev;
 }
 
 // ======================================================================= wheel
@@ -1231,6 +1520,137 @@ void MacEngine::queueGesture(int kind, double amount, int hold) {
 void MacEngine::endGesture() {
     { std::lock_guard<std::mutex> l(g_mutex); m_gestHold = kGestLetGo; }
     kick();   // a frame sends the Ended
+}
+
+// ---- Dock swipes: the tap thread adds travel, the frame loop sends it (frameStep)
+void MacEngine::queueSwipe(int motion, double px) {   // tap thread
+    { std::lock_guard<std::mutex> l(g_mutex); m_swMotion = motion; m_swAdd += px; }
+    kick();
+}
+// Move Between Spaces on the wheel (Click and Scroll): each notch slides the Spaces most of
+// the way, as a trackpad swipe does, and a short pause lets go: past half way, the move
+// finishes. Quick notches in a row stay one swipe, which stops at one Space.
+static const double kWheelSwipeShare  = 0.6;    // of a Space per notch (past half: one notch moves one Space)
+static const double kWheelSwipeIdleMs = 140.0;  // pause after the last notch that ends the swipe
+void MacEngine::wheelSwipe(int ds) {   // tap thread
+    CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
+    CGGetDisplaysWithPoint(cursorPos(), 1, &d, &n);
+    const double w = CGDisplayBounds(n ? d : CGMainDisplayID()).size.width;
+    double dmul; { std::lock_guard<std::mutex> l(g_mutex); dmul = deskMulOf(g_cfg); }
+    queueSwipe(kSwipeH, ds * (w + kSwipeGapPx) * dmul * kWheelSwipeShare);   // wheel up = the Space to the left
+    const unsigned gen = ++m_wheelSwGen;
+    auto alive = m_alive;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWheelSwipeIdleMs * NSEC_PER_MSEC)), m_actQ, ^{
+        if (alive->load() && gen == m_wheelSwGen.load() && !m_swAxis) endSwipe(false);
+    });
+}
+
+// Desktop & Launchpad on the wheel: up opens Launchpad (Apps), down shows the desktop, and
+// turning back closes what is open first, like a trackpad's thumb-and-three-fingers pinch.
+// One step per turn: notches the same way within 300 ms are the same turn.
+void MacEngine::wheelDeskLaunch(int ds) {   // tap thread
+    const double now = nowMs();
+    const bool sameTurn = ds == m_dlLastDir && now - m_dlLastAt < 300.0;
+    m_dlLastAt = now; m_dlLastDir = ds;
+    if (sameTurn) return;
+    bool launch;
+    if (ds > 0) { launch = m_dlState != -1; m_dlState = m_dlState == -1 ? 0 : m_dlState == 1 ? 0 : 1; }
+    else        { launch = m_dlState == 1;  m_dlState = m_dlState == 1 ? 0 : m_dlState == -1 ? 0 : -1; }
+    if (launch) dispatch_async(m_actQ, ^{ dockNotify(CFSTR("com.apple.launchpad.toggle"), nullptr); });
+    else fire(21, 0, L"");   // Show desktop (a toggle)
+}
+
+void MacEngine::endSwipe(bool cancel) {   // tap thread
+    { std::lock_guard<std::mutex> l(g_mutex); if (m_swMotion) m_swEnd = cancel ? 2 : 1; }
+    kick();   // a frame sends the Ended / Cancelled
+}
+// The swipe's last event. Up to macOS 26 a busy Dock could miss it and leave the Space half
+// way; a trackpad's driver sends it again, so this does too, once, 200 ms on. (Untested on
+// macOS 27, which takes the gesture differently, so not there.)
+void MacEngine::finishSwipe(bool cancel, double now) {   // frameQ
+    const double v = m_sw.velocity(now);
+    const bool done = !cancel && swipeCompletes(m_sw.prog, v, m_swUnit);
+    const double out = m_sw.prog == 0.0 ? 0.0 : swipeExitVelocity(m_sw.prog, v, done);
+    const int motion = m_swLive, phase = done ? kPhaseEnded : kPhaseCancelled;
+    const double prog = m_sw.prog;
+    postDockSwipe(motion, prog, phase, out);
+    m_sw.reset();
+    const unsigned gen = ++m_swGen;
+    auto alive = m_alive;
+    if (!atLeastMac27())
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), m_frameQ, ^{
+            if (alive->load() && gen == m_swGen && !m_sw.live) postDockSwipe(motion, prog, phase, out);
+        });
+    // A Space may have been added since the last count; the next swipe gets a fresh one.
+    dispatch_async(dispatch_get_main_queue(), ^{ if (alive->load() && m_running.load()) m_spaces.store(countSpaces()); });
+}
+
+// ---- Move / Resize window
+void MacEngine::winStart(int mode, CGPoint at) {   // tap thread
+    if (m_winMode.load()) winEnd();
+    const unsigned gen = ++m_winGen;
+    m_winTx.store(0); m_winTy.store(0); m_winSteps.store(0);
+    m_winMode.store(mode);
+    dispatch_async(m_axQ, ^{
+        axDrop();
+        if (gen != m_winGen.load()) return;   // over before it was found
+        m_axWin = axWindowAt(at);             // once per drag: it, where it is and how big
+        if (m_axWin && !axRect(m_axWin, &m_axStart)) axDrop();
+        if (!m_axWin) return;
+        m_axCur = m_axStart;
+        CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
+        CGGetDisplaysWithPoint(CGPointMake(m_axStart.x + m_axStart.w * 0.5, m_axStart.y + m_axStart.h * 0.5), 1, &d, &n);
+        if (n == 0) d = CGMainDisplayID();
+        const CGRect b = CGDisplayBounds(d);
+        m_axMaxW = b.size.width; m_axMaxH = b.size.height;
+    });
+}
+// One update: the drag's travel since the press, or `steps` wheel notches (13). m_axQ.
+static void axApply(AXUIElementRef w, int mode, int tx, int ty, int steps, const PxRect& start, PxRect& cur, double maxW, double maxH) {
+    if (mode == 11) { axSetPos(w, start.x + tx, start.y + ty); return; }
+    if (mode == 12) { const PxRect r = winDragRect(start, 12, tx, ty); axSetSize(w, r.w, r.h); return; }
+    if (!steps) return;
+    PxRect r = winStepRect(cur, steps, maxW, maxH);
+    axSetSize(w, r.w, r.h);
+    PxRect got;   // an app can refuse a size (a minimum, a fixed width): centre what it took
+    if (axRect(w, &got)) { r.w = got.w; r.h = got.h; }
+    r.x = cur.x + (cur.w - r.w) * 0.5; r.y = cur.y + (cur.h - r.h) * 0.5;
+    axSetPos(w, r.x, r.y);
+    cur = r;
+}
+void MacEngine::winEnd() {   // tap thread
+    const int mode = m_winMode.exchange(0);
+    const int tx = m_winTx.load(), ty = m_winTy.load(), steps = m_winSteps.exchange(0);
+    ++m_winGen;   // an update still in flight drops out; this one lands the last of the travel
+    dispatch_async(m_axQ, ^{
+        if (m_axWin) axApply(m_axWin, mode, tx, ty, steps, m_axStart, m_axCur, m_axMaxW, m_axMaxH);
+        axDrop();
+    });
+}
+void MacEngine::axDrop() {   // m_axQ
+    if (m_axWin) { CFRelease(m_axWin); m_axWin = nullptr; }
+}
+// Once a frame: the newest travel goes to the window queue, unless an update is still in
+// flight (a busy app), in which case a later frame sends whatever is newest by then.
+bool MacEngine::winFrame() {   // frameQ
+    const int mode = m_winMode.load();
+    if (!mode) return false;
+    const unsigned gen = m_winGen.load();
+    if (gen != m_winSentGen) { m_winSentGen = gen; m_winSentX = m_winSentY = 0; }
+    int tx = 0, ty = 0, steps = 0;
+    if (mode == 13) { if (!(steps = m_winSteps.load())) return m_axBusy.load(); }
+    else {
+        tx = m_winTx.load(); ty = m_winTy.load();
+        if (tx == m_winSentX && ty == m_winSentY) return m_axBusy.load();
+    }
+    if (m_axBusy.exchange(true)) return true;
+    if (mode == 13) m_winSteps -= steps;
+    else { m_winSentX = tx; m_winSentY = ty; }
+    dispatch_async(m_axQ, ^{   // queued ahead of the drag's winEnd, so still its window
+        if (m_axWin) axApply(m_axWin, mode, tx, ty, steps, m_axStart, m_axCur, m_axMaxW, m_axMaxH);
+        m_axBusy.store(false);
+    });
+    return true;
 }
 
 CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase) {
@@ -1343,7 +1763,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         if (m_pBtn.load()) { std::lock_guard<std::mutex> p(m_pm); smi = m_pMap; }
         else {
             int pb = (m_held & 2) ? 1 : (m_held & 4) ? 2 : 0;
-            if (pb) smi = pickMap(g_maps, pb, mods, heldOther(pb));
+            if (pb) smi = pickBtn(pb, mods, heldOther(pb));
         }
         if (const BtnMap* m = mapAt(smi)) sa = m->scroll;
         rcs = g_cfg.reverseCS;
@@ -1351,25 +1771,39 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     if (!horizWheel && sa != 0) {
         m_pScrolled.store(true);
         int ds = rcs ? -sv : sv;   // +1 = wheel up
-        if (sa == 1 || sa == 3) {
+        if (sa == 1 || sa == 3 || sa == 14) {
             std::lock_guard<std::mutex> l(g_mutex);
             m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false;
             if (sa == 1) {   // horizontal: wheel up = left
                 double st = stepPxOf(g_cfg) * hMulOf(g_cfg);
                 queueScroll(m_axH, ds * st, st * kMaxNotchStack);
-            } else {         // fast scroll
+            } else {         // fast scroll (3) / precise scroll (14): the snappiest curve for fine placement
                 int dir = g_cfg.reverse ? -ds : ds;
-                double st = stepPxOf(g_cfg) * kSwiftMul;
-                queueScroll(m_axV, dir * st, st * kMaxNotchStack);
+                double st = stepPxOf(g_cfg) * (sa == 3 ? (double)kSwiftMul : g_cfg.precise / 100.0);
+                Curve pc = curveFor(1, 1.0);
+                queueScroll(m_axV, dir * st, st * kMaxNotchStack, 0.0, sa == 3 ? nullptr : &pc);
             }
         }
-        if (sa == 1 || sa == 3) kick();
+        if (sa == 1 || sa == 3 || sa == 14) kick();
+        else if (sa == 15) wheelDeskLaunch(ds);                           // Desktop & Launchpad
         else if (sa == 12) { m_gestPress = true; queueGesture(kGestMagnify, ds * kPinchPerNotch, kGestWheel); }      // pinch: wheel up = closer
         else if (sa == 11) { m_gestPress = true; queueGesture(kGestRotate, ds * kRotateDegPerNotch, kGestWheel); }   // wheel down turns clockwise
+        else if (sa == 13) {                                              // resize the window under the pointer: wheel up = bigger
+            if (m_winMode.load() != 13) {
+                m_winBtn = m_pBtn.load() ? m_pBtn.load() : (m_held & 2) ? 1 : 2;
+                winStart(13, CGEventGetLocation(ev));
+            }
+            m_winSteps += ds;
+            kick();
+        }
         else if (sa == 2) fire(ds > 0 ? 37 : 38, 0, L"");                 // zoom in / out
         else if (sa == 4) fire(ds > 0 ? 14 : 15, 0, L"");                 // volume
         else if (sa == 5) fire(ds > 0 ? kActPrevTab : kActNextTab, 0, L"");   // wheel up = previous tab
-        else if (sa == 6) fire(ds > 0 ? 22 : 23, 0, L"");                 // wheel up = desktop to the left
+        else if (sa == 6) {                                               // wheel up = the Space to the left
+            bool swipeOn; { std::lock_guard<std::mutex> l(g_mutex); swipeOn = g_cfg.trackpadSwipe != 0; }
+            if (swipeOn && dockSwipeReady() && !m_swAxis) wheelSwipe(ds);  // slides, as a trackpad swipe does
+            else fire(ds > 0 ? 22 : 23, 0, L"");
+        }
         else if (sa == 7) fire(ds > 0 ? ACT_BRIGHTUP : ACT_BRIGHTDN, 0, L"");
         else if (sa == 8) {                                               // app switcher: Cmd held until the button is let go
             m_appSwOn.store(true);
@@ -1394,7 +1828,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         int tb = sv > 0 ? 6 : 7;       // axis 2 positive = tilt left
         int a = 0, k = 0; std::wstring t;
         { std::lock_guard<std::mutex> l(g_mutex);
-          if (const BtnMap* m = mapAt(pickMap(g_maps, tb, mods, 0))) { a = m->act[T_CLICK]; k = m->key[T_CLICK]; t = m->txt[T_CLICK]; } }
+          if (const BtnMap* m = mapAt(pickBtn(tb, mods, 0))) { a = m->act[T_CLICK]; k = m->key[T_CLICK]; t = m->txt[T_CLICK]; } }
         if (a) { if (tiltDue(tb == 7 ? 1 : -1)) fire(a, k, t); return NULL; }
     }
 
@@ -1404,7 +1838,8 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
       c.tilt = g_cfg.tilt; c.reverse = g_cfg.reverse; c.reverseH = g_cfg.reverseH; c.scrollOn = g_cfg.scrollOn;
       c.smoothness = g_cfg.smoothness; c.modCtrl = g_cfg.modCtrl; c.modAlt = g_cfg.modAlt; c.shiftHoriz = g_cfg.shiftHoriz;
       c.speedPx = g_cfg.speedPx; c.hspeed = g_cfg.hspeed; c.accelAmt = g_cfg.accelAmt; c.accelRamp = g_cfg.accelRamp;
-      c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove; }
+      c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
+      c.modCmd = g_cfg.modCmd; c.slowPrecise = g_cfg.slowPrecise; }
 
     if (horizWheel && c.tilt >= 1) {   // tilt wheel used as buttons
         if (c.tilt == 1 || (excl & 3)) return ev;
@@ -1431,10 +1866,10 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         return ev;
     }
 
-    // Modifier Keys page: Control -> modCtrl, Option -> modAlt. "Native" keeps the app's own
-    // meaning, unsmoothed; Command + wheel is always the app's (no setting for it).
-    const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : 0;
-    if ((modAct == 0 && (ctrl || alt)) || cmd) return ev;
+    // Keyboard modifiers: Control -> modCtrl, Option -> modAlt, Command -> modCmd. "Native"
+    // keeps the app's own meaning, unsmoothed (Command + wheel zooms in some apps).
+    const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : cmd ? c.modCmd : 0;
+    if (modAct == 0 && (ctrl || alt || cmd)) return ev;
     if (shifted && c.shiftHoriz == 0 && modAct == 0) return ev;   // Shift + wheel left to macOS
 
     if (modAct == 4 && !horizWheel) {   // Page by page
@@ -1462,8 +1897,9 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     else                  { dir = sv; if (c.reverse) dir = -dir; }
 
     double unit = stepPxOf(c) * boost * hMul;
+    const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
-    else if (modAct == 2) unit *= c.precise / 100.0;
+    else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
 
     {   // A notch against a running glide stops it, like a finger on a trackpad.
@@ -1482,7 +1918,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     {
         std::lock_guard<std::mutex> l(g_mutex);
         Curve pc = curveFor(1, 1.0);   // Precise: the snappiest curve, no long tail
-        queueScroll(toHoriz ? m_axH : m_axV, dir * unit, cap, 0.0, modAct == 2 ? &pc : nullptr);
+        queueScroll(toHoriz ? m_axH : m_axV, dir * unit, cap, 0.0, (modAct == 2 || slow) ? &pc : nullptr);
         m_glideWheel = true;
         m_glideMods = mods;
         // The glide's events carry no modifiers (so Control or Option can't zoom the app),
@@ -1498,7 +1934,10 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
 void MacEngine::dropPressEffects() {   // tap thread: end what the active press holds, fire nothing
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
+    m_precOn.store(false);
     if (m_frozen) freeze(false);
+    if (m_swAxis) { m_swAxis = 0; endSwipe(true); }
+    if (m_winMode.load()) winEnd();
     if (m_gestPress) { m_gestPress = false; endGesture(); }
     dispatch_async(m_actQ, ^{ releaseHeld(); });
 }
@@ -1514,7 +1953,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
     int pa = 0, pk = 0, holdAct = 0, holdMs = 0, da = 0; std::wstring pt;
     {
         std::lock_guard<std::mutex> l(g_mutex);
-        int mi = pickMap(g_maps, btn, mods, with);
+        int mi = pickBtn(btn, mods, with);
         const BtnMap* m = mapAt(mi);
         bool needs = m && (m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD]
                            || m->act[T_REL] || m->drag || m->scroll);
@@ -1562,6 +2001,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
         return NULL;   // the release is swallowed too
     }
     m_dragTotal = 0; m_dragAccX = m_dragAccY = 0; m_lock.reset();
+    m_pressDx = m_pressDy = 0; m_pressAt = CGEventGetLocation(ev); m_swAxis = 0;
     m_gestDx = m_gestDy = 0; m_gestFired = false; m_gestArmed = true; m_gestLastT = nowMs();
     m_trailX = m_trailY = 0; m_shape.clear();
     m_autoX.store(0); m_autoY.store(0); m_wheelAcc = 0;
@@ -1575,6 +2015,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
 CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
     if (m_appSwOn.exchange(false))   // letting go picks the app
         dispatch_async(m_actQ, ^{ if (m_appSwCmd) { s_heldFlags &= ~(uint64_t)kCGEventFlagMaskCommand; postKey(mk::Command, false, 0); m_appSwCmd = false; } });
+    if (m_winMode.load() == 13 && btn == m_winBtn) winEnd();   // a wheel resize ends with its button
     if (m_swallowUp & (1u << btn)) { m_swallowUp &= ~(1u << btn); return NULL; }
     if (m_pBtn.load() != btn) return ev;
 
@@ -1588,7 +2029,10 @@ CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
     const int da = m_pDragAct.exchange(0);
     bool dragged = m_pDragged.load(); const bool scrolled = m_pScrolled.load();
     if (m_gestPress) { m_gestPress = false; endGesture(); }   // a pinch or rotation ends with its button
-    if (m_frozen) freeze(false);
+    m_precOn.store(false);
+    if (m_frozen) freeze(false);   // Precision: the cursor stays where the slowed hand took it
+    if (m_swAxis) { m_swAxis = 0; endSwipe(false); }           // a swipe finishes or springs back
+    if (m_winMode.load()) winEnd();
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
     dispatch_async(m_actQ, ^{ releaseHeld(); });   // a modifier / button / auto-click held by this press
@@ -1758,6 +2202,7 @@ void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
     case ACT_RUN:   runCommand(t); return;
     case ACT_MACRO: runMacro(t); return;
     case ACT_PAUSE: togglePause(); return;
+    case ACT_STOPSCROLL: { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; return; }
     case ACT_AUTOCLICK: m_autoClickLatch.store(!m_autoClickLatch.load()); autoClickUpdate(); return;
     }
     if (actIsModifier(a)) { holdMod(a, true); holdMod(a, false); return; }   // a tap (Double / Triple)
@@ -1933,7 +2378,9 @@ void MacEngine::stopFrames(bool again) {   // frameQ
     if (!again) return;
     // A notch queued between the last frame and the flag going down would otherwise wait.
     bool busy;
-    { std::lock_guard<std::mutex> l(g_mutex); busy = m_axV.rem != 0.0 || m_axH.rem != 0.0 || m_gestAdd != 0.0; }
+    { std::lock_guard<std::mutex> l(g_mutex); busy = m_axV.rem != 0.0 || m_axH.rem != 0.0 || m_gestAdd != 0.0 || m_swAdd != 0.0 || m_swEnd != 0; }
+    busy = busy || m_warpDue.load() || m_winSteps.load() != 0
+        || (m_winMode.load() && (m_winTx.load() != m_winSentX || m_winTy.load() != m_winSentY));
     if (busy || m_autoOn.load()) kick();
 }
 
@@ -2098,7 +2545,7 @@ void MacEngine::timerTick() {   // frameQ
 
 // One frame: step the physics by dt and post what moved. False = nothing is left to do.
 bool MacEngine::frameStep(double dt) {   // frameQ
-    double ev, eh, gadd; bool busy, whole; CGEventFlags fl; int autoSpeed, gkind, ghold;
+    double ev, eh, gadd, swAdd, distMul; bool busy, whole; CGEventFlags fl; int autoSpeed, gkind, ghold, swMotion, swEnd;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         ev = stepAxis(m_axV, dt);
@@ -2109,6 +2556,9 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         if (!busy) m_glideWheel = false;
         autoSpeed = clampIdx(g_cfg.autoSpeed, 3, 1);
         gadd = m_gestAdd; m_gestAdd = 0.0; gkind = m_gestKind; ghold = m_gestHold;
+        swAdd = m_swAdd; m_swAdd = 0.0; swMotion = m_swMotion; swEnd = m_swEnd;
+        if (swEnd) { m_swMotion = 0; m_swEnd = 0; }
+        distMul = deskMulOf(g_cfg);
     }
     const bool autoOn = m_autoOn.load();
     if (autoOn) {   // Autoscroll: speed proportional to how far past the dead zone the hand went
@@ -2149,7 +2599,39 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         if (g.end) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
         gesturing = g.going;
     }
-    return going || gesturing;
+    // Dock swipe: one event a frame carrying all the travel since the last, as a trackpad
+    // sends (one per mouse report swamps the macOS 27 Dock, which then stutters behind).
+    bool swiping = false;
+    if (swMotion || m_sw.live) {
+        const double now = machMs();
+        if (!m_sw.live && swAdd != 0.0) {
+            CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
+            CGGetDisplaysWithPoint(cursorPos(), 1, &d, &n);
+            const CGRect b = CGDisplayBounds(n ? d : CGMainDisplayID());
+            const int spaces = m_spaces.load();
+            m_swLive = swMotion;
+            m_swUnit = swMotion == kSwipeH ? swipeUnit(spaces) : 1.0;
+            m_swPerPx = swipePerPx(swMotion, b.size.width, b.size.height, spaces, distMul);
+            m_sw.begin(now, swAdd * m_swPerPx, m_swUnit);
+            ++m_swGen;   // a late resend of the last swipe's end must not land in this one
+            postDockSwipe(m_swLive, m_sw.prog, kPhaseBegan, 0.0);
+            swiping = true;
+        } else if (m_sw.live && swAdd != 0.0) {
+            m_sw.add(now, swAdd * m_swPerPx);
+            postDockSwipe(m_swLive, m_sw.prog, kPhaseChanged, 0.0);
+            swiping = true;
+        }
+        if (swEnd && m_sw.live) { finishSwipe(swEnd == 2, now); swiping = false; }
+        else if (swEnd) m_sw.reset();
+    }
+    // Precision drag: the detached cursor goes where the slowed hand is, once a frame.
+    bool warped = false;
+    if (m_warpDue.exchange(false) && m_precOn.load()) {
+        CGWarpMouseCursorPosition(CGPointMake(m_warpX.load(), m_warpY.load()));
+        warped = true;
+    }
+    const bool windowing = winFrame();
+    return going || gesturing || swiping || warped || windowing;
 }
 
 // ======================================================================= settings

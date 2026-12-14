@@ -407,6 +407,85 @@ int main() {
         }
     }
 
+    // ---- Dock swipes
+    {
+        const double w = 1512, h = 982;
+        // At the Normal swipe distance one Space of hand travel is one Space of progress.
+        for (int sp : { 1, 2, 3, 8 }) {
+            const double k = swipePerPx(kSwipeH, w, h, sp, 1.0);
+            CHECK(std::fabs(k * (w + kSwipeGapPx) - swipeUnit(sp)) < 1e-9, "a Space's travel is a Space (%d Spaces)", sp);
+            CHECK(std::fabs(swipePerPx(kSwipeH, w, h, sp, 1.6) * 1.6 - k) < 1e-12, "Long needs 1.6x the travel");
+        }
+        CHECK(std::fabs(swipePerPx(kSwipeV, w, h, 4, 1.0) * h * kSwipeOpenFrac - 1.0) < 1e-9, "half the height opens Mission Control");
+        CHECK(swipeUnit(2) == 2.0 && swipeUnit(3) == 1.5 && swipeUnit(1) == 2.0, "Space units");
+
+        // A hand at a steady speed, frames at `hz` carrying what came in: the velocity is the
+        // hand's in units per second, whatever the frame rate.
+        for (double hz : { 60.0, 120.0 }) {
+            SwipeTrack s; const double dt = 1000.0 / hz, perMs = 0.003;   // 3 units / s
+            s.begin(0.0, 0.0, 1.0);
+            double t = 0.0;
+            while (t < 100.0) { t += dt; s.add(t, perMs * dt); }
+            const double v = s.velocity(t + 1.0);
+            CHECK(std::fabs(v - 3.0) < 1e-6, "steady hand at %.0f Hz: %.4f units/s", hz, v);
+            CHECK(swipeCompletes(s.prog, v, 1.0), "a flick a third of the way completes (%.2f)", s.prog);
+            CHECK(s.velocity(t + kSwipeStillMs + 5.0) == 0.0, "stopped before letting go: no velocity");
+        }
+        // Position alone decides a still hand.
+        CHECK(!swipeCompletes(0.45, 0.0, 1.0) && swipeCompletes(0.55, 0.0, 1.0), "still hand: half way decides");
+        CHECK(!swipeCompletes(-0.45, 0.0, 1.0) && swipeCompletes(-0.55, 0.0, 1.0), "the same the other way");
+        CHECK(swipeCompletes(0.8, 0.0, 1.5) && !swipeCompletes(0.7, 0.0, 1.5), "half of a wide Space unit");
+        // A hand heading back springs back, however far it went.
+        CHECK(!swipeCompletes(0.9, -1.0, 1.0), "moving back at release springs back");
+        CHECK(swipeCompletes(0.9, -0.3, 1.0), "a slight drift back still completes");
+        CHECK(!swipeCompletes(0.0, 5.0, 1.0), "no progress, no switch");
+        // The release velocity always points along the progress when it completes (a flipped one
+        // made macOS 27 rebound), and never pushes on when it springs back.
+        CHECK(swipeExitVelocity(0.6, 0.0, true) == kSwipeMinExitV, "completing from rest still leaves");
+        CHECK(swipeExitVelocity(-0.6, 0.0, true) == -kSwipeMinExitV, "completing left leaves left");
+        CHECK(swipeExitVelocity(-0.6, -4.0, true) == -4.0 && swipeExitVelocity(0.6, 4.0, true) == 4.0, "the hand's own speed");
+        CHECK(swipeExitVelocity(0.4, 2.0, false) == 0.0, "springing back: no push the wrong way");
+        CHECK(swipeExitVelocity(0.4, -2.0, false) == -2.0, "springing back with the hand");
+        // One step at most, and coming back undoes it at once.
+        SwipeTrack s; s.begin(0.0, 0.3, 1.0);
+        s.add(10.0, 2.0); CHECK(s.prog == 1.0, "stops at one Space (%.2f)", s.prog);
+        s.add(20.0, -0.25); CHECK(std::fabs(s.prog - 0.75) < 1e-12, "and back at once (%.2f)", s.prog);
+        s.begin(0.0, -3.0, 1.5); CHECK(s.prog == -1.5, "the other way too");
+        for (int i = 0; i < 40; i++) s.add(i * 8.0, 0.01);   // the window keeps the last few
+        CHECK(s.n == SwipeTrack::kN && std::fabs(s.velocity(39 * 8.0) - 1.25) < 1e-9, "a ring of the last frames (%.3f)", s.velocity(39 * 8.0));
+    }
+    // ---- Precision drag
+    {
+        PrecisePointer p; p.nd = 2;
+        p.disp[0] = { 0, 0, 1512, 982 }; p.disp[1] = { 1512, 0, 1920, 1080 };
+        p.begin(100.0, 100.0);
+        for (int i = 0; i < 100; i++) p.move(1.0, 0.0, kPrecisionFactor);
+        CHECK(std::fabs(p.x - (100.0 + 100 * kPrecisionFactor)) < 1e-9, "sub-pixel steps add up (%.3f)", p.x);
+        p.begin(10.0, 10.0); p.move(-100.0, -100.0, kPrecisionFactor);
+        CHECK(p.x == 0.0 && p.y == 0.0, "stops at the display's edge (%.2f, %.2f)", p.x, p.y);
+        p.begin(1500.0, 500.0); p.move(100.0, 0.0, kPrecisionFactor);
+        CHECK(p.x > 1512.0 && p.disp[1].has(p.x, p.y), "crosses onto the next display");
+        p.begin(1500.0, 970.0); p.move(0.0, 100.0, kPrecisionFactor);
+        CHECK(p.y < 982.0 && p.disp[0].has(p.x, p.y), "never below a display (%.2f)", p.y);
+        PrecisePointer q; q.begin(5, 5); q.move(-100, 0, 0.5); CHECK(q.x == -45.0, "no displays known: unclamped");
+    }
+    // ---- Move / Resize window
+    {
+        const PxRect r = { 100, 80, 800, 600 };
+        PxRect m = winDragRect(r, 11, 30, -20);
+        CHECK(m.x == 130 && m.y == 60 && m.w == 800 && m.h == 600, "move: by the travel");
+        PxRect z = winDragRect(r, 12, -2000, 50);
+        CHECK(z.x == 100 && z.y == 80 && z.w == kWinMinW && z.h == 650, "resize: from the top left, not below the minimum");
+        PxRect g = winStepRect(r, 1, 3000, 2000);
+        CHECK(std::fabs(g.x + g.w / 2 - 500) < 1e-9 && std::fabs(g.y + g.h / 2 - 380) < 1e-9 && g.w > 800, "a notch grows it around its centre");
+        PxRect back = winStepRect(g, -1, 3000, 2000);
+        CHECK(std::fabs(back.w - 800) < 1e-9 && std::fabs(back.x - 100) < 1e-9, "and a notch back undoes it");
+        PxRect cap = winStepRect(r, 40, 1512, 982);
+        CHECK(cap.w == 1512 && cap.h == 982, "no bigger than the display");
+        PxRect low = winStepRect(r, -60, 1512, 982);
+        CHECK(low.w == kWinMinW && low.h == kWinMinH, "no smaller than the minimum");
+    }
+
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

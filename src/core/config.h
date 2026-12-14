@@ -6,6 +6,7 @@
 struct Config {
     int enabled      = 1;   // master on/off: off = every hook path passes input through untouched
     int scrollOn     = 1;   // smooth scrolling on/off (Scrolling page); buttons keep working when off
+    int buttonsOn    = 1;   // button actions on/off (Buttons page, menu): off = every button is a stock button
     int smoothness   = 3;   // 0=Off 1=Low 2=Medium 3=High 4=Very High 5=Buttery
     int speed        = 1;   // legacy preset 0..4; migrated into speedPx on load
     int speedPx      = 150; // wheel units per notch (Speed slider, 30..600; a native notch is 120)
@@ -27,6 +28,8 @@ struct Config {
     int ctrlTurbo    = 0;   // legacy: migrated into modCtrl on load, no longer read by the engine
     int modCtrl      = 0;   // Ctrl + wheel  : index into kModActions
     int modAlt       = 0;   // Alt + wheel   : index into kModActions
+    int modCmd       = 0;   // Command + wheel (macOS): index into kModActions; 0 = the app's own
+    int slowPrecise  = 0;   // "Precision": a wheel turned slowly scrolls precisely, no key needed
     int gestures     = 0;   // Shift/Alt/Alt+Shift + click selection gestures
     int shake        = 1;   // shake the mouse to locate: cursor grows big
     int shakeSens    = 1;   // index into kShakeSensNames (how hard you have to shake)
@@ -50,6 +53,8 @@ struct Config {
     int autoClickHz  = 1;   // index into kAutoClickHz   (Auto-click while held)
     int trail        = 1;   // draw the flick path while a Gesture button is held
     int holdPulse    = 1;   // flash a ring around the cursor when a Hold action fires
+    int lockPointer  = 0;   // keep the pointer still during gesture-like Click + Drag actions
+    int trackpadSwipe = 1;  // macOS: Spaces / Mission Control drags move like a trackpad swipe (off = shortcuts)
     int altDrag      = 0;   // Alt + left drag: index into kAltDragNames
     int onlyListed   = 0;   // 1 = smooly only acts in apps on the Apps list ("Use ... settings" rules)
     int stopRev      = 1;   // a notch against a running glide stops it instead of reversing (trackpad touch)
@@ -168,7 +173,7 @@ static const wchar_t* const kButtonActions[] = {
     L"Cycle pointer speed", L"Find the cursor", L"Precision mode on / off", L"Pause smooly",
     L"Run command (hidden)", L"Mute microphone", L"Next audio output", L"Brightness up", L"Brightness down",
     L"Auto-click while held", L"Macro", L"App windows", L"Look up & Quick Look",
-    L"Smart zoom",
+    L"Smart zoom", L"Stop scrolling",
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,
@@ -176,6 +181,7 @@ enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, A
              ACT_MICMUTE = 60, ACT_AUDIOOUT = 61, ACT_BRIGHTUP = 62, ACT_BRIGHTDN = 63,
              ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
              ACT_SMARTZOOM = 68,   // a trackpad's two-finger double tap: zoom to what is under the pointer (macOS)
+             ACT_STOPSCROLL = 69,  // end smooly's glide / drag coast at once, like a finger landing on a trackpad
              ACT_NATIVE_LEFT = 100, ACT_NATIVE_RIGHT = 101 };
 static inline bool actTakesText(int a)  { return a == ACT_TEXT || a == ACT_OPEN || a == ACT_RUN || a == ACT_MACRO; }
 // Capture mode (Buttons page "+" field): flags on EngineEvents::captured codes after the press.
@@ -194,10 +200,16 @@ static inline bool actRepeats(int a) {
 //   7 Brightness · 8 Switch apps (Alt+Tab held until the button is let go) · 9 Undo / redo · 10 per-notch actions (T_SUP / T_SDN)
 //   11 Rotate (a two-finger touch rotation, for apps that take touch gestures)
 //   12 Pinch zoom (a trackpad pinch, eased; macOS)
-static const wchar_t* const kScrollActions[13] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
+//   13 Resize window (wheel up grows the window under the pointer, down shrinks it, around
+//      its centre; macOS)
+static const wchar_t* const kScrollActions[16] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
                                                    L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)",
-                                                   L"Pinch zoom" };
-static const int kNumScrollActions = 13;
+                                                   L"Pinch zoom", L"Resize window", L"Precise scroll",
+                                                   L"Desktop & Launchpad" };
+static const int kNumScrollActions = 16;
+// 14 Precise scroll: the wheel moves a fraction of a notch (the Precise strength), no long tail.
+// 15 Desktop & Launchpad (macOS): wheel up opens Launchpad / Apps, down shows the desktop;
+//    the other way closes what is open, the way a trackpad's thumb-and-three-fingers pinch does.
 // Action while the button is held and the mouse is dragged (Click and Drag).
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
@@ -245,7 +257,11 @@ static const wchar_t* const kModActions[6] = { L"Native (app decides)", L"Turbo:
 static const int kNumModActions = 6;
 // Shift + wheel: 0 off · 1 vertical wheel the app flips (browsers, Office) · 2 send a real horizontal wheel
 static const wchar_t* const kShiftModes[3] = { L"Off", L"Let the app flip it", L"Send horizontal wheel" };
-static const double kPreciseFactor = 0.30;   // wheel distance multiplier for "Precise"
+static const double kPreciseFactor = 0.30;
+// "Precision" (slowPrecise): a notch that comes this long after the previous one is a slow,
+// deliberate turn and scrolls at the Precise strength; quicker notches scroll as usual.
+static const double kSlowNotchMs = 160.0;
+static inline bool slowNotch(int on, int modAct, double intervalMs) { return on && modAct == 0 && intervalMs > kSlowNotchMs; }   // wheel distance multiplier for "Precise"
 
 static const int    kGestureMinPx   = 24;    // min net travel (px) for a flick at the Normal drag zone (scales with it)
 static const double kPrecisionFactor = 0.35; // OS pointer speed multiplier while a Precision button is held
@@ -253,6 +269,17 @@ static const double kPrecisionFactor = 0.35; // OS pointer speed multiplier whil
 // Hold / double-click / drag thresholds are user settings now (kHoldDelayMs etc.).
 static const int kDeskPx     = 180; // horizontal drag per desktop switch
 static const int kNavPx      = 120; // horizontal drag per back/forward navigation
+
+// Does a Click + Drag mode hold the pointer still while it acts? Scroll, Autoscroll and
+// Scroll & Navigate always do: the content (or the speed) follows the hand, and the window
+// being scrolled has to stay under the pointer. Grab, Precision and the window drags never
+// do. Every other mode (Gesture, Shapes, desktops, zoom, volume, rotate...) only reads the
+// hand's travel, so the pointer moves with it unless "lockPointer" is on (trackballs).
+static inline bool dragHoldsPointer(int da, bool lock) {
+    if (da == 1 || da == 8 || da == 18) return true;
+    if (da <= 0 || da == 2 || da == 6 || da == 11 || da == 12) return false;
+    return lock;
+}
 static const int kSwiftMul   = 4;   // Fast (swift) scroll distance multiplier
 
 // Drag-to-scroll (pan/grab) feel — routes through the smooth engine.

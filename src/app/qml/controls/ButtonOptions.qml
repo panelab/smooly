@@ -32,6 +32,17 @@ Popup {
             Choice { key: "debounce"; text: "Ignore double presses:"; caption: "For worn switches that click twice." }
             Divider {}
             Check { key: "invertDrag"; text: "Invert Click and Drag" }
+            Check {
+                key: "lockPointer"
+                text: "Keep the pointer still during Click and Drag"
+                caption: "For gestures, desktops, zoom and volume drags. Recommended for trackballs. Scroll drags always keep it still."
+            }
+            Check {
+                visible: App.isMac
+                key: "trackpadSwipe"
+                text: "Trackpad-style Spaces and Mission Control"
+                caption: "Switch Space and Mission Control drags slide and open with the hand, like a trackpad swipe. Off: they press the keyboard shortcuts."
+            }
             Check { key: "reverseCS"; text: "Reverse Click and Scroll" }
             Choice { key: "autoSpeed"; text: "Autoscroll speed:" }
             Choice { key: "deskDist"; text: "Swipe distance:"; caption: "For Switch desktop and Navigate drags." }
