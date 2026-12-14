@@ -21,6 +21,19 @@
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QDir>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
+#include <cstdio>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QFontDatabase>
 #include <QImage>
@@ -85,6 +98,14 @@ static void applyUiFont() {
     // window is small and mostly still: the software renderer repaints only what changed
     // (2-7 ms a frame), needs no GPU context and holds 30 MB less while open.
     // QT_QUICK_BACKEND or QSG_RHI_BACKEND in the environment still picks the renderer.
+    if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+#elif defined(Q_OS_LINUX)
+    // Linux too: an OpenGL window loads the Mesa driver (and its LLVM) into the process for
+    // good, so smooly sat at 213 MB with the window open and 204 MB after it was unloaded;
+    // drawn on the CPU it is 71 MB open. The window is small and mostly still, and the
+    // software renderer repaints only what changed. QT_QUICK_BACKEND / QSG_RHI_BACKEND
+    // still pick the renderer.
     if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 #endif
@@ -331,10 +352,63 @@ private:
     QAction* ignore_ = nullptr;
     QTimer unload_;
 
+public:
+    // SMOOLY_MEM_TEST=1 (Linux): memory with the window open, after closing it, and after
+    // it is unloaded (the tray-only state smooly spends its life in), printed, then quit.
+    void runMemTest() {
+        // resident = what the OS has in RAM for us; own = memory only this process holds
+        // (Linux private dirty, Windows private bytes, macOS phys_footprint: Activity Monitor).
+        auto mem = [](const char* label) {
+            double resident = 0, own = 0;
+#if defined(Q_OS_LINUX)
+            QFile f(QStringLiteral("/proc/self/smaps_rollup"));
+            if (f.open(QIODevice::ReadOnly))
+                for (const QByteArray& l : f.readAll().split('\n')) {
+                    const auto parts = l.simplified().split(' ');
+                    if (parts.size() < 2) continue;
+                    if (parts[0] == "Rss:") resident = parts[1].toDouble() / 1024;
+                    if (parts[0] == "Private_Dirty:") own = parts[1].toDouble() / 1024;
+                }
+#elif defined(Q_OS_WIN)
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof pmc)) {
+                resident = pmc.WorkingSetSize / 1048576.0; own = pmc.PrivateUsage / 1048576.0;
+            }
+#elif defined(Q_OS_MACOS)
+            task_vm_info_data_t vi{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) {
+                resident = vi.resident_size / 1048576.0; own = vi.phys_footprint / 1048576.0;
+            }
+#endif
+            std::printf("%-22s resident %6.1f MB  own %6.1f MB\n", label, resident, own);
+            std::fflush(stdout);
+        };
+        showWindow();
+        QTimer::singleShot(3000, this, [this, mem] {
+            mem("window open");
+            if (win_) win_->hide();
+            QTimer::singleShot(1000, this, [this, mem] {
+                mem("window hidden");
+                unloadWindow();
+                QTimer::singleShot(2000, this, [mem] { mem("window unloaded"); qApp->quit(); });
+            });
+        });
+    }
+
+private:
     void unloadWindow() {
         if (!qml_ || (win_ && win_->isVisible())) return;
         win_ = nullptr;
         delete qml_; qml_ = nullptr;
+        // The allocator keeps freed memory for reuse; hand the window's back to the system.
+#if defined(Q_OS_LINUX) && defined(__GLIBC__)
+        malloc_trim(0);
+#elif defined(Q_OS_MACOS)
+        malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(Q_OS_WIN)
+        HeapCompact(GetProcessHeap(), 0);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   // Task Manager's "Memory"
+#endif
     }
 
     void buildTray() {
@@ -490,6 +564,7 @@ int main(int argc, char* argv[]) {
     // SMOOLY_SHOT_DIR=<dir>: open every page in turn, save a screenshot of each and print how
     // long the page took to its first frame, then quit. Used for UI review and CI; runs with
     // SMOOLY_HOME pointing at a throwaway config.
+    if (qEnvironmentVariableIsSet("SMOOLY_MEM_TEST")) QTimer::singleShot(300, &app, [&ui] { ui.runMemTest(); });
     const QString shotDir = qEnvironmentVariable("SMOOLY_SHOT_DIR");
     if (!shotDir.isEmpty()) {
         QDir().mkpath(shotDir);

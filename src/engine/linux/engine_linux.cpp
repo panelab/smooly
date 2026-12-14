@@ -9,7 +9,7 @@
 //   action  everything slow: key combos, Hyprland IPC, starting programs, settings writes.
 //   hypr    Hyprland's event socket (which window is in front). Blocking reads.
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
-//   effect  the shake-to-locate zoom (Hyprland only), parked until a shake.
+//   effect  shake to locate: grows the pointer (Hyprland only), parked until a shake.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -23,6 +23,7 @@
 #include "access.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -335,7 +336,7 @@ Capabilities LinuxEngine::caps() const {
     c.pointerSpeed = false;      // libinput / the compositor own pointer speed
     c.pointerCurve = true;       // we own the device: the curve just scales its deltas
     c.cursorThemes = false;      // XCursor themes are the desktop's
-    c.shake = hypr;              // the zoom effect needs Hyprland's IPC
+    c.shake = hypr;              // growing the pointer needs Hyprland's IPC (setcursor)
     c.logitech = false;
     c.touchRotate = false;
     c.windowRules = true;
@@ -622,7 +623,7 @@ void LinuxEngine::refreshSnapshot() {
         for (size_t i = 0; i < names.size(); i++)
             for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
     }
-    fxFactor_ = kShakeSizeMul[clampIdx(c.shakeSize, 3, 1)];
+    fxFactor_ = c.shakeZoom / 100.0;
     std::lock_guard<std::mutex> lk(coreMx_);
     core_.setSettings(std::move(c), std::move(m));
 }
@@ -714,28 +715,70 @@ void LinuxEngine::hyprLoop() {
     }
 }
 
-// Shake to locate on Hyprland: ease cursor:zoom_factor up while shaken, back to 1 after.
+// Shake to locate on Hyprland: the pointer itself grows, like macOS. Hyprland has no
+// cursor scale, but `setcursor <theme> <size>` swaps the cursor size live (measured on
+// Hyprland 0.56: 5-29 ms a call, every reply ok, XCursor themes accepted). So the size
+// eases up and back in a few steps, at most one call per kShakeStepMs so the compositor
+// draws frames in between, and the exact theme and size are put back at the end.
 // Parked on a condition variable the rest of the time.
+static const double kShakeStepMs = 45.0;
+
+// The cursor theme and size Hyprland shows now: smooly's own theme when one is chosen
+// (src/app/cursors_linux.cpp builds it as "smooly-<name>" at 24 px x the Pointer size),
+// else the session's (HYPRCURSOR_* / XCURSOR_*, which Hyprland itself was started with).
+static void currentCursor(std::string* theme, int* size) {
+    std::string t; int pct = 100;
+    { std::lock_guard<std::mutex> lk(g_mutex); t = toUtf8(g_cfg.theme); pct = g_cfg.cursorScale; }
+    if (!t.empty() && t != "System default" && t != "Windows Default") {
+        std::string id = "smooly-";
+        for (unsigned char c : t) id += (std::isalnum(c) || c == '-' || c == '_' || c >= 0x80) ? (char)c : '-';
+        *theme = id;
+        *size = std::clamp((int)std::lround(24.0 * pct / 100.0), 12, 96);
+        return;
+    }
+    auto env = [](const char* a, const char* b) -> std::string {
+        const char* v = std::getenv(a);
+        if (!v || !*v) v = std::getenv(b);
+        return v && *v ? v : "";
+    };
+    *theme = env("HYPRCURSOR_THEME", "XCURSOR_THEME");
+    if (theme->empty()) *theme = "default";
+    const std::string sz = env("HYPRCURSOR_SIZE", "XCURSOR_SIZE");
+    *size = sz.empty() ? 24 : std::clamp(std::atoi(sz.c_str()), 8, 256);
+}
+
 void LinuxEngine::effectLoop() {
-    double scale = 1.0, lastZ = 1.0;
+    double scale = 1.0, lastSendMs = 0.0;
+    int lastPx = 0;                 // size last sent; 0 = the user's own, untouched
+    std::string theme; int base = 24;
     std::unique_lock<std::mutex> lk(fxMx_);
+    auto send = [&](int px) {
+        lk.unlock();
+        hypr::request("setcursor " + theme + " " + std::to_string(px));
+        lk.lock();
+        lastPx = px; lastSendMs = monoMs();
+    };
     while (running_) {
         if (fxUntil_ <= 0 && scale <= 1.0) { fxCv_.wait(lk); continue; }
+        if (lastPx == 0) { lk.unlock(); currentCursor(&theme, &base); lk.lock(); }   // once per shake
         const double now = monoMs(), f = fxFactor_.load(), dt = 1.0 / 60.0;
         const bool big = fxUntil_ > now;
         const double target = big ? f : 1.0;
         scale += (target - scale) * (1.0 - std::exp(-(target > scale ? kShakeGrowRate : kShakeShrinkRate) * dt));
         if (big && scale > f - 0.03) scale = f;
         if (!big && scale < 1.03) { scale = 1.0; fxUntil_ = 0; }
-        double z = 1.0 + (scale - 1.0) * 0.25;   // a gentle magnification for the pointer's growth
-        if (std::fabs(z - lastZ) >= 0.005 || (z == 1.0 && lastZ != 1.0)) {   // step only while it changes
-            lastZ = z;
-            char v[32]; std::snprintf(v, sizeof v, "%.3f", z);
-            lk.unlock(); hypr::keyword("cursor:zoom_factor", v); lk.lock();
+        // Whole steps of a quarter of the base size: few reloads, each one visible.
+        const int quantum = std::max(4, base / 4);
+        int px = scale <= 1.0 ? base : std::max(base, (int)std::lround(base * scale / quantum) * quantum);
+        if (scale >= f) px = (int)std::lround(base * f);
+        const bool settle = scale <= 1.0 && lastPx != 0;          // back to the user's own size, exactly
+        if ((px != lastPx && now - lastSendMs >= kShakeStepMs) || settle) {
+            if (settle) { send(base); lastPx = 0; }
+            else if (px != (lastPx ? lastPx : base)) send(px);
         }
         fxCv_.wait_for(lk, std::chrono::milliseconds(16));
     }
-    if (lastZ != 1.0) { lk.unlock(); hypr::keyword("cursor:zoom_factor", "1"); }
+    if (lastPx != 0) { lk.unlock(); hypr::request("setcursor " + theme + " " + std::to_string(base)); }
 }
 
 // ---- queries --------------------------------------------------------------------------

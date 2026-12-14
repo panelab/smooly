@@ -58,7 +58,11 @@ Page {
         Layout.leftMargin: 24
         spacing: Theme.rowGap
         Choice { key: "shakeSens"; text: "Sensitivity:" }
-        Choice { key: "shakeSize"; text: "Grows to:" }
+        SliderRow {
+            key: "shakeZoom"; text: "Grows to"; from: 150; to: 500; stepSize: 10
+            minText: "1.5×"; maxText: "5×"
+            format: function (v) { return (v / 100).toFixed(1).replace(/\.0$/, "") + "×" }
+        }
     }
 
     Divider { visible: App.caps.cursorThemes }
@@ -89,6 +93,7 @@ Page {
     SliderRow {
         visible: App.caps.cursorThemes
         key: "cursorScale"; text: "Pointer size"; from: 50; to: 400; stepSize: 5
+        minText: "Small"; maxText: "Large"
         format: function (v) { return Math.round(v) === 100 ? "Normal" : (v / 100).toFixed(2).replace(/0$/, "") + "×" }
         caption: "Cursors are drawn from vector art, so every size stays sharp."
     }

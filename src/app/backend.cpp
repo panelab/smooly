@@ -5,6 +5,7 @@
 #include "keys.h"
 #include "store.h"
 #include <QClipboard>
+#include <QCursor>
 #include <QDesktopServices>
 #include <QProcess>
 #include <QFileDialog>
@@ -47,6 +48,7 @@ static const Field kFields[] = {
     { "shakeSize", &Config::shakeSize, 0, 2 },    { "startup", &Config::startup, 0, 1 },
     { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
     { "cursorScale", &Config::cursorScale, kCursorScaleMin, kCursorScaleMax },
+    { "shakeZoom", &Config::shakeZoom, kShakeZoomMin, kShakeZoomMax },
     { "pointerSpeed", &Config::pointerSpeed, 0, 20 }, { "noAccel", &Config::noAccel, 0, 1 },
     { "holdDelay", &Config::holdDelay, 0, 3 },    { "dblSpeed", &Config::dblSpeed, 0, 3 },
     { "dragZone", &Config::dragZone, 0, 3 },      { "invertDrag", &Config::invertDrag, 0, 1 },
@@ -455,18 +457,36 @@ void Backend::addCursorPack() {
 // Linux: the desktop owns the cursor, so the app (not the engine) builds the chosen theme
 // and points the desktop at it, on a worker thread; only when theme or size changed.
 void Backend::applyCursors() {
-#ifdef SMOOLY_LINUX_CURSORS
     QString theme; int pct;
     { std::lock_guard<std::mutex> lk(g_mutex); theme = W(g_cfg.theme); pct = g_cfg.cursorScale; }
     QString key = theme + u'|' + QString::number(pct);
     if (key == cursorsApplied_) return;
     bool first = cursorsApplied_.isEmpty();
     cursorsApplied_ = key;
+#ifndef SMOOLY_LINUX_CURSORS
+    // Windows: the engine swaps the system cursors (settingsChanged, before this save), but
+    // a pointer resting on smooly's own window keeps the cursor it was given until it moves.
+    // A blank frame and back sets it again, now the new one.
+    if (!first && caps_.value(QStringLiteral("cursorThemes")).toBool()) {
+        QTimer::singleShot(150, this, [] {
+            QGuiApplication::setOverrideCursor(QCursor(Qt::BlankCursor));
+            QTimer::singleShot(60, [] { QGuiApplication::restoreOverrideCursor(); });
+        });
+    }
+#else
     if (first && (theme.isEmpty() || theme == smooly::cursors::defaultName())) return;   // nothing of ours to assert
     QThreadPool::globalInstance()->start([this, theme, pct] {
         QString err;
-        if (!smooly::cursors::apply(theme, pct, &err) && !err.isEmpty())
-            QMetaObject::invokeMethod(this, [this, err] { emit notify(err); }, Qt::QueuedConnection);
+        const bool ok = smooly::cursors::apply(theme, pct, &err);
+        QMetaObject::invokeMethod(this, [this, ok, err] {
+            if (!ok) { if (!err.isEmpty()) emit notify(err); return; }
+            // Qt asks the compositor for a cursor *shape* (wp_cursor_shape_v1) and only says
+            // so again when the shape changes, so the pointer resting on smooly's own window
+            // kept the old theme until it left and came back. A blank frame and back makes
+            // Qt send the shape again, which the compositor draws with the new theme.
+            QGuiApplication::setOverrideCursor(QCursor(Qt::BlankCursor));
+            QTimer::singleShot(60, this, [] { QGuiApplication::restoreOverrideCursor(); });
+        }, Qt::QueuedConnection);
     });
 #endif
 }

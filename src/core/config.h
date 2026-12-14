@@ -30,7 +30,8 @@ struct Config {
     int gestures     = 0;   // Shift/Alt/Alt+Shift + click selection gestures
     int shake        = 1;   // shake the mouse to locate: cursor grows big
     int shakeSens    = 1;   // index into kShakeSensNames (how hard you have to shake)
-    int shakeSize    = 1;   // index into kShakeSizeNames (how big the cursor grows)
+    int shakeSize    = 1;   // index into kShakeSizeNames: kept for older smooly reading the file
+    int shakeZoom    = 240; // how big the cursor grows when shaken, in percent (Pointer page slider)
     int startup      = 0;   // launch with Windows
     int autoUpdate   = 1;   // check GitHub for a newer release shortly after launch
     std::wstring theme;     // cursor theme name ("" / "Windows Default" = system default)
@@ -305,6 +306,7 @@ static const int            kShakeSensRev[3]   = { 2, 3, 4 };         // directi
 static const int            kShakeSensPx[3]    = { 4, 6, 10 };        // px of travel that counts as a move
 static const wchar_t* const kShakeSizeNames[3] = { L"Small", L"Normal", L"Large" };
 static const double         kShakeSizeMul[3]   = { 1.8, 2.4, 3.2 };
+static const int            kShakeZoomMin = 150, kShakeZoomMax = 500;   // shakeZoom range
 
 // Acceleration builds with *sustained* fast scrolling rather than reacting to a
 // single notch, so a short quick flick no longer overshoots. A per-axis counter

@@ -14,6 +14,9 @@ ColumnLayout {
     property real to: 100
     property real stepSize: 1
     property var format: function (v) { return Math.round(v) }
+    // Optional words under the two ends of the track ("Normal" ... "Large"), like macOS.
+    property string minText: ""
+    property string maxText: ""
     property alias pressed: slider.pressed
     signal moved(real v)
     Layout.fillWidth: true
@@ -68,6 +71,16 @@ ColumnLayout {
             color: Theme.text2; font.pixelSize: Theme.small
             text: root.format(slider.value)
         }
+    }
+    RowLayout {
+        visible: root.minText !== "" || root.maxText !== ""
+        spacing: 10
+        Layout.topMargin: -2
+        Item { Layout.preferredWidth: 150 }          // under the label column
+        Text { color: Theme.text2; font.pixelSize: Theme.small; text: root.minText; Layout.leftMargin: 2 }
+        Item { Layout.fillWidth: true }
+        Text { color: Theme.text2; font.pixelSize: Theme.small; text: root.maxText; Layout.rightMargin: 2 }
+        Item { Layout.preferredWidth: 72; Layout.leftMargin: 2 }   // under the value column
     }
     Caption { Layout.fillWidth: true; visible: root.caption !== ""; text: root.caption }
 }
