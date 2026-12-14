@@ -59,6 +59,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "touch.h"
 #include "ease.h"
 #include "pixscale.h"
+#include "draglock.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -162,6 +163,7 @@ static void ApplyGrabCursor();     // install a Figma-style grab hand as every c
 static int      g_lastClickBtn = 0; static LONGLONG g_lastClickAt = 0;   // click cycle (hook only)
 static int      g_clickLevel   = 0;                 // click level: 1 single, 2 double, 3 triple (hook only)
 static LONG     g_dragLastX = 0, g_dragLastY = 0; static int g_dragTotal = 0, g_dragAccX = 0;  // drag (hook only)
+static DragLock g_lock;                                // Scroll & Navigate: scroll or swipe (hook only)
 static LONGLONG g_dragLastT = 0; static double g_dragVX = 0, g_dragVY = 0;  // drag velocity for inertia (hook only, units/ms)
 static LONG     g_gestDx = 0, g_gestDy = 0;         // gesture net displacement while a Gesture button is held (hook only)
 static bool     g_gestFired = false;                // flick already fired during this press (hook only)
@@ -1756,8 +1758,21 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_dragTotal += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
                 if (g_dragTotal >= zone || g_pDragged.load()) {
                     bool first = !g_pDragged.exchange(true);
-                    if (da == 1 || da == 2) {      // pan: Scroll (1) frozen-cursor · Grab (2) cursor follows
-                        if (da == 2 && first) { g_grabWant.store(true); wakeFx(); }   // Grab shows the hand cursor
+                    int dm = da;
+                    if (da == 18) {                // Scroll & Navigate: lock the direction first
+                        const bool decided = g_lock.feed(dx, dy);
+                        if (g_lock.mode == DragLock::Scroll) {
+                            dm = 1;
+                            if (decided) { dx = (int)g_lock.bx; dy = (int)g_lock.by; first = true; }   // pay the travel it took to decide
+                        } else {
+                            if (int sw = g_lock.swipeStep(decided ? 0 : dx, kNavPx * deskMul(), inv)) {
+                                g_dragCmd.store(sw > 0 ? 4 : 5); wakeAnim();   // hand right = back, like a trackpad swipe
+                            }
+                            return 1;              // undecided or swiping: the cursor holds still
+                        }
+                    }
+                    if (dm == 1 || dm == 2) {      // pan: Scroll (1) frozen-cursor · Grab (2) cursor follows
+                        if (dm == 2 && first) { g_grabWant.store(true); wakeFx(); }   // Grab shows the hand cursor
                         // Feed the drag through the smooth engine with a SHORT glide so the content
                         // tracks the hand tightly, and track velocity for the release coast.
                         // Pan speed follows the Scrolling page's Speed (150 = 1:1 with the tuning).
@@ -1773,7 +1788,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                           g_glideWheel = false;
                           queueScroll(g_axV, uv, kInertiaCap, kDragGlideMs);
                           queueScroll(g_axH, uh, kInertiaCap, kDragGlideMs); }
-                        if (da == 2) break;        // Grab: let the pointer travel with the hand
+                        if (dm == 2) break;        // Grab: let the pointer travel with the hand
                         return 1;                  // Scroll: freeze the pointer (classic pan)
                     }
                     else if (da == 3) {            // switch desktop
@@ -1819,14 +1834,15 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         g_autoX.store(ox); g_autoY.store(oy);
                         if (first) { g_autoOn.store(true); g_ovlX.store(g_dragLastX); g_ovlY.store(g_dragLastY); overlay(2); wakeAnim(); }
                     }
-                    else if (da == 9 || da == 10) {   // Zoom / Volume: vertical travel in steps, up = more
-                        g_dragAccY -= inv * dy;
-                        const int unit = (da == 9) ? kZoomDragPx : kVolumePx;
+                    else if (da == 9 || da == 10 || da == 17) {   // Zoom / Volume: travel in steps, up (or right) = more
+                        if (da == 17) g_dragAccY += inv * dx;     // Zoom sideways: right = in
+                        else          g_dragAccY -= inv * dy;
+                        const int unit = (da == 10) ? kVolumePx : kZoomDragPx;
                         int n = 0;
                         while (g_dragAccY >= unit)  { g_dragAccY -= unit; n++; }
                         while (g_dragAccY <= -unit) { g_dragAccY += unit; n--; }
                         if (n) {
-                            if (da == 9) { g_zoomDelta.fetch_add(n * WHEEL_DELTA); wakeAnim(); }
+                            if (da != 10) { g_zoomDelta.fetch_add(n * WHEEL_DELTA); wakeAnim(); }
                             else queueSteps(g_volSteps, n);
                         }
                     }
@@ -1918,7 +1934,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         }
         if (managed) {
             g_dragLastX = g_pressX = ms->pt.x; g_dragLastY = g_pressY = ms->pt.y;
-            g_dragTotal = 0; g_dragAccX = 0; g_dragAccY = 0;
+            g_dragTotal = 0; g_dragAccX = 0; g_dragAccY = 0; g_lock.reset();
             g_gestDx = 0; g_gestDy = 0; g_gestFired = false; g_gestArmed = true; g_gestLastT = nowTicks();
             g_trailX = g_trailY = 0;
             g_autoX.store(0); g_autoY.store(0); g_wheelAcc = 0;
@@ -1988,7 +2004,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         }
         // Coast only if the finger was still moving at release; holding still first
         // (stale velocity) should stop dead.
-        if (g_pDragged.load() && (da == 1 || da == 2) && ticksToMs(nowTicks() - g_dragLastT) < 40.0) {
+        if (g_pDragged.load() && (da == 1 || da == 2 || (da == 18 && g_lock.mode == DragLock::Scroll)) && ticksToMs(nowTicks() - g_dragLastT) < 40.0) {
             std::lock_guard<std::mutex> lock(g_mutex);
             launchInertia(g_axV, g_dragVY, kInertiaCap);
             launchInertia(g_axH, g_dragVX, kInertiaCap);

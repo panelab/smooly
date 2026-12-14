@@ -12,8 +12,11 @@
 
 using namespace smooly::lnx;
 
+static double g_t = 0;                      // the test clock, for the event log
 struct FakeHost : Host {
-    long hi = 0, hiH = 0, lo = 0, loH = 0, writes = 0, relX = 0;
+    long hi = 0, hiH = 0, lo = 0, loH = 0, writes = 0, relX = 0, relY = 0;
+    struct Ev { double t; char kind; int v; };   // 'w' zoom/scroll wheel (hi-res), 'c' our Ctrl
+    std::vector<Ev> log;
     std::vector<input_event> keys;        // EV_KEY on the pointer
     std::vector<Cmd> cmds;
     int modState = 0, shakes = 0, captures = 0, lastCapture = 0, seens = 0;
@@ -28,9 +31,14 @@ struct FakeHost : Host {
             if (e.type == EV_REL && e.code == REL_HWHEEL) loH += e.value;
             if (e.type == EV_KEY) keys.push_back(e);
             if (e.type == EV_REL && e.code == REL_X) relX += e.value;
+            if (e.type == EV_REL && e.code == REL_Y) relY += e.value;
+            if (e.type == EV_REL && e.code == REL_WHEEL_HI_RES) log.push_back({ g_t, 'w', e.value });
         }
     }
-    void keyboard(const input_event*, int) override {}
+    void keyboard(const input_event* ev, int n) override {
+        for (int i = 0; i < n; i++)
+            if (ev[i].type == EV_KEY && ev[i].code == KEY_LEFTCTRL) log.push_back({ g_t, 'c', ev[i].value });
+    }
     void run(Cmd&& c) override { cmds.push_back(std::move(c)); }
     int  mods() override { return modState; }
     void shake(double) override { shakes++; }
@@ -190,6 +198,95 @@ static void testGlideLeave() {
         if (far) CHECK(h.hi - before > -150);                  // stopped: well under a notch more
         else     CHECK_EQ(h.hi, -150L * 6);                    // drift: the whole glide lands
         CHECK(!core.busy());
+    }
+}
+
+static std::vector<BtnMap> dragMap(int drag) { BtnMap m; m.button = 4; m.drag = drag; return { m }; }
+
+// Run frames with the event log's clock following along.
+static double framesT(Core& core, double t0, double t1) {
+    const double f = 1000.0 / 120.0;
+    double t = t0;
+    for (; t < t1; t += f) { g_t = t; core.tick(t, f); }
+    return t;
+}
+
+// Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
+// first wheel event and stay down until after the last, or the app scrolls instead.
+static void testZoomCtrl() {
+    for (int da : { 9, 17 }) {                             // Zoom up/down, Zoom left/right
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        double t = 0;
+        g_t = t; core.onReport(button(BTN_SIDE, 1), t);
+        for (int i = 0; i < 40; i++) {                     // 200 counts toward "zoom in"
+            t += 4; g_t = t;
+            core.onReport(da == 9 ? motion(0, -5) : motion(5, 0), t);
+            t = framesT(core, t, t + 4);
+        }
+        g_t = t; core.onReport(button(BTN_SIDE, 0), t);
+        t = framesT(core, t, t + 1000);
+        double down = -1, up = -1, firstW = -1, lastW = -1; long total = 0; int presses = 0;
+        for (auto& e : h.log) {
+            if (e.kind == 'c' && e.v == 1) { presses++; if (down < 0) down = e.t; }
+            if (e.kind == 'c' && e.v == 0) up = e.t;
+            if (e.kind == 'w') { if (firstW < 0) firstW = e.t; lastW = e.t; total += e.v; }
+        }
+        CHECK(down >= 0 && firstW >= down + 8.0 - 1e-9);    // Ctrl first, a moment ahead
+        CHECK(up >= lastW + 120.0 - 1e-9);                  // ...and held past the last step
+        CHECK(total > 0 && total % 120 == 0);              // whole zoom-in notches
+        CHECK_EQ(presses, 1);                              // one Ctrl for the whole drag
+        CHECK(std::abs(h.relY + h.relX) <= 10);           // the pointer held still (past the drag dead zone)
+        CHECK(!core.busy());
+    }
+    {   // Button + Scroll = zoom: the same, on the wheel
+        BtnMap m; m.button = 4; m.scroll = 2;
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { m });
+        g_t = 0; core.onReport(button(BTN_SIDE, 1), 0);
+        g_t = 5; core.onReport(wheel(120), 5);
+        framesT(core, 5, 400);
+        g_t = 400; core.onReport(button(BTN_SIDE, 0), 400);
+        framesT(core, 400, 800);
+        CHECK(!h.log.empty() && h.log.front().kind == 'c' && h.log.back().kind == 'c' && h.log.back().v == 0);
+        long w = 0; for (auto& e : h.log) if (e.kind == 'w') w += e.v;
+        CHECK_EQ(w, 120L);
+    }
+}
+
+// Scroll & Navigate: up / down scrolls (pointer still), a sideways swipe goes back once.
+static void testScrollNavigate() {
+    {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(18));
+        double t = 0;
+        core.onReport(button(BTN_SIDE, 1), t);
+        for (int i = 0; i < 30; i++) { t += 8; core.onReport(motion(1, 6), t); t = frames(core, t, t + 8); }
+        core.onReport(button(BTN_SIDE, 0), t);
+        frames(core, t, t + 3000);
+        CHECK(h.hi != 0);                                  // it scrolled
+        CHECK_EQ(h.acts(4) + h.acts(5), 0);                // and didn't navigate
+        CHECK_EQ(h.relX + h.relY, 0L);                     // pointer held
+    }
+    for (int dir : { 1, -1 }) {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(18));
+        double t = 0;
+        core.onReport(button(BTN_SIDE, 1), t);
+        for (int i = 0; i < 60; i++) { t += 8; core.onReport(motion(dir * 6, i % 3 == 0 ? 1 : 0), t); t = frames(core, t, t + 8); }
+        core.onReport(button(BTN_SIDE, 0), t);
+        frames(core, t, t + 2000);
+        CHECK_EQ(h.acts(dir > 0 ? 4 : 5), 1);              // right = back, left = forward, once
+        CHECK_EQ(h.acts(dir > 0 ? 5 : 4), 0);
+        CHECK_EQ(h.hi + h.hiH, 0L);                        // a swipe never scrolls
+    }
+}
+
+// Linux has no trail overlay: Gesture / Shapes let the pointer keep moving.
+static void testGesturePointerMoves() {
+    for (int da : { 7, 14 }) {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        long sent = 0;
+        for (int i = 0; i < 20; i++) { Report r = motion(5, 0); core.onReport(r, 1 + i); sent += 5; }
+        CHECK_EQ(h.relX, sent);
+        core.onReport(button(BTN_SIDE, 0), 30);
     }
 }
 
@@ -474,6 +571,9 @@ static void benchHotPath() {
 int main() {
     testWheelEmission();
     testGlideLeave();
+    testZoomCtrl();
+    testScrollNavigate();
+    testGesturePointerMoves();
     testButtons();
     testShake();
     testRules();

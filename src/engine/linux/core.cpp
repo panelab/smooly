@@ -157,11 +157,30 @@ void Core::reset() {
     volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
     stopAxis(axV); stopAxis(axH); glideWheel_ = false;
     accV_ = accH_ = 0;
+    zoomQ_ = 0;
+    if (zoomCtrl_) zoomKey(false);
 }
 
 bool Core::busy() const {
     return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoOn_ || autoClickHeld_ || autoClickLatch_
-        || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_;
+        || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_
+        || zoomQ_ || zoomCtrl_;
+}
+
+static const double kZoomLeadMs = 8.0;     // Ctrl down this long before the first zoom wheel event
+static const double kZoomHoldMs = 120.0;   // ...and up this long after the last
+void Core::zoomKey(bool down) {
+    input_event k[2] = {};
+    k[0].type = EV_KEY; k[0].code = KEY_LEFTCTRL; k[0].value = down ? 1 : 0;
+    k[1].type = EV_SYN; k[1].code = SYN_REPORT;
+    h_.keyboard(k, 2);
+    zoomCtrl_ = down;
+}
+bool Core::zoomReady(double now) {
+    if (zoomCtrl_) return now - zoomCtrlAt_ >= kZoomLeadMs;
+    if (h_.mods() & 1) return true;                           // the user holds Ctrl already
+    zoomKey(true); zoomCtrlAt_ = now;
+    return false;
 }
 
 // ---- input --------------------------------------------------------------------------
@@ -267,6 +286,7 @@ bool Core::onPress(int b, double now) {
         return true;
     }
     dragTotal_ = dragAccX_ = dragAccY_ = 0;
+    lock_.reset();
     gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
     trailX_ = trailY_ = 0;
     autoX_ = autoY_ = 0; wheelAcc_ = 0;
@@ -313,7 +333,7 @@ bool Core::onRelease(int b, double now) {
         return true;
     }
     // Coast only if the hand was still moving at release.
-    if (pDragged_ && (da == 1 || da == 2) && now - dragLastT_ < 40.0) {
+    if (pDragged_ && (da == 1 || da == 2 || (da == 18 && lock_.mode == DragLock::Scroll)) && now - dragLastT_ < 40.0) {
         planInertia(axV, dragVY_, kInertiaCap, kInertiaMinVel);
         planInertia(axH, dragVX_, kInertiaCap, kInertiaMinVel);
     }
@@ -382,10 +402,22 @@ void Core::onMotion(int& dx, int& dy, double now) {
         }
         dragTotal_ += iabs(dx) + iabs(dy);
         if (dragTotal_ < zone && !pDragged_) return;          // not a drag yet: the pointer moves
-        const bool first = !pDragged_;
+        bool first = !pDragged_;
         pDragged_ = true;
         kick_ = true;
-        switch (da) {
+        int mode = da;
+        if (da == 18) {                                       // Scroll & Navigate: lock the direction first
+            const bool decided = lock_.feed(dx, dy);
+            if (lock_.mode == DragLock::Scroll) {
+                mode = 1;
+                if (decided) { dx = (int)lock_.bx; dy = (int)lock_.by; first = true; }   // pay the travel it took to decide
+            } else {
+                if (int s = lock_.swipeStep(decided ? 0 : dx, kNavPx * deskMul(), inv)) fire(s > 0 ? 4 : 5, 0, {});   // right = back
+                dx = dy = 0;                                  // undecided or swiping: the pointer holds still
+                return;
+            }
+        }
+        switch (mode) {
         case 1: case 2: {                                     // Scroll (frozen pointer) / Grab (pointer follows)
             const double pu = kDragPanUnits * stepPx() / 150.0;
             double uv = inv * dy * pu, uh = -inv * dx * pu;
@@ -399,7 +431,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             const Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
             queueScroll(axV, uv, kInertiaCap, pan);
             queueScroll(axH, uh, kInertiaCap, pan);
-            if (da == 1) dx = dy = 0;
+            if (mode == 1) dx = dy = 0;                       // Scroll (and Scroll & Navigate) freeze the pointer
             return;
         }
         case 3: {                                             // switch desktop
@@ -434,19 +466,24 @@ void Core::onMotion(int& dx, int& dy, double now) {
             autoOn_ = true;
             break;
         }
-        case 9: case 10: {                                    // Zoom / Volume: vertical travel in steps, up = more
-            dragAccY_ -= inv * dy;
-            const int unit = da == 9 ? kZoomDragPx : kVolumePx;
+        case 9: case 10: case 17: {                           // Zoom / Volume: travel in steps, up (or right) = more
+            if (da == 17) dragAccY_ += inv * dx;              // Zoom sideways: right = in
+            else          dragAccY_ -= inv * dy;
+            const int unit = da == 10 ? kVolumePx : kZoomDragPx;
             int n = 0;
             while (dragAccY_ >= unit)  { dragAccY_ -= unit; n++; }
             while (dragAccY_ <= -unit) { dragAccY_ += unit; n--; }
-            if (n && da == 9) { Cmd c; c.kind = Cmd::Zoom; c.a = n * 120; h_.run(std::move(c)); }
+            if (n && da != 10) { zoomQ_ += n * 120; kick_ = true; }
             else if (n) volQ_ += n;
             break;
         }
         case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
-        case 13: break;             // Rotate needs injected touch, which uinput can't target at a window: nothing
-        default: break;             // Gesture / Shapes: no trail overlay without a compositor surface
+        // Rotate does nothing on Linux (uinput can't inject touch at a window), and Gesture /
+        // Shapes have no trail overlay here (no compositor surface): freezing the pointer for
+        // them only made it look stuck, so it keeps moving. The flick and the shape are read
+        // from the hand's travel either way.
+        case 13: return;
+        default: return;
         }
         dx = dy = 0;                                          // consume the move (freeze the pointer)
         return;
@@ -516,7 +553,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
             glideWheel_ = false;
             queueScroll(axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack, cv);
         } else if (sa == 2) {                                 // zoom: Ctrl + the same wheel
-            Cmd z; z.kind = Cmd::Zoom; z.a = delta; h_.run(std::move(z));
+            zoomQ_ += delta; kick_ = true;
         } else if (sa == 3) {                                 // fast scroll
             int dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir;
             double st = stepPx() * kSwiftMul;
@@ -708,20 +745,22 @@ double Core::tick(double now, double dtMs) {
         emitV -= speed(autoY_) * dtMs;
         emitH += speed(autoX_) * dtMs;
     }
-    bool wrapCtrl = false;
+    if (zoomQ_ && zoomReady(now)) {                           // Zoom drags, Button + Scroll zoom
+        wheelOut(false, zoomQ_);
+        zoomQ_ = 0;
+        zoomCtrlUntil_ = now + kZoomHoldMs;
+    }
     if (emitV != 0.0) {
         accV_ += emitV;
         int w = whole ? (int)(accV_ / 120.0) * 120 : (int)accV_;
-        accV_ -= w;
-        if (w) {
-            // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
-            if (glideZoom_ && !(h_.mods() & 1)) {
-                wrapCtrl = true;
-                input_event k[2] = {}; k[0].type = EV_KEY; k[0].code = KEY_LEFTCTRL; k[0].value = 1; k[1].type = EV_SYN;
-                h_.keyboard(k, 2);
-            }
-            wheelOut(false, w);
+        if (w && glideZoom_) {
+            // Smooth zoom (bound to Alt, the app needs Ctrl to read the wheel as zoom): hold
+            // the glide back until Ctrl has been down a moment.
+            if (zoomReady(now)) zoomCtrlUntil_ = now + kZoomHoldMs;
+            else w = 0;
         }
+        accV_ -= w;
+        if (w) wheelOut(false, w);
     }
     if (emitH != 0.0) {
         accH_ += emitH;
@@ -742,16 +781,14 @@ double Core::tick(double now, double dtMs) {
         accV_ = accH_ = 0.0;
     }
     flush();
-    if (wrapCtrl) {
-        input_event k[2] = {}; k[0].type = EV_KEY; k[0].code = KEY_LEFTCTRL; k[0].value = 0; k[1].type = EV_SYN;
-        h_.keyboard(k, 2);
-    }
+    if (zoomCtrl_ && !zoomQ_ && !(glideZoom_ && scrollBusy) && now >= zoomCtrlUntil_) zoomKey(false);
     if (!scrollBusy && glideWheel_) glideWheel_ = false;
 
     // How long until something needs this thread again.
-    if (scrollBusy || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_)
+    if (scrollBusy || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
         return 0.0;
     double wait = kIdle;
+    if (zoomCtrl_) wait = std::min(wait, zoomCtrlUntil_ - now);
     if (autoClickHeld_ || autoClickLatch_) wait = std::min(wait, autoClickNext_ - now);
     if (pBtn_ && !pHoldFired_ && !pScrolled_ && !pDragged_ && pHoldAct_) wait = std::min(wait, pDownAt_ + pHoldMs_ - now);
     if (holdRepNext_ > 0) wait = std::min(wait, holdRepNext_ - now);

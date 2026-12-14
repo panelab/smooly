@@ -203,10 +203,14 @@ static const int kNumScrollActions = 13;
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
 //   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
 //   16 Pinch zoom (drag up / down = a trackpad pinch; macOS)
-static const wchar_t* const kDragActions[17] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
+//   17 Zoom sideways (drag right = zoom in, left = out: how timelines and maps zoom)
+//   18 Scroll & Navigate (Mac Mouse Fix's: up/down scrolls, a sideways swipe goes back /
+//      forward; the first few pixels decide, see draglock.h)
+static const wchar_t* const kDragActions[19] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
                                                  L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View",
-                                                 L"Pinch zoom (drag up/down)" };
-static const int kNumDragActions = 17;
+                                                 L"Pinch zoom (drag up/down)", L"Zoom (drag left/right)",
+                                                 L"Scroll & Navigate" };
+static const int kNumDragActions = 19;
 // 15 Desktops & Task View: drag sideways to change desktop (the hand pushes it away, as a
 // trackpad swipe does; each kDeskPx of travel is one desktop), up once for Task View /
 // Mission Control, down once for App windows (macOS) or Show desktop.
