@@ -21,6 +21,11 @@
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QDir>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <cstdio>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QFontDatabase>
 #include <QImage>
@@ -85,6 +90,14 @@ static void applyUiFont() {
     // window is small and mostly still: the software renderer repaints only what changed
     // (2-7 ms a frame), needs no GPU context and holds 30 MB less while open.
     // QT_QUICK_BACKEND or QSG_RHI_BACKEND in the environment still picks the renderer.
+    if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+#elif defined(Q_OS_LINUX)
+    // Linux too: an OpenGL window loads the Mesa driver (and its LLVM) into the process for
+    // good, so smooly sat at 213 MB with the window open and 204 MB after it was unloaded;
+    // drawn on the CPU it is 71 MB open. The window is small and mostly still, and the
+    // software renderer repaints only what changed. QT_QUICK_BACKEND / QSG_RHI_BACKEND
+    // still pick the renderer.
     if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 #endif
@@ -331,10 +344,43 @@ private:
     QAction* ignore_ = nullptr;
     QTimer unload_;
 
+public:
+    // SMOOLY_MEM_TEST=1 (Linux): memory with the window open, after closing it, and after
+    // it is unloaded (the tray-only state smooly spends its life in), printed, then quit.
+    void runMemTest() {
+        auto mem = [](const char* label) {
+            QFile f(QStringLiteral("/proc/self/smaps_rollup"));
+            long rss = 0, dirty = 0;
+            if (f.open(QIODevice::ReadOnly))
+                for (const QByteArray& l : f.readAll().split('\n')) {
+                    const auto parts = l.simplified().split(' ');
+                    if (parts.size() < 2) continue;
+                    if (parts[0] == "Rss:") rss = parts[1].toLong();
+                    if (parts[0] == "Private_Dirty:") dirty = parts[1].toLong();
+                }
+            std::printf("%-22s RSS %5.1f MB  private dirty %5.1f MB\n", label, rss / 1024.0, dirty / 1024.0);
+            std::fflush(stdout);
+        };
+        showWindow();
+        QTimer::singleShot(3000, this, [this, mem] {
+            mem("window open");
+            if (win_) win_->hide();
+            QTimer::singleShot(1000, this, [this, mem] {
+                mem("window hidden");
+                unloadWindow();
+                QTimer::singleShot(2000, this, [mem] { mem("window unloaded"); qApp->quit(); });
+            });
+        });
+    }
+
+private:
     void unloadWindow() {
         if (!qml_ || (win_ && win_->isVisible())) return;
         win_ = nullptr;
         delete qml_; qml_ = nullptr;
+#if defined(Q_OS_LINUX) && defined(__GLIBC__)
+        malloc_trim(0);   // glibc keeps freed heap; hand the window's back to the system
+#endif
     }
 
     void buildTray() {
@@ -490,6 +536,7 @@ int main(int argc, char* argv[]) {
     // SMOOLY_SHOT_DIR=<dir>: open every page in turn, save a screenshot of each and print how
     // long the page took to its first frame, then quit. Used for UI review and CI; runs with
     // SMOOLY_HOME pointing at a throwaway config.
+    if (qEnvironmentVariableIsSet("SMOOLY_MEM_TEST")) QTimer::singleShot(300, &app, [&ui] { ui.runMemTest(); });
     const QString shotDir = qEnvironmentVariable("SMOOLY_SHOT_DIR");
     if (!shotDir.isEmpty()) {
         QDir().mkpath(shotDir);

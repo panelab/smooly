@@ -114,6 +114,18 @@ int main() {
     CHECK(g_cfg.tilt == 1);
     CHECK(g_maps.size() == 1 && g_maps[0].act[T_GU] == kGestureToAction[1]);
 
+    // ---- shake size: the old three steps become a percentage, and back for older smooly
+    writeFile(cfgPath(), "[pointer]\nshakeSize=2\n");
+    LoadConfig();
+    CHECK(g_cfg.shakeZoom == 320);                          // "Large" was 3.2x
+    g_cfg.shakeZoom = 450;
+    SaveConfig();
+    LoadConfig();
+    CHECK(g_cfg.shakeZoom == 450 && g_cfg.shakeSize == 2);  // nearest old step written alongside
+    writeFile(cfgPath(), "[pointer]\nshakeZoom=9000\n");
+    LoadConfig();
+    CHECK(g_cfg.shakeZoom == kShakeZoomMax);
+
     // ---- import refuses a stranger's ini
     std::wstring junk = cfgDir() + L"/junk.ini", err;
     writeFile(junk, "[foo]\nbar=1\n");

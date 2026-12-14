@@ -938,7 +938,7 @@ static void CaptureShakeRole(int i) {
     if (!scalable(kThemeRoles[i])) return;
     g_shakeShown[i] = cursorWidth(LoadCursorW(nullptr, MAKEINTRESOURCEW(kThemeRoles[i].ocr)));
     if (g_shakeShown[i] <= 0) g_shakeShown[i] = GetSystemMetrics(SM_CXCURSOR);
-    g_shakeArt[i] = RoleArt(kThemeRoles[i], (int)(g_shakeShown[i] * kShakeSizeMul[2]));
+    g_shakeArt[i] = RoleArt(kThemeRoles[i], (int)(g_shakeShown[i] * g_cfg.shakeZoom / 100.0));
 }
 static void CaptureShakeBase() { CaptureShakeRole(0); g_shakeNext = 1; }
 static void FreeShakeBase() {
@@ -2780,7 +2780,7 @@ static void AnimationLoop() {
         // shake-to-locate: zoom the cursor on a spring (a small overshoot growing, none
         // settling back), with a motion trail behind the arrow while it moves.
         {
-            const double shakeF = kShakeSizeMul[clampIdx(g_cfg.shakeSize, 3, 1)];
+            const double shakeF = g_cfg.shakeZoom / 100.0;
             bool wantBig  = (g_cfg.shake || g_findReq.load()) && (g_bigUntil.load() > cur);
             if (!wantBig) g_findReq.store(false);
             double target = wantBig ? shakeF : 1.0;

@@ -1,5 +1,6 @@
 #include "store.h"
 #include "ini.h"
+#include <cmath>
 #include <cwctype>
 #include <cstdio>
 #include <cstdlib>
@@ -106,7 +107,7 @@ std::wstring profileName(int id) {
 void copyGlobals(Config& dst, const Config& src) {
     dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate;
     dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
-    dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize;
+    dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize; dst.shakeZoom = src.shakeZoom;
     dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
     dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
     dst.exclude = src.exclude; dst.exclMode = src.exclMode; dst.exclProf = src.exclProf;
@@ -272,6 +273,9 @@ void LoadConfig() {
     c.shake      = I(L"scroll", L"shake",      1);
     c.shakeSens  = clampIdx(I(L"pointer", L"shakeSens", 1), 3, 1);
     c.shakeSize  = clampIdx(I(L"pointer", L"shakeSize", 1), 3, 1);
+    c.shakeZoom  = f.has(L"pointer", L"shakeZoom") ? I(L"pointer", L"shakeZoom", 240) : (int)std::lround(kShakeSizeMul[c.shakeSize] * 100);
+    if (c.shakeZoom < kShakeZoomMin) c.shakeZoom = kShakeZoomMin;
+    if (c.shakeZoom > kShakeZoomMax) c.shakeZoom = kShakeZoomMax;
     c.debounce   = clampIdx(I(L"buttons2", L"debounce", 0), 3, 0);
     c.trail      = I(L"buttons2", L"trail", 1);
     c.holdPulse  = I(L"buttons2", L"holdPulse", 1);
@@ -402,7 +406,13 @@ PendingSave BuildSave() {
         f.setInt(L"cursor", L"size", best);
     }
     f.setInt(L"pointer",  L"shakeSens",  g_cfg.shakeSens);
-    f.setInt(L"pointer",  L"shakeSize",  g_cfg.shakeSize);
+    {   // the nearest old step too, for an older smooly
+        int best = 0;
+        for (int i = 1; i < 3; i++)
+            if (std::fabs(kShakeSizeMul[i] * 100 - g_cfg.shakeZoom) < std::fabs(kShakeSizeMul[best] * 100 - g_cfg.shakeZoom)) best = i;
+        f.setInt(L"pointer", L"shakeSize", best);
+    }
+    f.setInt(L"pointer",  L"shakeZoom",  g_cfg.shakeZoom);
     f.setInt(L"buttons2", L"debounce",   g_cfg.debounce);
     f.setInt(L"buttons2", L"trail",      g_cfg.trail);
     f.setInt(L"buttons2", L"holdPulse",  g_cfg.holdPulse);
