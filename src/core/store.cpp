@@ -510,6 +510,19 @@ bool ExportSettings(const std::wstring& file) {
         copyFile(profPath(g_profiles[i].id), base + L"-profile-" + std::to_wstring(g_profiles[i].id) + L".ini");
     return true;
 }
+bool ResetSettings(std::wstring* err) {
+    const std::wstring p = cfgPath();
+    if (fileExists(p)) copyFile(p, p + L".bak");       // one undo step
+    for (auto& pr : g_profiles) if (pr.id > 0) removeFile(profPath(pr.id));
+    // An almost empty file, not none: a missing config.ini would be restored from .bak,
+    // and would count as a first run. Everything missing from it loads as its default.
+    Ini fresh;
+    fresh.setInt(L"scroll", L"startup", g_cfg.startup);
+    if (!fresh.save(p)) { if (err) *err = L"Couldn't write the settings file."; return false; }
+    LoadConfig();
+    return true;
+}
+
 bool ImportSettings(const std::wstring& file, std::wstring* err) {
     Ini in;
     if (!in.load(file)) { if (err) *err = L"Couldn't read the backup file."; return false; }

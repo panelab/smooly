@@ -175,6 +175,7 @@ public:
     Q_INVOKABLE int pinnedProfile() const;
     Q_INVOKABLE QString exportSettings(const QUrl& file);      // "" = ok, else an error
     Q_INVOKABLE QString importSettings(const QUrl& file);
+    Q_INVOKABLE QString resetAllSettings();                     // "" = ok, else an error
     // The system's own save / open panel for a settings backup; an empty URL = cancelled.
     Q_INVOKABLE QUrl pickSettingsFile(bool saving);
     Q_INVOKABLE void openUrl(const QString& url);

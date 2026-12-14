@@ -15,6 +15,16 @@
 static int g_fail = 0, g_n = 0;
 #define CHECK(c) do { g_n++; if (!(c)) { g_fail++; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+static bool fileExists(const std::wstring& p) {
+#ifdef _WIN32
+    FILE* f = _wfopen(p.c_str(), L"rb");
+#else
+    FILE* f = std::fopen(toUtf8(p).c_str(), "rb");
+#endif
+    if (f) std::fclose(f);
+    return f != nullptr;
+}
+
 static void writeFile(const std::wstring& p, const std::string& s) {
 #ifdef _WIN32
     FILE* f = _wfopen(p.c_str(), L"wb");
@@ -130,6 +140,28 @@ int main() {
     std::wstring junk = cfgDir() + L"/junk.ini", err;
     writeFile(junk, "[foo]\nbar=1\n");
     CHECK(!ImportSettings(junk, &err) && !err.empty());
+
+    // ---- reset all: defaults everywhere, profiles gone, login item kept, old file as .bak
+    {
+        LoadConfig();
+        g_cfg.smoothness = 5; g_cfg.shakeZoom = 450; g_cfg.theme = L"Mint"; g_cfg.startup = 1;
+        g_cfg.exclude = { L"*figma*" }; g_cfg.exclMode = { 1 }; g_cfg.exclProf = { 0 };
+        g_maps.clear();
+        CHECK(CreateProfile(L"Games") >= 0);
+        SaveConfig();
+        int profId = g_profiles.size() > 1 ? g_profiles[1].id : 0;
+        CHECK(profId > 0 && fileExists(profPath(profId)));
+        std::wstring e2;
+        CHECK(ResetSettings(&e2));
+        Config def;
+        std::vector<BtnMap> defMaps; DefaultMaps(defMaps);
+        CHECK(g_cfg.smoothness == def.smoothness && g_cfg.shakeZoom == 240 && g_cfg.theme.empty());
+        CHECK(g_cfg.exclude.empty() && g_profiles.size() == 1);
+        CHECK(g_maps.size() == defMaps.size());
+        CHECK(g_cfg.startup == 1);
+        CHECK(!fileExists(profPath(profId)));
+        CHECK(fileExists(cfgPath() + L".bak") && !g_firstRun);
+    }
 
     // ---- wildcard rules
     CHECK(wildMatch(L"*figma*", L"Untitled - Figma Desktop"));

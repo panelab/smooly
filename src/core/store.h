@@ -73,6 +73,11 @@ void FlagSet(const wchar_t* sec, const std::wstring& key);
 // <name>-profile-<id>.ini. Import refuses a file that isn't a smooly config.
 bool ExportSettings(const std::wstring& file);
 bool ImportSettings(const std::wstring& file, std::wstring* err);
+// Every setting back to how a fresh install starts: scrolling, buttons, pointer, cursor
+// theme, the Apps list and all profiles. Kept: whether smooly starts at login (the OS's
+// own login item, not a setting). The previous config.ini stays as config.ini.bak.
+// Caller holds g_mutex.
+bool ResetSettings(std::wstring* err);
 
 // Which profile should be live: a tray pin, else the settings window's own choice while
 // it is in front, else the app in front's rule, else the mouse in use, else Main.

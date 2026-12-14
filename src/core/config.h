@@ -277,7 +277,7 @@ static const double         kSizeFolderMul[4] = { 1.0, 1.0, 1.2, 1.4 };   // art
 // Shake-to-locate: detect rapid back-and-forth wiggling and grow the cursor.
 // How much bigger the cursor grows is kShakeSizeMul (Pointer page).
 static const int    kShakeWindowMs     = 600;   // reversals must land within this window
-static const int    kShakeHoldMs       = 900;   // stay big this long after the last wiggle
+static const int    kShakeHoldMs       = 700;   // stay big this long after the last wiggle
 static const double kShakeGrowRate     = 22.0;  // ease-in speed of the zoom (per second)
 static const double kShakeShrinkRate   = 15.0;  // ease-out speed back to normal (per second)
 // Windows draws the zoom with a spring: it grows with a small overshoot and settles back
