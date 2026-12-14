@@ -455,9 +455,9 @@ void Core::onMotion(int& dx, int& dy, double now) {
     if (s_.shake && shake_.feed(dx, now, kShakeSensPx[clampIdx(s_.shakeSens, 3, 1)],
                                 kShakeSensRev[clampIdx(s_.shakeSens, 3, 1)], kShakeWindowMs))
         h_.shake(kShakeHoldMs);
-    if (s_.stopMove) {                                        // "Moving the mouse stops the glide"
+    if (glideWheel_) {                                        // moved away (or "Moving the mouse stops the glide")
         moveSinceNotch_ += iabs(dx) + iabs(dy);
-        if (moveSinceNotch_ > 24.0) { moveSinceNotch_ = -1e12; stopGlide(); }
+        if (moveSinceNotch_ > (s_.stopMove ? kGlideNudgePx : kGlideLeaveCounts)) { moveSinceNotch_ = -1e12; stopGlide(); }
     }
     if (s_.curve) {                                           // custom acceleration curve
         double dt = curveLastT_ >= 0 ? now - curveLastT_ : 8.0;

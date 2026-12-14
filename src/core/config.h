@@ -286,6 +286,15 @@ static const double kShakeSpringK      = 380.0;
 static const double kShakeGrowDamping  = 0.6;
 static const double kShakeShrinkDamping = 1.0;
 
+// A glide stops once the pointer travels this far from where the last notch was spun:
+// you've gone to another window or part of the screen, and the rest of the momentum
+// would scroll whatever is under the pointer now (always on; "Stop a glide when the
+// mouse moves" stops it after kGlideNudgePx instead). Linux reads raw device counts,
+// before the desktop's pointer acceleration, so it has its own figure.
+static const double kGlideLeavePx     = 90.0;
+static const double kGlideLeaveCounts = 180.0;
+static const double kGlideNudgePx     = 24.0;
+
 // Scroll physics (curves, drag constants) live in physics.h.
 
 // Base scroll distance per physical notch (a native notch is 120 units).

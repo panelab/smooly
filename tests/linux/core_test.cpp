@@ -175,6 +175,24 @@ static std::vector<BtnMap> backMap(int click, int dbl, int hold) {
     return { m };
 }
 
+// Moving away mid-glide stops it, so the rest doesn't scroll whatever is under the pointer
+// now; a hand resting on the mouse (a few counts of drift) doesn't.
+static void testGlideLeave() {
+    for (int far : { 0, 1 }) {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.smoothness = 5;
+        core.setSettings(c, {});
+        for (int i = 0; i < 6; i++) core.onReport(wheel(-120), i * 20.0);   // a quick spin: a long glide
+        double t = frames(core, 100, 160);
+        const long before = h.hi;
+        for (int i = 0; i < 20; i++) core.onReport(motion(far ? 12 : 1, 0), t + i);   // 240 counts, or 20
+        frames(core, t + 20, t + 4000);
+        if (far) CHECK(h.hi - before > -150);                  // stopped: well under a notch more
+        else     CHECK_EQ(h.hi, -150L * 6);                    // drift: the whole glide lands
+        CHECK(!core.busy());
+    }
+}
+
 static void testButtons() {
     {   // Click with a double mapped: deferred until the double-click window closes.
         FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
@@ -455,6 +473,7 @@ static void benchHotPath() {
 
 int main() {
     testWheelEmission();
+    testGlideLeave();
     testButtons();
     testShake();
     testRules();

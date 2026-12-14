@@ -10,6 +10,7 @@ struct ScrollAxis {
     double vel    = 0.0;   // current payout velocity (units/ms, signed, matches rem)
     double cruise = 0.0;   // distance (magnitude) still to pay before drag takes over
     double a = 0.0, b = 1.0, vs = 0.0;   // this axis's active drag parameters
+    double vt = 0.0, acc = 0.0;          // ramping up to speed vt at acc units/ms^2 (acc 0: no ramp)
 };
 
 // The shape of a glide: how long a notch cruises and the drag curve v' = -a·v^b that
@@ -82,6 +83,15 @@ inline double dragSpeedForDistance(double d, double a, double b, double vs) {
     return std::pow(std::pow(vs, e) + a * e * d, 1.0 / e);
 }
 
+// A notch that lands mid-glide speeds the glide up over this long instead of at once.
+// Jumping straight to the new speed made a steady spin pulse: every notch kicked the
+// speed up and the drag pulled it down again before the next one, a sawtooth the eye
+// reads as stutter. Ramping keeps speed continuous (no velocity step, finite
+// acceleration), the property Chromium's impulse scroll curves and UIKit's retargeted
+// animations keep when a new target arrives. A glide starting from rest still jumps
+// to speed on the first frame: that's what makes a notch feel instant.
+static const double kRampMs = 36.0;
+
 // Add scroll distance to an axis and (re)plan its hybrid curve. The cruise speed never
 // drops below what the axis is already doing, so a burst of notches reads as one
 // continuously accelerating motion instead of restarting; and the cruise/drag split is
@@ -94,7 +104,9 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
     ax.a = c.a; ax.b = c.b; ax.vs = c.vs;
 
     double D = std::fabs(ax.rem);
+    ax.acc = 0.0; ax.vt = 0.0;
     if (D <= 0.0) { ax.vel = 0; ax.cruise = 0; return; }
+    const double sg = ax.rem > 0 ? 1.0 : -1.0;
 
     double v = D / c.baseMs, cur = std::fabs(ax.vel);
     if (v < cur) v = cur;                       // never decelerate on a fresh notch
@@ -103,10 +115,26 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
     if (dd >= D) {                              // the tail alone would overshoot: enter slower
         v = dragSpeedForDistance(D, ax.a, ax.b, ax.vs);
         ax.cruise = 0.0;
+        // Mid-glide with plain friction: ramp up to the entry speed v that makes
+        // ramp + tail land exactly on D. With b = 1 the tail covers (v - vs) / a, so
+        // (cur + v) / 2 * T + (v - vs) / a = D is linear in v.
+        if (cur > 0.0 && std::fabs(ax.b - 1.0) < 1e-9 && ax.a > 0.0) {
+            const double T = kRampMs;
+            const double vr = (D + ax.vs / ax.a - cur * T / 2.0) / (1.0 / ax.a + T / 2.0);
+            if (vr > cur * 1.02) { ax.vt = vr; ax.acc = (vr - cur) / T; ax.vel = sg * cur; return; }
+        }
     } else {
         ax.cruise = D - dd;                     // cruise pays the rest, then drag decelerates
+        if (cur > 0.0 && v > cur * 1.02) {      // mid-glide: ramp up, and cruise for what the ramp didn't pay
+            const double ramp = (cur + v) / 2.0 * kRampMs;
+            if (ramp <= ax.cruise) {
+                ax.cruise -= ramp;
+                ax.vt = v; ax.acc = (v - cur) / kRampMs; ax.vel = sg * cur;
+                return;
+            }
+        }
     }
-    ax.vel = (ax.rem > 0) ? v : -v;
+    ax.vel = sg * v;
 }
 
 // Release momentum: hand the release velocity straight to a drag curve and let the
@@ -114,7 +142,7 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
 inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
     if (vel > -minVel && vel < minVel) return false;
     ax.a = kInertiaA; ax.b = 1.0; ax.vs = kInertiaVs;
-    ax.cruise = 0.0;
+    ax.cruise = 0.0; ax.acc = 0.0;
     double d = dragDistance(std::fabs(vel), ax.a, ax.b, ax.vs);
     if (d > cap) d = cap;
     ax.rem = (vel > 0) ? d : -d;
@@ -127,9 +155,20 @@ inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
 // Integrating per frame (rather than evaluating a closed-form d(t)) is what lets a
 // new notch re-plan mid-glide without reconstructing a start-of-animation pose.
 inline double stepAxis(ScrollAxis& ax, double dtMs) {
-    if (ax.rem == 0.0) { ax.vel = 0.0; ax.cruise = 0.0; return 0.0; }
+    if (ax.rem == 0.0) { ax.vel = 0.0; ax.cruise = 0.0; ax.acc = 0.0; return 0.0; }
     const double sgn = ax.rem > 0.0 ? 1.0 : -1.0;
     double v = std::fabs(ax.vel), left = dtMs, move = 0.0;
+
+    if (ax.acc > 0.0) {                        // ramping up to vt at constant acceleration
+        const double tr = (ax.vt - v) / ax.acc;
+        if (tr <= 0.0) { v = ax.vt; ax.acc = 0.0; }
+        else {
+            const double t = left < tr ? left : tr;
+            move += v * t + 0.5 * ax.acc * t * t;
+            v += ax.acc * t; left -= t;
+            if (t >= tr) { v = ax.vt; ax.acc = 0.0; }
+        }
+    }
 
     if (ax.cruise > 0.0 && v > 0.0) {          // base curve: constant speed
         double seg = v * left;
@@ -159,7 +198,7 @@ inline double stepAxis(ScrollAxis& ax, double dtMs) {
     return sgn * move;
 }
 
-inline void stopAxis(ScrollAxis& ax) { ax.rem = ax.vel = ax.cruise = 0.0; }
+inline void stopAxis(ScrollAxis& ax) { ax.rem = ax.vel = ax.cruise = ax.acc = 0.0; }
 
 static const double kAccelFastRate = 8.0;   // notches/s where fast-spin acceleration starts
 static const double kAccelFastMax  = 2.5;   // its ceiling, times the Acceleration setting

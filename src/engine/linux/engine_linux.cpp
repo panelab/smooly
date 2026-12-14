@@ -9,7 +9,7 @@
 //   action  everything slow: key combos, Hyprland IPC, starting programs, settings writes.
 //   hypr    Hyprland's event socket (which window is in front). Blocking reads.
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
-//   effect  shake to locate: grows the pointer (Hyprland only), parked until a shake.
+//   effect  shake to locate: grows the pointer along a bezier curve (Hyprland only), parked until a shake.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -21,6 +21,9 @@
 #include "rules.h"
 #include "x11focus.h"
 #include "access.h"
+#include "ease.h"
+#include "shakecursor.h"
+#include "rt.h"
 
 #include <algorithm>
 #include <cctype>
@@ -29,6 +32,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -463,6 +467,8 @@ void LinuxEngine::removeDevice(Dev* d) {
 }
 
 void LinuxEngine::inputLoop() {
+    const std::string how = rt::raiseSelf(11, "input");          // the pointer never waits on a busy CPU
+    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: input thread: %s\n", how.c_str());
     epoll_event evs[16];
     for (;;) {
         int n = epoll_wait(epfd_, evs, 16, -1);
@@ -529,6 +535,8 @@ bool LinuxEngine::readDevice(Dev* d) {
 
 // ---- frame thread ---------------------------------------------------------------------
 void LinuxEngine::frameLoop() {
+    const std::string how = rt::raiseSelf(10, "scroll frame");   // frames on time with every core busy
+    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
     bool wasParked = true;
     double prev = monoMs(), nextDue = 0;
     while (running_) {
@@ -716,16 +724,31 @@ void LinuxEngine::hyprLoop() {
 }
 
 // Shake to locate on Hyprland: the pointer itself grows, like macOS. Hyprland has no
-// cursor scale, but `setcursor <theme> <size>` swaps the cursor size live (measured on
-// Hyprland 0.56: 5-29 ms a call, every reply ok, XCursor themes accepted). So the size
-// eases up and back in a few steps, at most one call per kShakeStepMs so the compositor
-// draws frames in between, and the exact theme and size are put back at the end.
+// cursor scale; `setcursor <theme> <size>` is the only way to change the size, and it
+// reloads the whole theme each call (5-29 ms of compositor time on Hyprland 0.56 with a
+// full theme). So the zoom runs through "smooly-shake" (shakecursor.h): only the arrow,
+// at every size on the way, which loads in a fraction of that. Then it can step every
+// frame along the same bezier curve Windows uses. The user's exact theme and size are put
+// back at the end. When the theme's arrow can't be read (a hyprcursor-only theme), it
+// falls back to stepping the real theme a few times, at most one call per kShakeStepMs.
 // Parked on a condition variable the rest of the time.
 static const double kShakeStepMs = 45.0;
+static const char* const kShakeTheme = "smooly-shake";
 
-// The cursor theme and size Hyprland shows now: smooly's own theme when one is chosen
-// (src/app/cursors_linux.cpp builds it as "smooly-<name>" at 24 px x the Pointer size),
-// else the session's (HYPRCURSOR_* / XCURSOR_*, which Hyprland itself was started with).
+// Hyprland asks the theme for size x ceil(monitor scale): the scales in use, from 1 up.
+static std::vector<int> monitorScales() {
+    std::vector<int> out{ 1 };
+    std::string r;
+    if (!hypr::request("j/monitors", &r)) return out;
+    for (size_t at = 0; (at = r.find("\"scale\":", at)) != std::string::npos; ) {
+        at += 8;
+        const double v = std::atof(r.c_str() + at);
+        const int s = std::clamp((int)std::ceil(v - 1e-6), 1, 4);
+        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    }
+    return out;
+}
+
 static void currentCursor(std::string* theme, int* size) {
     std::string t; int pct = 100;
     { std::lock_guard<std::mutex> lk(g_mutex); t = toUtf8(g_cfg.theme); pct = g_cfg.cursorScale; }
@@ -748,33 +771,59 @@ static void currentCursor(std::string* theme, int* size) {
 }
 
 void LinuxEngine::effectLoop() {
-    double scale = 1.0, lastSendMs = 0.0;
+    EasedValue zoom; zoom.reset(1.0);
+    double lastSendMs = 0.0;
     int lastPx = 0;                 // size last sent; 0 = the user's own, untouched
-    std::string theme; int base = 24;
+    std::string theme, anim; int base = 24;
+    std::vector<int> sizes;         // what smooly-shake holds; empty = stepping the real theme
+    std::string builtFor;           // arrow file + base + factor the shake theme was built for
     std::unique_lock<std::mutex> lk(fxMx_);
-    auto send = [&](int px) {
+    auto send = [&](const std::string& t, int px) {
         lk.unlock();
-        hypr::request("setcursor " + theme + " " + std::to_string(px));
+        hypr::request("setcursor " + t + " " + std::to_string(px));
         lk.lock();
-        lastPx = px; lastSendMs = monoMs();
+        lastSendMs = monoMs();
     };
     while (running_) {
-        if (fxUntil_ <= 0 && scale <= 1.0) { fxCv_.wait(lk); continue; }
-        if (lastPx == 0) { lk.unlock(); currentCursor(&theme, &base); lk.lock(); }   // once per shake
-        const double now = monoMs(), f = fxFactor_.load(), dt = 1.0 / 60.0;
+        if (fxUntil_ <= 0 && lastPx == 0) { fxCv_.wait(lk); continue; }
+        const double f = std::max(1.0, fxFactor_.load());
+        if (lastPx == 0) {                                   // a new shake: what's on screen, once
+            lk.unlock();
+            currentCursor(&theme, &base);
+            const std::string arrow = shakecursor::findArrow(theme);
+            const std::string key = arrow + "|" + std::to_string(base) + "|" + std::to_string(f);
+            if (arrow.empty()) sizes.clear();
+            else if (key != builtFor || sizes.empty()) {
+                const auto want = shakecursor::sizesFor(base, f, monitorScales());
+                sizes = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, want) ? want : std::vector<int>{};
+                builtFor = sizes.empty() ? std::string() : key;
+            }
+            anim = sizes.empty() ? theme : kShakeTheme;
+            lk.lock();
+            zoom.reset(1.0);
+            lastPx = base;
+        }
+        const double now = monoMs();
         const bool big = fxUntil_ > now;
-        const double target = big ? f : 1.0;
-        scale += (target - scale) * (1.0 - std::exp(-(target > scale ? kShakeGrowRate : kShakeShrinkRate) * dt));
-        if (big && scale > f - 0.03) scale = f;
-        if (!big && scale < 1.03) { scale = 1.0; fxUntil_ = 0; }
-        // Whole steps of a quarter of the base size: few reloads, each one visible.
-        const int quantum = std::max(4, base / 4);
-        int px = scale <= 1.0 ? base : std::max(base, (int)std::lround(base * scale / quantum) * quantum);
-        if (scale >= f) px = (int)std::lround(base * f);
-        const bool settle = scale <= 1.0 && lastPx != 0;          // back to the user's own size, exactly
-        if ((px != lastPx && now - lastSendMs >= kShakeStepMs) || settle) {
-            if (settle) { send(base); lastPx = 0; }
-            else if (px != (lastPx ? lastPx : base)) send(px);
+        if (big) zoom.retarget(f, now, kShakeGrowMs, kShakeGrowCurve, f - 1.0);
+        else     zoom.retarget(1.0, now, kShakeShrinkMs, kShakeShrinkCurve, f - 1.0);
+        const double scale = zoom.at(now);
+
+        if (!big && zoom.done(now)) {                        // back to the user's own, exactly
+            fxUntil_ = 0;
+            if (lastPx != base || anim != theme) send(theme, base);
+            lastPx = 0;
+            continue;
+        }
+        const int want = (int)std::lround(base * scale);
+        if (!sizes.empty()) {
+            if (want != lastPx) { send(anim, want); lastPx = want; }   // every frame it changes
+        } else {
+            // A full theme: whole steps of a quarter of the base size, spaced out.
+            const int quantum = std::max(4, base / 4);
+            int px = std::max(base, (int)std::lround((double)want / quantum) * quantum);
+            if (zoom.done(now)) px = want;
+            if (px != lastPx && now - lastSendMs >= kShakeStepMs) { send(anim, px); lastPx = px; }
         }
         fxCv_.wait_for(lk, std::chrono::milliseconds(16));
     }

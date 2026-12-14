@@ -4,6 +4,8 @@
 // with the same integer emission (sub-unit remainders carried) the app uses, and prints
 // the message-rate table quoted in the README.
 #include "../src/core/physics.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -51,6 +53,27 @@ int main() {
             }
         }
         std::printf("  %-10s %8d %8d %8d   %.0f ms\n", names[s], msgs[0], msgs[1], msgs[2], ms120);
+    }
+
+    {   // a steady spin (10 notches/s for 1 s, smoothness High, 120 Hz): every unit lands,
+        // and the speed changes smoothly frame to frame instead of jumping at each notch
+        ScrollAxis ax; double acc = 0, prevMove = -1, maxJump = 0; int total = 0;
+        const double dt = 1000.0 / 120;
+        int frame = 0;
+        for (int n = 0; n < 10; n++) {
+            planScroll(ax, 150.0, 150.0 * 9, curveFor(3));
+            for (double t = 0; t + 1e-9 < 100.0; t += dt, frame++) {
+                double m = stepAxis(ax, dt);
+                if (frame > 24 && prevMove >= 0) maxJump = std::max(maxJump, std::fabs(m - prevMove));   // past the start
+                prevMove = m;
+                acc += m; int w = (int)acc; acc -= w; total += w;
+            }
+        }
+        Run tail = play(ax, 120);
+        total += tail.total;
+        std::printf("steady spin: largest frame-to-frame change in distance %.2f units\n", maxJump);
+        CHECK(std::abs(total - 1500) <= 1, "spin: total %d, want 1500", total);
+        CHECK(maxJump < 2.5, "spin: speed jumps %.2f units between frames", maxJump);
     }
 
     {   // a burst of five notches 40 ms apart lands on the sum
