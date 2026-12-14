@@ -1,0 +1,9 @@
+// Cloudflare Pages: static files from the prerender plus a _worker.js for /download/*.
+// Deploy with `pnpm run deploy` (nuxt build, then wrangler pages deploy).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "smooly",
+  "pages_build_output_dir": "dist",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"]
+}

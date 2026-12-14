@@ -1,0 +1,18 @@
+{
+  "name": "smooly-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "preview": "nuxt build && wrangler pages dev",
+    "deploy": "nuxt build && wrangler pages deploy"
+  },
+  "dependencies": {
+    "nuxt": "4.7.1",
+    "vue": "3.5.46"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

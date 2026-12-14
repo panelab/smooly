@@ -1,0 +1,51 @@
+<script setup lang="ts">
+// Sticky header: transparent over the hero, a hairline and blurred black once the page
+// scrolls. A sentinel + IntersectionObserver flips it, so no scroll listener runs.
+const scrolled = ref(false)
+let io: IntersectionObserver | null = null
+onMounted(() => {
+  const s = document.getElementById('top-sentinel')
+  if (!s) return
+  io = new IntersectionObserver(([e]) => { scrolled.value = !e?.isIntersecting })
+  io.observe(s)
+})
+onBeforeUnmount(() => io?.disconnect())
+</script>
+
+<template>
+  <header class="header" :class="{ scrolled }">
+    <div class="wrap row">
+      <a href="#top" class="brand" aria-label="smooly, back to top">
+        <img src="/favicon.svg" alt="" width="24" height="24">
+        <span>smooly</span>
+      </a>
+      <nav aria-label="Sections" class="nav">
+        <a href="#features">Features</a>
+        <a href="#gestures">Gestures</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <a class="btn btn-quiet gh" href="https://github.com/panelab/smooly" rel="noopener">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+</template>
+
+<style scoped>
+.header {
+  position: sticky; inset-block-start: 0; z-index: 50; height: var(--header-h);
+  border-block-end: 1px solid transparent;
+  transition-property: background-color, border-color; transition-duration: 250ms; transition-timing-function: ease-out;
+}
+.header.scrolled { background: oklch(0 0 0 / 0.72); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); border-color: var(--line); }
+.row { height: 100%; display: flex; align-items: center; gap: 24px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -0.02em; font-size: 17px; }
+.brand img { border-radius: 6px; }
+.nav { display: flex; gap: 4px; margin-inline-start: auto; }
+.nav a { padding: 8px 12px; border-radius: 999px; color: var(--text-2); font-size: 14px; transition: color 150ms ease-out, background-color 150ms ease-out; }
+.gh { min-height: 36px; padding-inline: 14px; font-size: 14px; }
+@media (hover: hover) { .nav a:hover { color: var(--text); background: var(--bg-2); } }
+@media (max-width: 720px) { .nav { display: none; } .gh { margin-inline-start: auto; } }
+</style>
