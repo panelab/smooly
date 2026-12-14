@@ -61,10 +61,8 @@ Page {
     Divider {}
 
     SectionTitle { text: "Keyboard modifiers" }
-    Caption { Layout.fillWidth: true; text: "What the wheel does while a key is held. Native keeps the app's own meaning (Ctrl + wheel zooms in most apps)." }
-    Choice { key: "modCtrl"; text: App.isMac ? "⌃ Control + wheel:" : "Ctrl + wheel:"; minWidth: 190 }
-    Choice { key: "modAlt"; text: App.isMac ? "⌥ Option + wheel:" : "Alt + wheel:"; minWidth: 190 }
-    Choice { key: "modCmd"; text: "⌘ Command + wheel:"; minWidth: 190; visible: App.isMac }
+    Caption { Layout.fillWidth: true; text: "Hold a key while turning the wheel. Click a box, then press the key that should do it. A key with nothing here keeps the app's own meaning (" + (App.isMac ? "⌘" : "Ctrl") + " + wheel zooms in many apps)." }
+    ModifierKeys {}
     SliderRow {
         key: "turbo"; text: "Turbo strength"; from: 15; to: 80
         visible: S.modCtrl === 1 || S.modAlt === 1 || S.modCmd === 1
@@ -95,7 +93,7 @@ Page {
         visible: App.caps.trackpadMods
         key: "tpMods"
         text: "Use the keyboard modifiers on the trackpad too"
-        caption: "Turbo, Precise, Scroll sideways and Smooth zoom work with two-finger scrolling as they do with the wheel."
+        caption: "The keyboard modifiers above work with two-finger scrolling as they do with the wheel."
     }
     Caption {
         Layout.fillWidth: true
