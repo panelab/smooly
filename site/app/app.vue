@@ -5,7 +5,6 @@
     <SiteHeader />
     <main id="main"><NuxtPage /></main>
     <SiteFooter />
-    <div class="grain" aria-hidden="true" />
   </div>
 </template>
 

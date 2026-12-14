@@ -13,10 +13,10 @@ export default defineNuxtConfig({
   compatibilityDate: '2026-11-01',
   devtools: { enabled: false },
   css: [
-    '@fontsource-variable/geist/index.css',
+    // SF Pro on Apple devices (the system font, never downloaded); Inter with optical
+    // sizing everywhere else; SF Mono or Geist Mono for code.
+    '@fontsource-variable/inter/opsz.css',
     '@fontsource-variable/geist-mono/index.css',
-    '@fontsource/instrument-serif/latin-400.css',
-    '@fontsource/instrument-serif/latin-400-italic.css',
     '~/assets/main.css',
   ],
   runtimeConfig: { public: { siteUrl, version, built: new Date().toISOString().slice(0, 10) } },

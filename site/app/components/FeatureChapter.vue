@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// One numbered chapter: a sticky heading column, then the live demo (slot), a real
-// screenshot and every detail as a ruled definition list. No boxes: hairlines and space.
+// One numbered chapter: a sticky heading column, then the live demo (slot) and
+// every detail as a definition list. The screenshots live in the pinned tour above.
 import type { Chapter } from '#shared/content'
 defineProps<{ c: Chapter }>()
 </script>
@@ -26,9 +26,6 @@ defineProps<{ c: Chapter }>()
             </div>
           </dl>
           <slot name="after" />
-          <figure v-if="c.shot" class="window tilt shot">
-            <img :src="c.shot.src" width="1160" height="1280" :alt="c.shot.alt" loading="lazy" decoding="async">
-          </figure>
         </div>
       </div>
     </div>
@@ -43,9 +40,8 @@ defineProps<{ c: Chapter }>()
 .demo { margin-block-end: 48px; }
 .points { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 40px; }
 .point { padding-block: 22px; border-block-start: 1px solid var(--line); }
-dt { font-weight: 560; letter-spacing: -0.01em; font-size: 16px; }
-dd { margin: 6px 0 0; color: var(--text-2); font-size: 15px; line-height: 1.55; }
-.shot { margin: 48px 0 0; max-height: 560px; }
+dt { font-weight: 600; letter-spacing: -0.015em; font-size: 1.0625rem; }
+dd { margin: 6px 0 0; color: var(--text-2); font-size: 1rem; line-height: 1.5; letter-spacing: -0.01em; }
 @media (max-width: 960px) {
   .grid { grid-template-columns: minmax(0, 1fr); }
   .sticky { position: static; }

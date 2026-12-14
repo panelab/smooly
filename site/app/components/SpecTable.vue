@@ -30,11 +30,11 @@ defineProps<{ caption: string; head: readonly string[]; rows: readonly (readonly
 .spec { margin: 0; }
 .scroll { position: relative; overflow-x: auto; overscroll-behavior-inline: contain; }
 /* The screen-reader "Yes"/"No" spans are absolutely positioned: keep them inside the scroller. */
-table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 560px; }
+table { width: 100%; border-collapse: collapse; font-size: 1rem; letter-spacing: -0.01em; min-width: 560px; }
 th, td { text-align: start; padding: 14px 16px 14px 0; border-block-end: 1px solid var(--line); vertical-align: top; }
-thead th { font-family: var(--mono); font-size: 12px; font-weight: 450; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); padding-block-start: 0; }
+thead th { font-size: 0.875rem; font-weight: 600; letter-spacing: -0.01em; color: var(--text-3); padding-block-start: 0; }
 tbody th { font-weight: 500; color: var(--text); }
-td { color: var(--text-2); font-family: var(--mono); font-size: 14px; font-variant-numeric: tabular-nums; }
+td { color: var(--text-2); font-size: 0.9375rem; font-variant-numeric: tabular-nums; }
 td.yes { color: var(--text); }
 td.no { color: oklch(0.4 0 0); }
 figcaption { margin-block-start: 14px; color: var(--text-3); font-size: 13px; }

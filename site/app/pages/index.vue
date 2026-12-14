@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { chapters, faq, matrix, smoothness, summary } from '#shared/content'
+import { chapters, faq, matrix, smoothness } from '#shared/content'
 
 useSmoolySeo({
   title: 'smooly: smooth scrolling, mouse button remapping and gestures for Mac, Windows and Linux',
@@ -13,9 +13,15 @@ const [scrolling, buttons, pointer, profiles] = chapters
 <template>
   <div>
     <HeroSection />
+    <ProductTour />
 
     <section class="intro wrap" aria-label="What smooly is">
-      <p v-reveal class="intro-text">{{ summary }}</p>
+      <p v-reveal class="intro-text">
+        <strong>smooly is one small, native app</strong> for macOS, Windows and Linux.
+        It turns any mouse wheel into <strong>momentum scrolling</strong>, gives every button
+        <strong>sixty-five things to do</strong>, and makes a click and drag
+        <strong>swipe between Spaces</strong> like a trackpad. Free, open source, and idle when you are.
+      </p>
     </section>
 
     <FeatureChapter :c="scrolling!">
@@ -107,8 +113,9 @@ const [scrolling, buttons, pointer, profiles] = chapters
 </template>
 
 <style scoped>
-.intro { padding-block: clamp(64px, 9vw, 120px) 0; }
-.intro-text { margin: 0; font-size: clamp(22px, 2.6vw, 34px); line-height: 1.35; letter-spacing: -0.025em; max-width: 34ch; color: var(--text); font-weight: 450; }
+.intro { padding-block: clamp(96px, 12vw, 160px) 0; }
+.intro-text { margin: 0 auto; font-family: var(--display); font-size: clamp(1.75rem, 3.4vw, 3rem); line-height: 1.15; letter-spacing: -0.03em; max-width: 26ch; color: oklch(0.5 0 0); font-weight: 600; text-align: center; }
+.intro-text strong { color: var(--text); font-weight: 600; }
 .table { margin-block-start: 48px; }
 .band { padding-block: clamp(72px, 10vw, 128px) 0; }
 .band-head { padding-block: 32px clamp(32px, 4vw, 56px); }

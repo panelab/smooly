@@ -6,10 +6,9 @@ const os = useOs()
 <template>
   <section class="hero" aria-labelledby="hero-title">
     <div class="glow" aria-hidden="true" />
-    <div class="lines" aria-hidden="true" />
     <div class="wrap stage inner">
-      <p class="label" style="--i: 0"><b>v{{ $config.public.version }}</b> · Free and open source · macOS, Windows, Linux</p>
-      <h1 id="hero-title" style="--i: 1">Any mouse,<br><em class="accent">trackpad smooth.</em></h1>
+      <p class="eyebrow" style="--i: 0">smooly {{ $config.public.version }}</p>
+      <h1 id="hero-title" style="--i: 1">Any mouse.<br><em class="accent">Trackpad smooth.</em></h1>
       <p class="sub" style="--i: 2">
         smooly is a small native app that gives any mouse momentum scrolling, a dozen jobs for every button and
         trackpad-style swipes between Spaces and desktops. For macOS, Windows and Linux.
@@ -19,13 +18,13 @@ const os = useOs()
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>
           <span>{{ os ? `Download for ${osName[os]}` : 'Download for macOS' }}</span>
         </a>
-        <NuxtLink class="btn btn-quiet" to="#install">Homebrew, Scoop, AUR, Nix</NuxtLink>
+        <NuxtLink class="more" to="#tour">See how it works</NuxtLink>
       </div>
       <p class="meta" style="--i: 4">
-        Pages for
+        Free and open source for
         <NuxtLink class="link" to="/mac">Mac</NuxtLink>,
         <NuxtLink class="link" to="/windows">Windows</NuxtLink> and
-        <NuxtLink class="link" to="/linux">Linux</NuxtLink>. MIT licensed, no account, no telemetry.
+        <NuxtLink class="link" to="/linux">Linux</NuxtLink>. No account, no telemetry.
       </p>
     </div>
 
@@ -40,7 +39,7 @@ const os = useOs()
       <dl class="stats">
         <div v-for="(s, n) in stats" :key="s.d" v-reveal="n * 80" class="stat">
           <dt class="sr-only">{{ s.d }}</dt>
-          <dd><span class="num mono tnum">{{ s.n }}<small>{{ s.u }}</small></span><span class="d">{{ s.d }}</span></dd>
+          <dd><span class="num tnum">{{ s.n }}<small>{{ s.u }}</small></span><span class="d">{{ s.d }}</span></dd>
         </div>
       </dl>
     </div>
@@ -48,33 +47,23 @@ const os = useOs()
 </template>
 
 <style scoped>
-.hero { position: relative; isolation: isolate; padding-block-start: clamp(80px, 13vw, 160px); overflow: clip; }
-.glow { position: absolute; z-index: -1; inset-inline: 0; inset-block-start: -20%; height: 90%;
-  background: radial-gradient(45% 50% at 50% 30%, oklch(1 0 0 / 0.12), transparent 70%); }
-.lines { position: absolute; z-index: -1; inset: 0;
-  background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
-  background-size: 72px 72px; background-position: center top;
-  mask-image: radial-gradient(55% 40% at 50% 12%, #000 0%, transparent 75%);
-  -webkit-mask-image: radial-gradient(55% 40% at 50% 12%, #000 0%, transparent 75%); opacity: 0.5; }
+.hero { position: relative; isolation: isolate; padding-block-start: clamp(64px, 10vw, 128px); overflow: clip; }
+.glow { position: absolute; z-index: -1; inset-inline: 0; inset-block-start: 30%; height: 70%;
+  background: radial-gradient(50% 45% at 50% 50%, oklch(1 0 0 / 0.1), transparent 70%); }
 .inner { text-align: center; display: flex; flex-direction: column; align-items: center; }
-h1 { margin-block-start: 28px; font-size: clamp(52px, 10vw, 128px); line-height: 0.95; letter-spacing: -0.055em; font-weight: 600; }
-h1 .accent { font-size: 1.1em; letter-spacing: -0.03em; color: oklch(0.82 0 0); }
-.sub { margin: 30px 0 0; max-width: 54ch; color: var(--text-2); font-size: clamp(17px, 1.7vw, 20px); }
-.ctas { margin-block-start: 38px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
-.meta { margin: 22px 0 0; color: var(--text-3); font-size: 14px; }
-.shot-wrap { position: relative; margin-block-start: clamp(56px, 8vw, 96px); max-width: 820px; }
-.hero-shot { margin: 0; max-height: 620px; }
-.fade { position: absolute; inset-inline: 0; inset-block-end: -1px; height: 45%; background: linear-gradient(transparent, var(--bg) 92%); pointer-events: none; }
-.stats { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: -40px 0 0; border-block: 1px solid var(--line); }
-.stat { padding: 28px 24px 30px; }
-.stat + .stat { border-inline-start: 1px solid var(--line); }
-dd { margin: 0; display: flex; flex-direction: column; gap: 6px; }
-.num { font-size: clamp(32px, 4vw, 48px); line-height: 1; letter-spacing: -0.04em; font-weight: 500; }
-.num small { font-size: 0.5em; color: var(--text-3); margin-inline-start: 4px; letter-spacing: 0; }
-.d { color: var(--text-2); font-size: 14px; }
-@media (max-width: 760px) {
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stat:nth-child(3) { border-inline-start: 0; }
-  .stat:nth-child(n + 3) { border-block-start: 1px solid var(--line); }
-}
+.eyebrow { margin: 0; font-size: clamp(1.0625rem, 1.6vw, 1.5rem); font-weight: 600; letter-spacing: -0.02em; color: var(--text-2); }
+h1 { margin-block-start: 12px; font-size: clamp(3.5rem, 10vw, 8rem); line-height: 1.0; letter-spacing: -0.045em; font-weight: 700; }
+.sub { margin: 28px 0 0; max-width: 40ch; color: var(--text-2); font-size: clamp(1.1875rem, 1.9vw, 1.5rem); line-height: 1.4; letter-spacing: -0.015em; font-weight: 450; }
+.ctas { margin-block-start: 36px; display: flex; flex-wrap: wrap; gap: 28px; align-items: center; justify-content: center; }
+.meta { margin: 24px 0 0; color: var(--text-3); font-size: 0.875rem; }
+.shot-wrap { position: relative; margin-block-start: clamp(56px, 8vw, 104px); max-width: 860px; }
+.hero-shot { margin: 0; max-height: 640px; }
+.fade { position: absolute; inset-inline: 0; inset-block-end: -1px; height: 40%; background: linear-gradient(transparent, var(--bg) 92%); pointer-events: none; }
+.stats { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; margin: -24px 0 0; padding-block: 8px 0; }
+.stat { padding: 0; text-align: center; }
+dd { margin: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.num { font-family: var(--display); font-size: clamp(2.5rem, 5vw, 4rem); line-height: 1; letter-spacing: -0.04em; font-weight: 700; }
+.num small { font-size: 0.45em; color: var(--text-3); margin-inline-start: 4px; letter-spacing: -0.01em; font-weight: 600; }
+.d { color: var(--text-3); font-size: 0.9375rem; font-weight: 500; }
+@media (max-width: 760px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 40px; } }
 </style>

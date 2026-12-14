@@ -20,7 +20,7 @@ const others = (Object.keys(platforms) as OS[]).filter((o) => o !== props.os)
         <p class="lede" style="--i: 2">{{ p.intro }}</p>
         <div class="ctas" style="--i: 3">
           <a class="btn btn-primary" :href="`/download/${os}`">Download for {{ p.name }}</a>
-          <NuxtLink class="btn btn-quiet" to="#install">Install with a command</NuxtLink>
+          <NuxtLink class="more" to="#install">Install with a command</NuxtLink>
         </div>
         <p class="req label" style="--i: 4">{{ p.requires }} · Free · MIT · v{{ $config.public.version }}</p>
       </div>
@@ -78,7 +78,7 @@ const others = (Object.keys(platforms) as OS[]).filter((o) => o !== props.os)
 .crumbs a { color: var(--text-2); }
 h1 { margin-block-start: 24px; font-size: clamp(44px, 7.4vw, 96px); line-height: 0.98; letter-spacing: -0.05em; font-weight: 580; max-width: 14ch; }
 h1 .accent { font-size: 1.08em; }
-.ctas { margin-block-start: 34px; display: flex; flex-wrap: wrap; gap: 12px; }
+.ctas { margin-block-start: 34px; display: flex; flex-wrap: wrap; align-items: center; gap: 28px; }
 .req { margin-block-start: 22px; }
 .band { padding-block-start: clamp(72px, 10vw, 128px); }
 .split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(32px, 6vw, 96px); padding-block-start: 32px; align-items: start; }

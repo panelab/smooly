@@ -1,54 +1,87 @@
 <script setup lang="ts">
-// Trackpad simulation, in the page: drag the strip sideways and the Spaces follow the hand,
-// then settle the way smooly's Dock swipe does: past half way, or a quick flick, moves one
-// Space; anything less springs back. The arrows do the same for anyone not dragging.
+// A trackpad swipe between Spaces, built the way Apple's fluid interfaces are:
+// 1:1 tracking from where you grabbed, rubber-banding past the ends, momentum projected
+// from the release velocity to pick the Space, and a spring that starts at the hand's
+// velocity. Grab it mid-flight and it stops under your finger: every motion starts from
+// the live position, never the target. One rAF loop, running only while it moves.
 const spaces = [
   { name: 'Desktop 1', wins: [[8, 12, 46, 52], [44, 30, 48, 58]] },
   { name: 'Desktop 2', wins: [[14, 10, 70, 70]] },
   { name: 'Desktop 3', wins: [[6, 18, 40, 44], [50, 10, 44, 36], [30, 54, 50, 36]] },
 ]
+const last = spaces.length - 1
 const index = ref(1)
 const strip = ref<HTMLElement | null>(null)
 const dragging = ref(false)
-const offset = ref(0)            // px the hand has moved during this drag
-let startX = 0, lastX = 0, lastT = 0, vel = 0, width = 1, pid = -1
+const x = ref(0)                         // live track position, px (0 = Desktop 1)
+let width = 1, v = 0, target = 0, damping = 1, raf = 0, prevT = 0
+let grabX = 0, grabPos = 0, pid = -1
+let hist: { x: number; t: number }[] = []
+const reduced = useReducedMotion()
+
+// Apple's spring parameters: response (s) and damping ratio, as stiffness and friction.
+const RESPONSE = 0.4
+function step(t: number) {
+  const dt = Math.min(0.064, (t - (prevT || t)) / 1000); prevT = t
+  const k = (2 * Math.PI / RESPONSE) ** 2, c = 4 * Math.PI * damping / RESPONSE
+  for (let i = 0, n = 4, h = dt / n; i < n; i++) { v += (-k * (x.value - target) - c * v) * h; x.value += v * h }
+  if (Math.abs(v) < 2 && Math.abs(x.value - target) < 0.3) { x.value = target; v = 0; raf = 0; prevT = 0; return }
+  raf = requestAnimationFrame(step)
+}
+function settle(i: number, velocity = 0, bounce = false) {
+  index.value = Math.max(0, Math.min(last, i))
+  target = -index.value * width
+  if (reduced.value) { x.value = target; v = 0; return }
+  v = velocity; damping = bounce ? 0.8 : 1
+  if (!raf) { prevT = 0; raf = requestAnimationFrame(step) }
+}
+const rubber = (over: number) => (over * width * 0.55) / (width + 0.55 * Math.abs(over))
 
 function down(e: PointerEvent) {
   if (e.button > 1) return
-  pid = e.pointerId
-  strip.value?.setPointerCapture(pid)
+  cancelAnimationFrame(raf); raf = 0; v = 0        // catch it where it is
+  pid = e.pointerId; strip.value?.setPointerCapture(pid)
   width = strip.value?.clientWidth || 1
-  startX = lastX = e.clientX; lastT = e.timeStamp; vel = 0
+  grabX = e.clientX; grabPos = x.value; hist = [{ x: e.clientX, t: e.timeStamp }]
   dragging.value = true
 }
 function move(e: PointerEvent) {
   if (!dragging.value || e.pointerId !== pid) return
-  const dt = Math.max(1, e.timeStamp - lastT)
-  vel = vel * 0.6 + ((e.clientX - lastX) / dt) * 0.4
-  lastX = e.clientX; lastT = e.timeStamp
-  let d = e.clientX - startX
-  // Past the first or last Space the strip resists, as the Dock's does.
-  if ((index.value === 0 && d > 0) || (index.value === spaces.length - 1 && d < 0)) d *= 0.25
-  offset.value = d
+  hist.push({ x: e.clientX, t: e.timeStamp }); if (hist.length > 6) hist.shift()
+  let p = grabPos + (e.clientX - grabX)
+  const min = -last * width
+  if (p > 0) p = rubber(p); else if (p < min) p = min - rubber(min - p)
+  x.value = p
 }
 function up(e: PointerEvent) {
   if (!dragging.value || e.pointerId !== pid) return
   dragging.value = false
-  const ahead = offset.value + vel * 150       // where the hand would be 150 ms on
-  let next = index.value
-  if (ahead < -width / 2) next++
-  else if (ahead > width / 2) next--
-  else if (Math.abs(vel) > 0.6) next += vel < 0 ? 1 : -1
-  index.value = Math.max(0, Math.min(spaces.length - 1, next))
-  offset.value = 0
+  const a = hist[0]!, b = hist[hist.length - 1]!
+  const vel = b.t - a.t > 0 && e.timeStamp - b.t < 80 ? ((b.x - a.x) / (b.t - a.t)) * 1000 : 0   // px/s
+  // Project where the flick would coast to (Apple's deceleration, d = 0.998), then
+  // pick the Space nearest that point, at most one away from where the drag began.
+  const projected = x.value + (vel / 1000) * 0.998 / (1 - 0.998)
+  const from = Math.round(-grabPos / width)
+  const nearest = Math.round(-projected / width)
+  settle(Math.max(from - 1, Math.min(from + 1, nearest)), vel, Math.abs(vel) > 300)
 }
-const go = (d: number) => { index.value = Math.max(0, Math.min(spaces.length - 1, index.value + d)) }
-const tx = computed(() => `translate3d(calc(${-index.value * 100}% + ${offset.value}px), 0, 0)`)
+const go = (d: number) => { width = strip.value?.clientWidth || width; settle(index.value + d) }
+onMounted(() => {
+  width = strip.value?.clientWidth || 1
+  x.value = target = -index.value * width
+  const ro = new ResizeObserver(() => { width = strip.value?.clientWidth || 1; if (!dragging.value) { cancelAnimationFrame(raf); raf = 0; x.value = target = -index.value * width } })
+  if (strip.value) ro.observe(strip.value)
+  onBeforeUnmount(() => { ro.disconnect(); cancelAnimationFrame(raf) })
+})
+// Before mount (prerendered HTML) the width is unknown: position by percentage instead.
+const ready = ref(false)
+onMounted(() => { ready.value = true })
+const tx = computed(() => ready.value ? `translate3d(${x.value}px, 0, 0)` : `translate3d(${-index.value * 100}%, 0, 0)`)
 </script>
 
 <template>
   <div class="spaces">
-    <div class="screen card">
+    <div class="screen window">
       <div class="menubar"><span class="apple" /><span class="mb" /><span class="mb short" /><span class="mb-right mono tnum">9:41</span></div>
       <div
         ref="strip"
@@ -97,8 +130,7 @@ const tx = computed(() => `translate3d(calc(${-index.value * 100}% + ${offset.va
 .mb-right { margin-inline-start: auto; }
 .strip { position: relative; flex: 1; overflow: hidden; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .strip.dragging { cursor: grabbing; }
-.track { display: flex; height: 100%; transition: transform 450ms var(--ease-out); }
-.strip.dragging .track { transition: none; }
+.track { display: flex; height: 100%; will-change: transform; }
 .space { position: relative; flex: 0 0 100%; height: 100%;
   background: radial-gradient(120% 80% at 50% 0%, oklch(0.22 0 0), oklch(0.08 0 0)); }
 .space:nth-child(2) { background: radial-gradient(120% 80% at 20% 100%, oklch(0.2 0 0), oklch(0.07 0 0)); }
@@ -124,5 +156,4 @@ const tx = computed(() => `translate3d(calc(${-index.value * 100}% + ${offset.va
 .dots { display: flex; gap: 8px; }
 .dots span { width: 6px; height: 6px; border-radius: 3px; background: oklch(1 0 0 / 0.25); transition: width 250ms var(--ease-out), background-color 150ms ease-out; }
 .dots span.on { width: 18px; background: var(--text); }
-@media (prefers-reduced-motion: reduce) { .track { transition-duration: 1ms; } }
 </style>

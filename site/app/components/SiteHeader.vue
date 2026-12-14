@@ -13,7 +13,7 @@ onBeforeUnmount(() => io?.disconnect())
 </script>
 
 <template>
-  <header class="header" :class="{ scrolled }">
+  <header class="header material" :class="{ scrolled }">
     <div class="wrap row">
       <NuxtLink to="/" class="brand" aria-label="smooly home">
         <img src="/favicon.svg" alt="" width="24" height="24">
@@ -38,16 +38,20 @@ onBeforeUnmount(() => io?.disconnect())
 <style scoped>
 .header {
   position: sticky; inset-block-start: 0; z-index: 50; height: var(--header-h);
-  border-block-end: 1px solid transparent;
-  transition-property: background-color, border-color; transition-duration: 250ms; transition-timing-function: ease-out;
+  /* A translucent material the page scrolls under, like Apple's global nav. Once
+     content is beneath it, a soft edge fades in instead of a hard divider. */
+  background: oklch(0.1 0 0 / 0.8);
+  backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%);
 }
-.header.scrolled { background: oklch(0 0 0 / 0.72); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); border-color: var(--line); }
+.header::after { content: ""; position: absolute; inset-inline: 0; inset-block-start: 100%; height: 16px; pointer-events: none;
+  background: linear-gradient(oklch(0 0 0 / 0.5), transparent); opacity: 0; transition: opacity 250ms ease-out; }
+.header.scrolled::after { opacity: 1; }
 .row { height: 100%; display: flex; align-items: center; gap: 12px; }
 .nav { margin-inline-end: 12px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -0.02em; font-size: 17px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.02em; font-size: 1.1875rem; }
 .brand img { border-radius: 6px; }
 .nav { display: flex; gap: 4px; margin-inline-start: auto; }
-.nav a { padding: 8px 12px; border-radius: 999px; color: var(--text-2); font-size: 14px; transition: color 150ms ease-out, background-color 150ms ease-out; }
+.nav a { padding: 8px 12px; border-radius: 999px; color: var(--text-2); font-size: 0.875rem; letter-spacing: -0.01em; transition: color 150ms ease-out, background-color 150ms ease-out; }
 .gh, .dl { min-height: 36px; padding-inline: 14px; font-size: 14px; }
 .nav a.router-link-exact-active { color: var(--text); }
 @media (hover: hover) { .nav a:hover { color: var(--text); background: var(--bg-2); } }
