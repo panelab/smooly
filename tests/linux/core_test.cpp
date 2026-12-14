@@ -214,8 +214,10 @@ static double framesT(Core& core, double t0, double t1) {
 // Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
 // first wheel event and stay down until after the last, or the app scrolls instead.
 static void testZoomCtrl() {
+    for (int lock : { 0, 1 })
     for (int da : { 9, 17 }) {                             // Zoom up/down, Zoom left/right
-        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        Config c = baseCfg(); c.lockPointer = lock;
+        FakeHost h; Core core(h); core.setSettings(c, dragMap(da));
         double t = 0;
         g_t = t; core.onReport(button(BTN_SIDE, 1), t);
         for (int i = 0; i < 40; i++) {                     // 200 counts toward "zoom in"
@@ -235,7 +237,8 @@ static void testZoomCtrl() {
         CHECK(up >= lastW + 120.0 - 1e-9);                  // ...and held past the last step
         CHECK(total > 0 && total % 120 == 0);              // whole zoom-in notches
         CHECK_EQ(presses, 1);                              // one Ctrl for the whole drag
-        CHECK(std::abs(h.relY + h.relX) <= 10);           // the pointer held still (past the drag dead zone)
+        if (lock) CHECK(std::abs(h.relY + h.relX) <= 10);   // locked: held still (past the drag dead zone)
+        else      CHECK(std::abs(h.relY + h.relX) >= 190);  // default: the pointer travels with the hand
         CHECK(!core.busy());
     }
     {   // Button + Scroll = zoom: the same, on the wheel

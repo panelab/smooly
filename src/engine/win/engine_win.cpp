@@ -1728,8 +1728,9 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 // The cursor only travels while we let the event through. Once a freeze
                 // mode is engaged we swallow the move, so Windows keeps reporting anchor +
                 // THIS event's raw delta: the anchor has to stay put for dx/dy to be that
-                // delta. Modes that let the pointer travel (Grab, window drags) follow it.
-                const bool follows = (da == 2 || da == 11 || da == 12);
+                // delta. Modes that let the pointer travel (Grab, window drags, and gestures
+                // unless "Keep the pointer still" is on) follow it.
+                const bool follows = !dragHoldsPointer(da, g_cfg.lockPointer != 0);
                 {
                     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
                     bool engaged = (g_dragTotal + adx + ady >= zone) || g_pDragged.load();
@@ -1850,6 +1851,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         if (first) { POINT pp = { g_pressX, g_pressY }; if (wdBegin(pp, da == 11 ? 1 : 2)) wdMove(ms->pt); }
                         break;
                     }
+                    if (follows) break;            // the pointer travels with the hand
                     return 1;                      // consume the move (freeze the cursor)
                 }
             }

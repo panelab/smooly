@@ -50,6 +50,7 @@ struct Config {
     int autoClickHz  = 1;   // index into kAutoClickHz   (Auto-click while held)
     int trail        = 1;   // draw the flick path while a Gesture button is held
     int holdPulse    = 1;   // flash a ring around the cursor when a Hold action fires
+    int lockPointer  = 0;   // keep the pointer still during gesture-like Click + Drag actions
     int altDrag      = 0;   // Alt + left drag: index into kAltDragNames
     int onlyListed   = 0;   // 1 = smooly only acts in apps on the Apps list ("Use ... settings" rules)
     int stopRev      = 1;   // a notch against a running glide stops it instead of reversing (trackpad touch)
@@ -253,6 +254,17 @@ static const double kPrecisionFactor = 0.35; // OS pointer speed multiplier whil
 // Hold / double-click / drag thresholds are user settings now (kHoldDelayMs etc.).
 static const int kDeskPx     = 180; // horizontal drag per desktop switch
 static const int kNavPx      = 120; // horizontal drag per back/forward navigation
+
+// Does a Click + Drag mode hold the pointer still while it acts? Scroll, Autoscroll and
+// Scroll & Navigate always do: the content (or the speed) follows the hand, and the window
+// being scrolled has to stay under the pointer. Grab, Precision and the window drags never
+// do. Every other mode (Gesture, Shapes, desktops, zoom, volume, rotate...) only reads the
+// hand's travel, so the pointer moves with it unless "lockPointer" is on (trackballs).
+static inline bool dragHoldsPointer(int da, bool lock) {
+    if (da == 1 || da == 8 || da == 18) return true;
+    if (da <= 0 || da == 2 || da == 6 || da == 11 || da == 12) return false;
+    return lock;
+}
 static const int kSwiftMul   = 4;   // Fast (swift) scroll distance multiplier
 
 // Drag-to-scroll (pan/grab) feel — routes through the smooth engine.

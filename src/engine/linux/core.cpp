@@ -478,14 +478,13 @@ void Core::onMotion(int& dx, int& dy, double now) {
             break;
         }
         case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
-        // Rotate does nothing on Linux (uinput can't inject touch at a window), and Gesture /
-        // Shapes have no trail overlay here (no compositor surface): freezing the pointer for
-        // them only made it look stuck, so it keeps moving. The flick and the shape are read
-        // from the hand's travel either way.
-        case 13: return;
-        default: return;
+        // Rotate does nothing on Linux (uinput can't inject touch at a window); Gesture and
+        // Shapes are read from the hand's travel (no trail overlay here).
+        default: break;
         }
-        dx = dy = 0;                                          // consume the move (freeze the pointer)
+        // Everything here only reads the hand's travel, so the pointer moves along unless
+        // "Keep the pointer still" is on (Scroll / Autoscroll held it above already).
+        if (dragHoldsPointer(mode, s_.lockPointer)) dx = dy = 0;   // consume the move (freeze the pointer)
         return;
     }
     // Real hand movement with nothing held.

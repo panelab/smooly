@@ -1034,8 +1034,6 @@ void MacEngine::updateMoveTap() {
     if (want != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, want); m_moveOn = want; }
 }
 
-// Click + Drag modes that keep the pointer still while they act (the hand drives them).
-static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 13 || da == 14 || da == 15 || da == 16 || da == 17 || da == 18; }
 // Modes macOS can do. 6 Precision would need pointer warping, 11 / 12 window moves need
 // the Accessibility window API per drag: not those.
 static bool dragSupported(int da) { return da >= 1 && da <= 18 && da != 6 && da != 11 && da != 12; }
@@ -1083,10 +1081,11 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     const int da = m_pDragAct.load();
     if (!dragSupported(da)) return ev;
     if (!dragLive(m_pScrolled.load(), m_pDragged.load())) return ev;   // this press is a Click and Scroll
-    int zone, gpx, inv; double pu, dmul;
+    int zone, gpx, inv; double pu, dmul; bool holds;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         zone = dragPxOf(g_cfg); gpx = gestPxOf(g_cfg); inv = g_cfg.invertDrag ? -1 : 1;
+        holds = dragHoldsPointer(da, g_cfg.lockPointer);   // gestures let the pointer move unless locked
         pu = kDragPanUnits * stepPxOf(g_cfg) / 150.0; dmul = deskMulOf(g_cfg);
     }
     if (da == 7) {   // Gesture (flick): act the moment the direction is clear
@@ -1109,7 +1108,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     m_dragTotal += std::abs(dx) + std::abs(dy);
     if (m_dragTotal < zone && !m_pDragged.load()) return ev;
     bool first = !m_pDragged.exchange(true);
-    if (first && dragFreezes(da)) freeze(true);
+    if (first && holds) freeze(true);
 
     int mode = da;
     if (da == 18) {   // Scroll & Navigate: lock the direction first
@@ -1197,7 +1196,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         break;
     default: break;   // 7 / 14 work above
     }
-    return dragFreezes(da) ? NULL : ev;
+    return holds ? NULL : ev;
 }
 
 // ======================================================================= wheel

@@ -55,7 +55,7 @@ static const Field kFields[] = {
     { "reverseCS", &Config::reverseCS, 0, 1 },    { "autoSpeed", &Config::autoSpeed, 0, 2 },
     { "deskDist", &Config::deskDist, 0, 2 },      { "debounce", &Config::debounce, 0, 2 },
     { "autoClickHz", &Config::autoClickHz, 0, 3 },{ "trail", &Config::trail, 0, 1 },
-    { "holdPulse", &Config::holdPulse, 0, 1 },    { "altDrag", &Config::altDrag, 0, 2 },
+    { "holdPulse", &Config::holdPulse, 0, 1 },    { "lockPointer", &Config::lockPointer, 0, 1 },    { "altDrag", &Config::altDrag, 0, 2 },
     { "onlyListed", &Config::onlyListed, 0, 1 },  { "stopRev", &Config::stopRev, 0, 1 },
     { "stopMove", &Config::stopMove, 0, 1 },      { "curve", &Config::curve, 0, 1 },
     { "curveSens", &Config::curveSens, 2, 30 },   { "curveAccel", &Config::curveAccel, 0, 50 },
