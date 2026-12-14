@@ -4,7 +4,9 @@
 #endif
 #include "keys.h"
 #include "store.h"
+#include <QClipboard>
 #include <QDesktopServices>
+#include <QProcess>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -14,6 +16,13 @@
 #include <QMetaObject>
 #include <QThreadPool>
 #include <QUrl>
+#include <QDir>
+#include <QDirIterator>
+#include <QRegularExpression>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "cursors_linux.h"
+#define SMOOLY_LINUX_CURSORS 1
+#endif
 
 static QString W(const std::wstring& s) { return QString::fromStdWString(s); }
 static std::wstring WS(const QString& s) { return s.toStdWString(); }
@@ -37,6 +46,7 @@ static const Field kFields[] = {
     { "shake", &Config::shake, 0, 1 },            { "shakeSens", &Config::shakeSens, 0, 2 },
     { "shakeSize", &Config::shakeSize, 0, 2 },    { "startup", &Config::startup, 0, 1 },
     { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
+    { "cursorScale", &Config::cursorScale, kCursorScaleMin, kCursorScaleMax },
     { "pointerSpeed", &Config::pointerSpeed, 0, 20 }, { "noAccel", &Config::noAccel, 0, 1 },
     { "holdDelay", &Config::holdDelay, 0, 3 },    { "dblSpeed", &Config::dblSpeed, 0, 3 },
     { "dragZone", &Config::dragZone, 0, 3 },      { "invertDrag", &Config::invertDrag, 0, 1 },
@@ -102,6 +112,10 @@ Backend::Backend(QObject* parent) : QObject(parent) {
         { "trackpadDir", c.trackpadDir }, { "trackpadSpeed", c.trackpadSpeed }, { "trackpadMods", c.trackpadMods },
         { "trackpadHint", W(c.trackpadHint) },
     };
+#ifdef SMOOLY_LINUX_CURSORS
+    // Linux: the app installs smooly's vector themes itself (cursors_linux.h).
+    caps_["cursorThemes"] = smooly::cursors::themes().size() > 1;
+#endif
 #ifdef SMOOLY_HAVE_UPDATER
     // The in-app updater (updater.h) replaces the engine's own check on every platform.
     engine_->useExternalUpdater();
@@ -117,6 +131,78 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     saveTimer_.setSingleShot(true);
     saveTimer_.setInterval(400);
     connect(&saveTimer_, &QTimer::timeout, this, &Backend::saveNow);
+    connect(&healthTimer_, &QTimer::timeout, this, [this] {
+        if (fixing_) return;
+        if (!engineError_.isEmpty()) retryEngine();
+        else if (isMac() && !engine_->problem().text.empty()) retryEngine();   // reports why, then retries every 2 s
+    });
+}
+
+void Backend::setEngineError(const QString& e) {
+    if (e == engineError_) return;
+    engineError_ = e;
+    if (!e.isEmpty()) qWarning("smooly: %s", qPrintable(e));   // stderr: journalctl --user -u smooly, Console.app
+    else qWarning("smooly: the input engine is running again");
+    emit engineErrorChanged();
+    syncHealth();
+}
+
+void Backend::syncHealth() {
+    const bool want = !engineError_.isEmpty() || isMac();
+    const int ms = !engineError_.isEmpty() ? 2000 : 3000;
+    if (!want) healthTimer_.stop();
+    else if (!healthTimer_.isActive() || healthTimer_.interval() != ms) healthTimer_.start(ms);
+}
+
+void Backend::refreshProblem() {
+    const smooly::EngineProblem p = engine_->problem();
+    QVariantMap m;
+    if (!p.text.empty())
+        m = { { "text", W(p.text) }, { "command", W(p.command) }, { "canFix", !p.fixScript.empty() }, { "relogin", p.relogin } };
+    problemScript_ = W(p.fixScript);
+    if (m == problem_) return;
+    const bool fresh = problem_.value("text") != m.value("text") && !m.isEmpty();
+    problem_ = m;
+    emit engineProblemChanged();
+    if (fresh) emit notify(m.value("text").toString());   // the tray tells a session that has no window open
+}
+
+void Backend::copyText(const QString& text) {
+    if (auto* cb = QGuiApplication::clipboard()) cb->setText(text);
+}
+
+void Backend::fixAccess() {
+    if (fixing_ || problemScript_.isEmpty()) return;
+    fixing_ = true; emit fixingAccessChanged();
+    // pkexec asks for the password in the desktop's own polkit dialog and runs the script
+    // (writes a udev rule, reloads udev) as root. The engine notices the new access itself.
+    auto* p = new QProcess(this);
+    auto done = [this, p](bool ok, const QString& why) {
+        p->deleteLater();
+        fixing_ = false; emit fixingAccessChanged();
+        if (!ok) {
+            qWarning("smooly: Allow access failed: %s", qPrintable(why));
+            emit notify(QStringLiteral("Couldn't allow access (%1). Copy the command and run it in a terminal instead.").arg(why));
+            return;
+        }
+        qWarning("smooly: access granted through pkexec");
+        // udev applies the ACL a moment later; the engine picks the mice up on its own. If it
+        // missed that (or couldn't start at all), start it again.
+        QTimer::singleShot(1500, this, [this] {
+            if (!engineError_.isEmpty() || !engine_->problem().text.empty()) retryEngine();
+            else refreshProblem();
+        });
+    };
+    connect(p, &QProcess::finished, this, [p, done](int code, QProcess::ExitStatus st) {
+        if (st == QProcess::NormalExit && code == 0) done(true, {});
+        else if (code == 126) done(false, QStringLiteral("the password prompt was closed"));
+        else if (code == 127) done(false, QStringLiteral("no password prompt is available on this desktop"));
+        else done(false, QString::fromLocal8Bit(p->readAllStandardError()).trimmed().left(200));
+    });
+    connect(p, &QProcess::errorOccurred, this, [done](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) done(false, QStringLiteral("pkexec isn't installed"));
+    });
+    p->start(QStringLiteral("pkexec"), { QStringLiteral("/bin/sh"), QStringLiteral("-c"), problemScript_ });
 }
 
 Backend::~Backend() {
@@ -144,11 +230,14 @@ bool Backend::startEngine() {
     ev.profileChanged = [this, post] { post([this] { onEngineSettingsChanged(); }); };
     ev.showSettings = [this, post] { post([this] { emit showSettingsRequested(); }); };
     ev.devicesChanged = [this, post] { post([this] { emit devicesChanged(); }); };
+    ev.problemChanged = [this, post] { post([this] { refreshProblem(); }); };
 
     std::wstring err;
     bool ok = engine_->start(ev, &err);
-    QString e = ok ? QString() : W(err);
-    if (e != engineError_) { engineError_ = e; emit engineErrorChanged(); }
+    setEngineError(ok ? QString() : W(err));
+    refreshProblem();     // valid after a failed start too (Linux: why /dev/uinput was refused)
+    syncHealth();
+    applyCursors();   // Hyprland and Sway forget a cursor theme set at run time: assert it again
     if (ok) {
         bool st = engine_->isStartupOn();
         { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.startup = st ? 1 : 0; }
@@ -177,6 +266,7 @@ void Backend::saveNow() {
     PendingSave ps;
     { std::lock_guard<std::mutex> lk(g_mutex); ps = BuildSave(); }
     QThreadPool::globalInstance()->start([ps] { WriteSave(ps); });
+    applyCursors();
     if (engine_) engine_->settingsChanged();
 }
 
@@ -282,7 +372,103 @@ QString Backend::scrollLabel(int a) const { return platformWords(QString::fromWC
 QString Backend::dragLabel(int a) const { return platformWords(QString::fromWCharArray(kDragActions[clampIdx(a, kNumDragActions, 0)])); }
 
 QStringList Backend::cursorThemes() const {
+#ifdef SMOOLY_LINUX_CURSORS
+    return smooly::cursors::themes();
+#else
     QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t); return l;
+#endif
+}
+
+// Where the user's own cursor packs go: the engine and cursors_linux.cpp both look there.
+static QString userCursorDir() {
+#ifdef SMOOLY_LINUX_CURSORS
+    return smooly::cursors::userThemeDir();
+#elif defined(_WIN32)
+    return qEnvironmentVariable("APPDATA") + QStringLiteral("/smooly/cursors");
+#else
+    return {};
+#endif
+}
+
+// Does `dir` hold cursors directly (or an svg theme)?
+static bool holdsCursors(const QString& dir) {
+    QDir d(dir);
+    return QFileInfo::exists(dir + QStringLiteral("/svg/index.ini"))
+        || !d.entryList({ QStringLiteral("*.cur"), QStringLiteral("*.ani"), QStringLiteral("*.CUR"), QStringLiteral("*.ANI") },
+                        QDir::Files).isEmpty();
+}
+
+void Backend::addCursorPack() {
+    const QString dest = userCursorDir();
+    if (dest.isEmpty()) return;
+    QString src = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("Choose a cursor pack folder"), QDir::homePath());
+    if (src.isEmpty()) return;
+    // A pack with size folders (Regular / Large ...) is fine too: one level down counts.
+    // Packs split by size ("1. Normal", "2. Large" ...) don't share smooly's folder names,
+    // so take the normal-size folder (or the first with cursors) as the pack.
+    QString name = QFileInfo(src).fileName().trimmed();
+    if (!holdsCursors(src)) {
+        QString pick;
+        for (auto& e : QDir(src).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+            if (!holdsCursors(e.absoluteFilePath())) continue;
+            const QString n = e.fileName().toLower();
+            if (pick.isEmpty() || n.contains(QStringLiteral("normal")) || n.contains(QStringLiteral("regular")))
+                pick = e.absoluteFilePath();
+            if (n.contains(QStringLiteral("normal")) || n.contains(QStringLiteral("regular"))) break;
+        }
+        if (pick.isEmpty()) { emit notify(QStringLiteral("That folder has no cursors (.cur or .ani files) in it.")); return; }
+        src = pick;
+    }
+    name.remove(QRegularExpression(QStringLiteral("^[0-9]+\\.\\s*")));   // "1. Normal" -> "Normal"
+    if (name.isEmpty()) name = QStringLiteral("My cursors");
+    QString base = name;
+    for (int i = 2; QFileInfo::exists(dest + u'/' + name); i++) name = base + QStringLiteral(" %1").arg(i);
+    QThreadPool::globalInstance()->start([this, src, dest, name] {
+        // Only what a theme needs, at most 64 MB.
+        const QString to = dest + u'/' + name;
+        qint64 total = 0;
+        bool copied = true;
+        QDirIterator it(src, { QStringLiteral("*.cur"), QStringLiteral("*.ani"), QStringLiteral("*.inf"), QStringLiteral("*.svg"),
+                               QStringLiteral("*.ini"), QStringLiteral("*.CUR"), QStringLiteral("*.ANI"), QStringLiteral("*.INF") },
+                        QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            total += it.fileInfo().size();
+            if (total > (64 << 20)) { copied = false; break; }
+            QString rel = QDir(src).relativeFilePath(it.filePath());
+            QDir().mkpath(QFileInfo(to + u'/' + rel).absolutePath());
+            copied &= QFile::copy(it.filePath(), to + u'/' + rel);
+        }
+        QMetaObject::invokeMethod(this, [this, copied, to, name] {
+            if (!copied) {
+                QDir(to).removeRecursively();
+                emit notify(QStringLiteral("Couldn't add that cursor pack (it may be over 64 MB)."));
+                return;
+            }
+            themesRev_++;
+            emit cursorThemesListChanged();
+            setCursorTheme(name);
+        }, Qt::QueuedConnection);
+    });
+}
+
+// Linux: the desktop owns the cursor, so the app (not the engine) builds the chosen theme
+// and points the desktop at it, on a worker thread; only when theme or size changed.
+void Backend::applyCursors() {
+#ifdef SMOOLY_LINUX_CURSORS
+    QString theme; int pct;
+    { std::lock_guard<std::mutex> lk(g_mutex); theme = W(g_cfg.theme); pct = g_cfg.cursorScale; }
+    QString key = theme + u'|' + QString::number(pct);
+    if (key == cursorsApplied_) return;
+    bool first = cursorsApplied_.isEmpty();
+    cursorsApplied_ = key;
+    if (first && (theme.isEmpty() || theme == smooly::cursors::defaultName())) return;   // nothing of ours to assert
+    QThreadPool::globalInstance()->start([this, theme, pct] {
+        QString err;
+        if (!smooly::cursors::apply(theme, pct, &err) && !err.isEmpty())
+            QMetaObject::invokeMethod(this, [this, err] { emit notify(err); }, Qt::QueuedConnection);
+    });
+#endif
 }
 QString Backend::cursorTheme() const { std::lock_guard<std::mutex> lk(g_mutex); return W(g_cfg.theme); }
 void Backend::setCursorTheme(const QString& t) {

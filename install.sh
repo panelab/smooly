@@ -97,7 +97,7 @@ NixOS: add smooly to your system flake.
   smooly.nixosModules.default
   {
     programs.smooly.enable = true;                 # app, udev rule, uinput, user service
-    users.users.<you>.extraGroups = [ "input" ];   # read the mice
+    users.users.<you>.extraGroups = [ "input" ];   # optional: keyboard combinations
   }
 
 then: sudo nixos-rebuild switch, and log out and back in.
@@ -109,6 +109,20 @@ EOF
 # ---------------------------------------------------------------- Linux setup shared by AUR / AppImage
 uinput_access() {
     rule=/etc/udev/rules.d/99-smooly-uinput.rules
+    mice=/etc/udev/rules.d/70-smooly-mice.rules
+    # Mice (not keyboards) readable by whoever sits at the computer: smooly works at once,
+    # before the input group (which keyboard combinations need) applies at the next login.
+    if [ "${1:-}" = rule ] && [ ! -e "$mice" ] && [ ! -e /usr/lib/udev/rules.d/70-smooly-mice.rules ]; then
+        cat > "$TMP/mice" <<'MICE'
+# smooly: let the person at the computer read their mice and create smooly's virtual
+# mouse, without joining the `input` group. Keyboards are left alone.
+# logind turns the uaccess tag into an ACL for the active session, so this file has to
+# sort before 73-seat-late.rules.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+MICE
+        as_root install -Dm644 "$TMP/mice" "$mice" && MICE_RULE=1 || true
+    fi
     need_group=1
     id -nG "$(id -un)" | tr ' ' '\n' | grep -qx input && need_group=0
     if [ "$need_group" = 0 ] && [ -w /dev/uinput ]; then return; fi
@@ -124,6 +138,8 @@ uinput_access() {
     as_root modprobe uinput 2>/dev/null || true
     as_root udevadm control --reload-rules 2>/dev/null || true
     as_root udevadm trigger --subsystem-match=misc --sysname-match=uinput 2>/dev/null || true
+    as_root udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
+    [ -e /usr/lib/udev/rules.d/70-smooly-mice.rules ] && MICE_RULE=1   # the package's copy
     if [ "$need_group" = 1 ]; then
         if as_root usermod -aG input "$(id -un)"; then
             RELOGIN=1
@@ -160,14 +176,18 @@ EOF
         fi
         systemctl --user enable smooly.service >/dev/null 2>&1 &&
             say "smooly will start with your session"
-        if [ -z "${RELOGIN:-}" ]; then systemctl --user restart smooly.service 2>/dev/null || true; fi
+        if [ -z "${RELOGIN:-}" ] || [ -n "${MICE_RULE:-}" ]; then systemctl --user restart smooly.service 2>/dev/null || true; fi
     fi
 }
 
 finish_linux() {
     echo
     if [ -n "${RELOGIN:-}" ]; then
-        echo "Log out and back in once (you were added to the input group), then smooly starts by itself."
+        if [ -n "${MICE_RULE:-}" ]; then
+            echo "smooly is smoothing your mouse now. Log out and back in once for keyboard combinations (you were added to the input group)."
+        else
+            echo "Log out and back in once (you were added to the input group), then smooly starts by itself."
+        fi
     else
         echo "Open smooly from your app launcher, or run: smooly"
     fi

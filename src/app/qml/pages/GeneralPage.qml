@@ -3,11 +3,15 @@ import QtQuick.Layouts
 import Smooly
 
 Page {
-    // Shown when the engine can't run (Linux: no access to the input devices; macOS: no
-    // Accessibility permission). Everything else on the page still works.
+    // Shown when the engine can't run (macOS: no Accessibility permission; Linux: no
+    // /dev/uinput), or runs but can't do its job (Linux: it may not read the mice). Silence
+    // would look like smooly working while every scroll passes through untouched.
     Rectangle {
+        id: trouble
+        readonly property var problem: App.engineProblem
+        readonly property string text: App.engineError !== "" ? App.engineError : (problem.text || "")
         Layout.fillWidth: true
-        visible: App.engineError !== ""
+        visible: text !== ""
         implicitHeight: errCol.implicitHeight + 24
         radius: 8
         color: Theme.dark ? "#3a2a1a" : "#fff4e0"
@@ -17,7 +21,7 @@ Page {
             x: 12; y: 12; width: parent.width - 24
             spacing: 8
             Label2 { Layout.fillWidth: true; font.weight: Font.DemiBold; text: "smooly can't reach your mouse yet" }
-            Caption { Layout.fillWidth: true; color: Theme.text; text: App.engineError }
+            Caption { Layout.fillWidth: true; color: Theme.text; text: trouble.text }
             RowLayout {
                 spacing: 8
                 Btn {
@@ -26,9 +30,28 @@ Page {
                     text: "Open Accessibility Settings"
                     onClicked: App.openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                 }
+                Btn {
+                    visible: !!trouble.problem.canFix
+                    primary: true
+                    enabled: !App.fixingAccess
+                    text: App.fixingAccess ? "Waiting for your password…" : "Allow access…"
+                    onClicked: App.fixAccess()
+                }
+                Btn {
+                    id: copyBtn
+                    property bool done: false
+                    visible: (trouble.problem.command || "") !== ""
+                    text: done ? "Copied" : "Copy command"
+                    onClicked: { App.copyText(trouble.problem.command); done = true; copyReset.restart() }
+                    Timer { id: copyReset; interval: 2000; onTriggered: copyBtn.done = false }
+                }
                 Btn { text: "Try again"; onClicked: App.retryEngine() }
             }
-            Caption { visible: App.isMac; Layout.fillWidth: true; text: "smooly checks again by itself when you come back to this window." }
+            Caption {
+                Layout.fillWidth: true
+                text: trouble.problem.relogin ? "After logging back in, smooly starts working by itself."
+                    : "smooly checks again by itself, and starts working as soon as it has access."
+            }
         }
     }
 

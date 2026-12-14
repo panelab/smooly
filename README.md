@@ -16,7 +16,8 @@ One C++ engine per platform, one Qt Quick settings window for all three:
 | A profile per mouse | ✓ | ✓ | ✓ |
 | Pointer speed, custom acceleration curve | ✓ | system setting | curve ✓, speed is the desktop's |
 | Shake to find the pointer | ✓ | system feature | ✓ on Hyprland |
-| Cursor themes, Logitech HID++ (thumb button, SmartShift) | ✓ | | |
+| Cursor themes and pointer size | ✓ | | ✓ (GNOME, KDE, Hyprland, Sway, Cinnamon, MATE) |
+| Logitech HID++ (thumb button, SmartShift) | ✓ | | |
 | Updates | in-app | Releases | Releases |
 
 <!-- Add a screenshot: docs/screenshot.png -->
@@ -84,11 +85,22 @@ The full list, as the Windows build has it. The table above says what each other
   so there's no registry curve and no sign-out. Games that hide or lock the pointer
   get raw movement untouched.
 - **Shake to locate**: wiggle the mouse and the cursor grows so it's easy to find,
-  then eases back. Sensitivity and size are adjustable.
+  then eases back. Sensitivity and size are adjustable. On Windows the zoom runs on a
+  spring (a small overshoot, then it settles) and the arrow leaves a short motion trail
+  while it moves; it's drawn from the theme's largest frame, so it stays sharp.
 
 ### 🎨 Cursor
-- Bundled **cursor themes** (macOS-like light/dark, Linux-sharp, Amber) in
-  **Small / Regular / Large / Extra-Large**, or drop in any `.cur`/`.ani` pack.
+- **14 vector cursor themes**: Onyx (black arrow, white rim, the classic desktop look),
+  Pearl, Graphite, Ocean, Rose, Mint, Sunset, Violet, Neon and high-visibility Contrast,
+  drawn for smooly, plus **HugeIcons** and **Phosphor** (light and dark) built from those
+  open icon sets. Every cursor role is covered: arrow, help, busy, text, resize, move,
+  link (a glove hand), pen, pin, person, open and grabbing hands.
+- **Sharp at any size**: each theme is SVG, rendered to every size from 32 to 256 px, so
+  a big pointer, a 4K screen or shake-to-locate never shows enlarged pixels.
+- **Pointer size slider** (50–400 %), like macOS' Pointer size.
+- **Add cursor pack…**: any Windows `.cur`/`.ani` pack you've downloaded. On Linux smooly
+  converts it into a cursor theme for your desktop.
+- Also bundled: the Bibata themes (macOS-like light/dark, Linux-sharp) and Amber.
 
 ### 🔘 Buttons
 Register middle, back, forward, either tilt direction, the **Logitech thumb
@@ -215,16 +227,23 @@ allow it again.
 
 ### Linux
 `smooly-x.y.z-x86_64.AppImage` runs on any distribution. smooly reads your mouse
-below the compositor, so it needs access to the input devices once:
+below the compositor, so it needs access to the mice once. If it doesn't have it, the
+window and the tray icon say so (and the log: `journalctl --user -u smooly`), and
+**Allow access…** fixes it with your password, working right away, without logging out.
+By hand:
 
 ```sh
-sudo usermod -aG input $USER                                  # read /dev/input/event*
-sudo cp 99-smooly-uinput.rules /etc/udev/rules.d/              # write /dev/uinput
+sudo cp 70-smooly-mice.rules 99-smooly-uinput.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
-# then log out and back in
 ```
 
-Both files are in `smooly-x.y.z-linux-setup-files.tar.gz`, along with a systemd user
+`70-smooly-mice.rules` lets whoever sits at the computer read their **mice** (not
+keyboards), the way logind already hands out `/dev/uinput`. smooly's own Ctrl / Alt +
+wheel actions and key + button combinations also need the keyboard; for those add
+yourself to the `input` group (`sudo usermod -aG input $USER`, then log out and back in).
+That group can read every keyboard, so it's your call.
+
+The rules are in `smooly-x.y.z-linux-setup-files.tar.gz`, along with a systemd user
 unit if you'd rather run it as a service (`systemctl --user enable --now smooly`).
 No root at run time, no kernel module, no compositor patch. Settings live in
 `~/.config/smooly/config.ini`; a config from the old Rust **smooly-linux**
@@ -236,17 +255,17 @@ Pick **one** place to reverse scrolling (smooly or the desktop), not both.
 
 The one-line installer does all of this for the AppImage: it puts it in
 `~/.local/share/smooly`, adds `smooly` to `~/.local/bin` and your app launcher, installs the
-udev rule, adds you to `input` (asks for sudo once) and starts smooly with your session.
+udev rules, adds you to `input` (asks for sudo once) and starts smooly with your session.
 `SMOOLY_UNINSTALL=1` with the same command removes it again.
 
 #### Arch, Omarchy and other Arch-based systems
 `smooly-bin` (the release AppImage, unpacked to `/opt/smooly`) or `smooly` (built from
-source against your Qt) on the AUR. Both install the udev rule, load `uinput` at boot and
-ship the user service. Then:
+source against your Qt) on the AUR. Both install the udev rules (your mice work at once),
+load `uinput` at boot and ship the user service. Then:
 
 ```sh
-sudo usermod -aG input $USER          # log out and back in
 systemctl --user enable --now smooly  # start with your session (Hyprland, KDE, GNOME…)
+sudo usermod -aG input $USER          # optional: keyboard combinations; log out and back in
 ```
 
 #### NixOS
@@ -257,13 +276,13 @@ inputs.smooly.url = "github:panelab/smooly";
 # in your nixosSystem modules
 smooly.nixosModules.default
 {
-  programs.smooly.enable = true;                # app, udev rule, uinput, user service
-  users.users.<you>.extraGroups = [ "input" ];
+  programs.smooly.enable = true;                # app, udev rules (mice), uinput, user service
+  users.users.<you>.extraGroups = [ "input" ];  # optional: keyboard combinations
 }
 ```
 
-`nix run github:panelab/smooly` tries it without installing (it still needs the `input`
-group and `/dev/uinput` access).
+`nix run github:panelab/smooly` tries it without installing (it still needs the udev
+rules, or the `input` group, and `/dev/uinput` access).
 
 #### Other distributions
 Fedora, openSUSE, Debian, Ubuntu, Void and the rest: the AppImage, through the installer
@@ -333,11 +352,28 @@ ctest --test-dir build --output-on-failure
   real kernel through uinput when it can).
 - `installer/`, `packaging/`: Inno Setup, Winget, Scoop, the Linux udev rule,
   systemd unit and desktop entry.
-- `tools/`: cursor building, `btnprobe` (what Windows' hooks see from your mouse).
+- `tools/`: `cursorgen` (the vector cursor themes, see below), the PNG cursor pipeline,
+  `btnprobe` (what Windows' hooks see from your mouse).
+
+### Cursor themes
+
+The themes are drawn in `tools/cursorgen/cursorgen.py`. Git keeps the SVG masters
+(`cursors/<Theme>/svg`, which Linux renders at run time); the Windows `.cur`/`.ani` files
+are rendered from them, in CI before staging, or locally:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install resvg-py pillow
+.venv/bin/python tools/cursorgen/cursorgen.py              # all themes (~25 s on 14 cores)
+.venv/bin/python tools/cursorgen/cursorgen.py --preview sheet.png Onyx
+```
+
+Icon themes take their art from [Iconify](https://iconify.design); fetched icons are kept
+in `tools/cursorgen/icons/` with their licence, so builds work offline.
 
 ---
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). Bundles **Bibata** cursors (GPL-3.0 / OFL 1.1); see
+MIT, see [`LICENSE`](LICENSE). Bundles **Bibata** cursors (GPL-3.0 / OFL 1.1) and cursor
+themes built from **Hugeicons** (MIT) and **Phosphor** (MIT) icons; see
 `cursors/ATTRIBUTION.txt`.

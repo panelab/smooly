@@ -20,6 +20,7 @@
 #include "hypr.h"
 #include "rules.h"
 #include "x11focus.h"
+#include "access.h"
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +30,8 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -96,6 +99,7 @@ public:
     std::vector<std::wstring> runningApps() override;
     std::wstring frontApp() override { std::lock_guard<std::mutex> lk(appMx_); return lastApp_; }
     std::wstring status() override;
+    EngineProblem problem() override { std::lock_guard<std::mutex> lk(accMx_); return problem_; }
     bool isStartupOn() override;
     void setStartup(bool on) override;
 
@@ -140,6 +144,18 @@ private:
     std::vector<std::unique_ptr<Dev>> devs_;
     std::vector<int> kbds_;                     // nodes asked for modifier state
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
+
+    // Why mice aren't driven (access.h): nodes we may not open, mice another program holds,
+    // and what the app is told about it. Written by start() and the input thread.
+    std::mutex accMx_;
+    std::map<std::string, std::string> deniedMice_, busyMice_;   // path -> name
+    std::set<std::string> deniedKbds_;
+    bool uinputDenied_ = false;
+    std::string uinputErr_;
+    EngineProblem problem_;
+    void forgetAccess(const std::string& path);
+    void noteDenied(const std::string& path, int err);
+    void updateProblem();
 
     int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1;
     char stopTag_ = 0, inoTag_ = 0;
@@ -194,9 +210,13 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     ev_ = ev;
     std::string err;
     if (!out_->open(&err)) {
-        if (error) *error = L"smooly can't create its virtual mouse: /dev/uinput isn't writable (" + fromUtf8(err) + L")." + kAccessHelp;
+        { std::lock_guard<std::mutex> lk(accMx_); uinputDenied_ = true; uinputErr_ = err; }
+        updateProblem();
+        if (error) *error = problem().text;
+        if (error && error->empty()) *error = L"smooly can't create its virtual mouse: /dev/uinput isn't writable (" + fromUtf8(err) + L")." + kAccessHelp;
         return false;
     }
+    { std::lock_guard<std::mutex> lk(accMx_); uinputDenied_ = false; uinputErr_.clear(); }
     hyprland_ = hypr::available();
     const char* xdgDesk = std::getenv("XDG_CURRENT_DESKTOP");
     desktop_ = hyprland_ ? "Hyprland" : xdgDesk && *xdgDesk ? xdgDesk : std::getenv("WAYLAND_DISPLAY") ? "Wayland" : std::getenv("DISPLAY") ? "X11" : "unknown";
@@ -212,16 +232,19 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (inofd_ >= 0) { e.data.ptr = &inoTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, inofd_, &e); }
 
     refreshSnapshot();
-    int readable = 0;
-    if (DIR* d = opendir("/dev/input")) {
-        while (dirent* de = readdir(d))
-            if (!std::strncmp(de->d_name, "event", 5) && addDevice(std::string("/dev/input/") + de->d_name)) readable++;
-        closedir(d);
+    // Nodes we may not open are not an error here: updateProblem() says which mice they
+    // are and how to fix it, and the inotify watch picks them up once access is granted.
+    DIR* dir = opendir("/dev/input");
+    if (dir) {
+        while (dirent* de = readdir(dir))
+            if (!std::strncmp(de->d_name, "event", 5)) addDevice(std::string("/dev/input/") + de->d_name);
+        closedir(dir);
     }
-    if (!readable) {
+    updateProblem();
+    if (!dir) {
         running_ = true;      // so stop() tears down what was set up
         stop();
-        if (error) *error = L"smooly can't read any input device in /dev/input." + std::wstring(kAccessHelp);
+        if (error) *error = L"smooly can't open /dev/input (" + fromUtf8(std::strerror(errno)) + L")." + std::wstring(kAccessHelp);
         return false;
     }
     running_ = true;
@@ -264,6 +287,7 @@ void LinuxEngine::stop() {
         for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
         devs_.clear(); kbds_.clear();
     }
+    { std::lock_guard<std::mutex> lk(accMx_); deniedMice_.clear(); busyMice_.clear(); deniedKbds_.clear(); }
     out_->close();
     for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
@@ -328,15 +352,17 @@ bool LinuxEngine::addDevice(const std::string& path) {
         std::lock_guard<std::mutex> lk(devMx_);
         for (auto& d : devs_) if (d->path == path) return true;
     }
+    forgetAccess(path);
     int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) { noteDenied(path, errno); return false; }
     auto d = std::make_unique<Dev>();
     d->path = path;
     if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return true; }
     d->fd = fd;
     d->rd.hiresV = d->caps.hiresV; d->rd.hiresH = d->caps.hiresH;
     epoll_event e{}; e.data.ptr = d.get();
-    if (d->caps.mouse && wantMouse(d->caps) && ioctl(fd, EVIOCGRAB, 1) == 0) {
+    const bool want = d->caps.mouse && wantMouse(d->caps);
+    if (want && ioctl(fd, EVIOCGRAB, 1) == 0) {
         d->grabbed = true;
         e.events = EPOLLIN;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
@@ -346,6 +372,11 @@ bool LinuxEngine::addDevice(const std::string& path) {
         e.events = 0;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
     } else {
+        if (want && errno == EBUSY) {   // another program grabbed it first: say so, don't just pass it by
+            std::lock_guard<std::mutex> lk(accMx_);
+            busyMice_[path] = d->caps.name;
+            std::fprintf(stderr, "smooly: %s (%s) is grabbed by another program\n", path.c_str(), d->caps.name.c_str());
+        }
         ::close(fd); d->fd = -1;      // a mouse we leave alone: listed, not driven
     }
     if (d->caps.mouse) {
@@ -362,9 +393,62 @@ bool LinuxEngine::addDevice(const std::string& path) {
     return true;
 }
 
+void LinuxEngine::forgetAccess(const std::string& path) {
+    std::lock_guard<std::mutex> lk(accMx_);
+    deniedMice_.erase(path); busyMice_.erase(path); deniedKbds_.erase(path);
+}
+
+void LinuxEngine::noteDenied(const std::string& path, int err) {
+    if (err != EACCES && err != EPERM) return;              // ENODEV / ENOENT: it just went away
+    DevCaps c;
+    if (!probeSysfs("/sys/class/input", path.substr(path.rfind('/') + 1), &c)) return;
+    std::lock_guard<std::mutex> lk(accMx_);
+    if (c.mouse && wantMouse(c)) {
+        if (deniedMice_.emplace(path, c.name).second)
+            std::fprintf(stderr, "smooly: can't open %s (%s): %s\n", path.c_str(), c.name.c_str(), std::strerror(err));
+    } else if (c.keyboard) {
+        deniedKbds_.insert(path);
+    }
+}
+
+// Recomputes what the app is told, and logs and announces it only when it changed, so a
+// burst of udev events (or a retry every few seconds) costs no log lines.
+void LinuxEngine::updateProblem() {
+    AccessFacts f;
+    {
+        std::lock_guard<std::mutex> lk(devMx_);
+        for (auto& d : devs_) if (d->grabbed) f.drivenMice++;
+    }
+    {
+        std::lock_guard<std::mutex> lk(accMx_);
+        for (auto& [p, n] : deniedMice_) if (std::find(f.deniedMice.begin(), f.deniedMice.end(), n) == f.deniedMice.end()) f.deniedMice.push_back(n);
+        for (auto& [p, n] : busyMice_) if (std::find(f.busyMice.begin(), f.busyMice.end(), n) == f.busyMice.end()) f.busyMice.push_back(n);
+        f.deniedKeyboards = (int)deniedKbds_.size();
+        f.uinputDenied = uinputDenied_;
+        f.uinputError = uinputErr_;
+    }
+    if (!f.deniedMice.empty() || f.uinputDenied) gatherSystemFacts(&f);   // a few stat()s, only when something is wrong
+    AccessAdvice a = adviseAccess(f);
+    EngineProblem p;
+    p.text = fromUtf8(a.text); p.command = fromUtf8(a.command); p.fixScript = fromUtf8(a.fixScript); p.relogin = a.relogin;
+    {
+        std::lock_guard<std::mutex> lk(accMx_);
+        if (p == problem_) return;
+        const bool had = !problem_.text.empty();
+        problem_ = p;
+        if (!a.text.empty())
+            std::fprintf(stderr, "smooly: %s [groups: %s; input group in /etc/group: %s; mice rule installed: %s]\n",
+                         a.text.c_str(), processGroups().c_str(), f.inGroupFile ? "yes" : "no", f.ruleInstalled ? "yes" : "no");
+        else if (had)
+            std::fprintf(stderr, "smooly: mouse access is fine again\n");
+    }
+    if (ev_.problemChanged) ev_.problemChanged();
+}
+
 void LinuxEngine::removeDevice(Dev* d) {
     bool mouse = d->caps.mouse, grabbed = d->grabbed;
     int fd = d->fd;
+    const std::string path = d->path;              // d is freed below
     {
         std::lock_guard<std::mutex> lk(devMx_);      // out of the lists first, so nobody asks a closed fd
         kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end());
@@ -372,6 +456,8 @@ void LinuxEngine::removeDevice(Dev* d) {
     }
     if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); ::close(fd); }
     if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }   // its release will never come
+    forgetAccess(path);
+    if (mouse) updateProblem();
     if (mouse && ev_.devicesChanged) ev_.devicesChanged();
 }
 
@@ -405,14 +491,16 @@ void LinuxEngine::handleInotify(Dev** gone, int* ng) {
             if (!ie->len || std::strncmp(ie->name, "event", 5)) continue;
             std::string path = std::string("/dev/input/") + ie->name;
             if (ie->mask & IN_DELETE) {
+                forgetAccess(path);
                 std::lock_guard<std::mutex> lk(devMx_);
                 for (auto& d : devs_)
                     if (d->path == path && *ng < 32 && std::find(gone, gone + *ng, d.get()) == gone + *ng) gone[(*ng)++] = d.get();
             } else {
-                addDevice(path);     // IN_CREATE, or IN_ATTRIB once udev has set its permissions
+                addDevice(path);     // IN_CREATE, or IN_ATTRIB once udev has set its permissions (or an ACL)
             }
         }
     }
+    updateProblem();
 }
 
 bool LinuxEngine::readDevice(Dev* d) {
@@ -690,6 +778,14 @@ std::wstring LinuxEngine::status() {
     if (!running_) st = L"Not running. ";
     st += grabbed.empty() ? L"No mouse to drive yet (plug one in and smooly picks it up)." : L"Driving: " + grabbed + L".";
     if (!left.empty()) st += L" Left alone: " + left + L".";
+    {
+        std::lock_guard<std::mutex> lk(accMx_);
+        if (!problem_.text.empty()) st += L" " + problem_.text;
+        if (!deniedKbds_.empty())
+            st += L" smooly can't read your keyboard, so its own Ctrl / Alt / Shift + wheel and key + button actions "
+                  L"don't fire (the app still sees your keys as usual). The input group allows that: "
+                  L"sudo usermod -aG input $USER, then log out and back in.";
+    }
     st += L" Desktop: " + fromUtf8(desktop_.empty() ? "unknown" : desktop_) + L".";
     std::lock_guard<std::mutex> lk(appMx_);
     if (!frontCls_.empty()) st += L" In front: " + fromUtf8(frontCls_) + L".";

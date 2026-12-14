@@ -31,6 +31,7 @@ package() {
   install -Dm644 squashfs-root/usr/share/applications/com.smooly.Smooly.desktop "$pkgdir/usr/share/applications/com.smooly.Smooly.desktop"
   install -Dm644 squashfs-root/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg"
   install -Dm644 99-smooly-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules"
+  [ ! -e 70-smooly-mice.rules ] || install -Dm644 70-smooly-mice.rules "$pkgdir/usr/lib/udev/rules.d/70-smooly-mice.rules"
   install -Dm644 smooly.service "$pkgdir/usr/lib/systemd/user/smooly.service"
   install -dm755 "$pkgdir/usr/lib/modules-load.d"
   echo uinput > "$pkgdir/usr/lib/modules-load.d/smooly.conf"

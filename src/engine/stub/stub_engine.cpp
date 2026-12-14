@@ -3,6 +3,7 @@
 // capability is reported on, so every control on every page gets built and exercised.
 #include "engine.h"
 #include "store.h"
+#include <cstdlib>
 
 namespace {
 class StubEngine : public smooly::Engine {
@@ -31,6 +32,16 @@ public:
     std::wstring frontApp() override { return L"firefox"; }
     std::vector<std::wstring> cursorThemes() override { return { L"System default", L"macOS Light", L"macOS Dark" }; }
     std::wstring status() override { return L"Test engine: no input devices are touched."; }
+    // SMOOLY_FAKE_PROBLEM=1: show the "can't read your mouse" banner (UI tests, screenshots).
+    smooly::EngineProblem problem() override {
+        smooly::EngineProblem p;
+        if (!std::getenv("SMOOLY_FAKE_PROBLEM")) return p;
+        p.text = L"smooly can't read Logitech MX Master 3, so scrolling, acceleration and buttons pass through unchanged. "
+                 L"Allow access lets you (not other users) read mice, not keyboards; it asks for your password once and works right away.";
+        p.command = L"sudo sh -c '...'";
+        p.fixScript = L"true";
+        return p;
+    }
     bool isStartupOn() override { return false; }
     void setStartup(bool) override {}
 private:

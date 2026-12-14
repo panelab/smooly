@@ -28,7 +28,7 @@ ApplicationWindow {
         { name: "Apps",      icon: "apps",    src: "pages/AppsPage.qml" },
         { name: "About",     icon: "info",    src: "pages/AboutPage.qml" }
     ])
-    property int page: App.engineError !== "" ? 0 : 2
+    property int page: App.engineError !== "" || (App.engineProblem.text || "") !== "" ? 0 : 2
     property var built: [false, false, false, false, false, false]
     function show(i) { let b = built.slice(); b[i] = true; built = b }
     // Once the first page is on screen, the rest are built in the background, a slice

@@ -28,6 +28,7 @@ package() {
   cd "$pkgname-$pkgver/packaging/linux"
   # Older tags didn't install these through CMake.
   [ -e "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules" ] || install -Dm644 99-smooly-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules"
+  [ -e "$pkgdir/usr/lib/udev/rules.d/70-smooly-mice.rules" ] || [ ! -e 70-smooly-mice.rules ] || install -Dm644 70-smooly-mice.rules "$pkgdir/usr/lib/udev/rules.d/70-smooly-mice.rules"
   [ -e "$pkgdir/usr/lib/systemd/user/smooly.service" ] || install -Dm644 smooly.service "$pkgdir/usr/lib/systemd/user/smooly.service"
   [ -e "$pkgdir/usr/lib/modules-load.d/smooly.conf" ] || { install -dm755 "$pkgdir/usr/lib/modules-load.d"; echo uinput > "$pkgdir/usr/lib/modules-load.d/smooly.conf"; }
 }

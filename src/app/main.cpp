@@ -24,6 +24,7 @@
 #include <QElapsedTimer>
 #include <QFontDatabase>
 #include <QImage>
+#include <QPainter>
 #include <QTimer>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -151,7 +152,9 @@ public:
         connect(b_, &Backend::masterChanged, this, [this] { syncTray(); });
         connect(b_, &Backend::profilesChanged, this, [this] { rebuildProfileMenu(); });
         connect(b_, &Backend::frontAppChanged, this, [this] { syncTray(); });
-        if (!background || !tray_ || !b_->engineError().isEmpty() || g_firstRun) showWindow();
+        connect(b_, &Backend::engineErrorChanged, this, [this] { syncTray(); });
+        connect(b_, &Backend::engineProblemChanged, this, [this] { syncTray(); });
+        if (!background || !tray_ || !b_->trouble().isEmpty() || g_firstRun) showWindow();
     }
 
     void command(const QString& c) {
@@ -320,6 +323,8 @@ private:
     QQmlApplicationEngine* qml_ = nullptr;
     QQuickWindow* win_ = nullptr;
     QSystemTrayIcon* tray_ = nullptr;
+    QIcon trayIcon_;
+    bool troubleShown_ = false;
     QMenu* menu_ = nullptr;
     QMenu* profMenu_ = nullptr;
     QAction* enabled_ = nullptr;
@@ -340,6 +345,7 @@ private:
 #else
         QIcon icon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg"));   // readable on light and dark panels
 #endif
+        trayIcon_ = icon;
         tray_ = new QSystemTrayIcon(icon, this);
         menu_ = new QMenu();
         menu_->addAction(QStringLiteral("Open smooly…"), this, [this] { showWindow(); });
@@ -368,6 +374,30 @@ private:
         tray_->show();
     }
 
+    // The tray icon with an amber "!" badge: smooly runs but can't do its job.
+    QIcon warningIcon() const {
+        QIcon out;
+        for (int px : { 16, 22, 24, 32, 48, 64 }) {
+            QPixmap pm(px, px);
+            pm.fill(Qt::transparent);
+            QPainter g(&pm);
+            g.setRenderHint(QPainter::Antialiasing);
+            trayIcon_.paint(&g, QRect(0, 0, px, px));
+            const qreal d = px * 0.56;
+            QRectF dot(px - d, px - d, d, d);
+            g.setPen(QPen(QColor(0, 0, 0, 90), px / 32.0 + 0.5));
+            g.setBrush(QColor(0xf5, 0xa6, 0x23));
+            g.drawEllipse(dot.adjusted(0.5, 0.5, -0.5, -0.5));
+            QFont f = g.font(); f.setBold(true); f.setPixelSize(int(d * 0.8));
+            g.setFont(f);
+            g.setPen(QColor(0x1a, 0x12, 0x00));
+            g.drawText(dot, Qt::AlignCenter, QStringLiteral("!"));
+            g.end();
+            out.addPixmap(pm);
+        }
+        return out;   // not a template image on macOS: the badge keeps its colour
+    }
+
     void syncTray() {
         if (!tray_) return;
         bool on = b_->settings()->value("enabled").toBool();
@@ -376,7 +406,13 @@ private:
         ignore_->setVisible(!fa.isEmpty());
         ignore_->setText(QStringLiteral("Ignore %1").arg(b_->frontAppName()));
         QString tip = QStringLiteral("smooly");
-        if (!on) tip += QStringLiteral(" (paused)");
+        const bool trouble = !b_->trouble().isEmpty();
+        if (trouble != troubleShown_) {
+            troubleShown_ = trouble;
+            tray_->setIcon(trouble ? warningIcon() : trayIcon_);
+        }
+        if (trouble) tip += QStringLiteral(": can't reach your mouse. Open smooly to fix it.");
+        else if (!on) tip += QStringLiteral(" (paused)");
         else if (b_->activeProfile() > 0) tip += QStringLiteral(": ") + b_->profiles().value(b_->activeProfile()) + QStringLiteral(" profile");
         tray_->setToolTip(tip);
     }
