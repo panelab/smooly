@@ -192,6 +192,7 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.dblSpeed   = clampIdx(I(L"buttons2", L"dblSpeed",  1), 4, 1);
     c.dragZone   = clampIdx(I(L"buttons2", L"dragZone",  1), 4, 1);
     c.invertDrag = I(L"buttons2", L"invertDrag", 0);
+    c.buttonsOn  = I(L"buttons2", L"buttonsOn",  1);
     c.reverseCS  = I(L"buttons2", L"reverseCS",  0);
     c.autoSpeed  = clampIdx(I(L"buttons2", L"autoSpeed", 1), 3, 1);
     c.deskDist   = clampIdx(I(L"buttons2", L"deskDist",  1), 3, 1);
@@ -345,6 +346,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     f.setInt(L"buttons2", L"dblSpeed",   c.dblSpeed);
     f.setInt(L"buttons2", L"dragZone",   c.dragZone);
     f.setInt(L"buttons2", L"invertDrag", c.invertDrag);
+    f.setInt(L"buttons2", L"buttonsOn",  c.buttonsOn);
     f.setInt(L"buttons2", L"reverseCS",  c.reverseCS);
     f.setInt(L"buttons2", L"autoSpeed",  c.autoSpeed);
     f.setInt(L"buttons2", L"deskDist",   c.deskDist);

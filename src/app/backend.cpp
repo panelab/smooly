@@ -35,6 +35,7 @@ template <size_t N> static QStringList list(const wchar_t* const (&a)[N]) {
 struct Field { const char* name; int Config::* m; int lo, hi; };
 static const Field kFields[] = {
     { "enabled", &Config::enabled, 0, 1 },        { "scrollOn", &Config::scrollOn, 0, 1 },
+    { "buttonsOn", &Config::buttonsOn, 0, 1 },
     { "smoothness", &Config::smoothness, 0, 5 },  { "speedPx", &Config::speedPx, 30, 600 },
     { "glide", &Config::glide, 40, 250 },         { "accelAmt", &Config::accelAmt, 0, 40 },
     { "accelRamp", &Config::accelRamp, 2, 12 },   { "turbo", &Config::turbo, 15, 80 },

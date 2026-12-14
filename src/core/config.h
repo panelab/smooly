@@ -6,6 +6,7 @@
 struct Config {
     int enabled      = 1;   // master on/off: off = every hook path passes input through untouched
     int scrollOn     = 1;   // smooth scrolling on/off (Scrolling page); buttons keep working when off
+    int buttonsOn    = 1;   // button actions on/off (Buttons page, menu): off = every button is a stock button
     int smoothness   = 3;   // 0=Off 1=Low 2=Medium 3=High 4=Very High 5=Buttery
     int speed        = 1;   // legacy preset 0..4; migrated into speedPx on load
     int speedPx      = 150; // wheel units per notch (Speed slider, 30..600; a native notch is 120)

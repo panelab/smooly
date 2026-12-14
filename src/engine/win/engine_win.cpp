@@ -1283,6 +1283,7 @@ static BtnMap* mapAt(int idx) { return (idx >= 0 && idx < (int)g_maps.size()) ? 
 // The map a press belongs to: the most specific one whose modifiers and chord partner
 // match what is held right now (Ctrl + Back beats Back). -1 = none, stay native.
 static int pickMap(int btn, int mods, int with) {
+    if (!g_cfg.buttonsOn) return -1;               // Buttons off: every button is stock
     int best = -1, bestScore = -1;
     for (int i = 0; i < (int)g_maps.size(); i++) {
         const BtnMap& m = g_maps[i];

@@ -5,6 +5,12 @@ import Smooly
 Page {
     id: page
 
+    Check {
+        key: "buttonsOn"
+        text: "Button actions"
+        caption: "Off: every mouse button does what it does without smooly. Your buttons below stay saved."
+    }
+
     // ---- the "+" field: buttons are captured only while the pointer is inside it
     Rectangle {
         id: capture

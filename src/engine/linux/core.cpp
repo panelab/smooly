@@ -90,6 +90,7 @@ double Core::deskMul() const { return kDeskDistMul[clampIdx(s_.deskDist, 3, 1)];
 // The map a press belongs to: the most specific one whose modifiers and chord partner
 // match (Ctrl + Back beats Back). A plain left or right click is never managed.
 int Core::pickMap(int btn, int mods, int with) const {
+    if (!s_.buttonsOn) return -1;                       // Buttons off: every button is stock
     int best = -1, bestScore = -1;
     for (int i = 0; i < (int)maps_.size(); i++) {
         const BtnMap& m = maps_[i];

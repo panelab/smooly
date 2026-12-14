@@ -132,6 +132,8 @@ static int dblMsFor(const BtnMap* m) {
     return (m && m->dblSpd) ? dblMsIdx(clampIdx(m->dblSpd - 1, 4, 1)) : dblMsOf(g_cfg);
 }
 static const BtnMap* mapAt(int i) { return (i >= 0 && i < (int)g_maps.size()) ? &g_maps[i] : nullptr; }
+// The map a press belongs to, or -1 (also while Buttons is switched off: stock buttons).
+static int pickBtn(int btn, int mods, int with) { return g_cfg.buttonsOn ? pickMap(g_maps, btn, mods, with) : -1; }
 
 // The action that gives a remapped button its native click back.
 static int nativeClick(int b) {
@@ -1342,7 +1344,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         if (m_pBtn.load()) { std::lock_guard<std::mutex> p(m_pm); smi = m_pMap; }
         else {
             int pb = (m_held & 2) ? 1 : (m_held & 4) ? 2 : 0;
-            if (pb) smi = pickMap(g_maps, pb, mods, heldOther(pb));
+            if (pb) smi = pickBtn(pb, mods, heldOther(pb));
         }
         if (const BtnMap* m = mapAt(smi)) sa = m->scroll;
         rcs = g_cfg.reverseCS;
@@ -1393,7 +1395,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         int tb = sv > 0 ? 6 : 7;       // axis 2 positive = tilt left
         int a = 0, k = 0; std::wstring t;
         { std::lock_guard<std::mutex> l(g_mutex);
-          if (const BtnMap* m = mapAt(pickMap(g_maps, tb, mods, 0))) { a = m->act[T_CLICK]; k = m->key[T_CLICK]; t = m->txt[T_CLICK]; } }
+          if (const BtnMap* m = mapAt(pickBtn(tb, mods, 0))) { a = m->act[T_CLICK]; k = m->key[T_CLICK]; t = m->txt[T_CLICK]; } }
         if (a) { if (tiltDue(tb == 7 ? 1 : -1)) fire(a, k, t); return NULL; }
     }
 
@@ -1513,7 +1515,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
     int pa = 0, pk = 0, holdAct = 0, holdMs = 0, da = 0; std::wstring pt;
     {
         std::lock_guard<std::mutex> l(g_mutex);
-        int mi = pickMap(g_maps, btn, mods, with);
+        int mi = pickBtn(btn, mods, with);
         const BtnMap* m = mapAt(mi);
         bool needs = m && (m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD]
                            || m->act[T_REL] || m->drag || m->scroll);

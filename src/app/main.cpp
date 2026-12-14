@@ -507,6 +507,8 @@ private:
     QIcon trayIcon_;
     bool troubleShown_ = false;
     QMenu* menu_ = nullptr;
+    QAction* buttonsOn_ = nullptr;
+    QAction* scrollOn_ = nullptr;
     QMenu* profMenu_ = nullptr;
     QAction* enabled_ = nullptr;
     QAction* ignore_ = nullptr;
@@ -588,6 +590,15 @@ private:
         enabled_ = menu_->addAction(QStringLiteral("Enabled"));
         enabled_->setCheckable(true);
         connect(enabled_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("enabled"), on ? 1 : 0); });
+        // Switch each half off on its own, as in the window (Buttons page / Scrolling page).
+        buttonsOn_ = menu_->addAction(QStringLiteral("Buttons"));
+        buttonsOn_->setCheckable(true);
+        connect(buttonsOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("buttonsOn"), on ? 1 : 0); });
+        scrollOn_ = menu_->addAction(QStringLiteral("Smooth scrolling"));
+        scrollOn_->setCheckable(true);
+        connect(scrollOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("scrollOn"), on ? 1 : 0); });
+        connect(menu_, &QMenu::aboutToShow, this, [this] { syncTray(); });   // changed in the window meanwhile
+        menu_->addSeparator();
         ignore_ = menu_->addAction(QString());
         connect(ignore_, &QAction::triggered, this, [this] { qobject_cast<AppsModel*>(b_->apps())->add(b_->frontApp()); });
         profMenu_ = menu_->addMenu(QStringLiteral("Profile"));
@@ -637,6 +648,9 @@ private:
         if (!tray_) return;
         bool on = b_->settings()->value("enabled").toBool();
         enabled_->setChecked(on);
+        buttonsOn_->setChecked(b_->settings()->value("buttonsOn").toBool());
+        scrollOn_->setChecked(b_->settings()->value("scrollOn").toBool());
+        buttonsOn_->setEnabled(on); scrollOn_->setEnabled(on);   // both follow the master switch
         QString fa = b_->frontApp();
         ignore_->setVisible(!fa.isEmpty());
         ignore_->setText(QStringLiteral("Ignore %1").arg(b_->frontAppName()));
