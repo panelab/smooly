@@ -30,3 +30,8 @@ target_compile_definitions(linux_cursors_test PRIVATE SMOOLY_SOURCE_DIR="${PROJE
 target_link_libraries(linux_cursors_test PRIVATE smooly_core Qt6::Core Qt6::Gui Qt6::Svg)
 add_test(NAME linux_cursors COMMAND linux_cursors_test)
 set_tests_properties(linux_cursors PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+
+add_executable(linux_shakecursor_test shakecursor_test.cpp)
+target_link_libraries(linux_shakecursor_test PRIVATE smooly_engine_linux ${CMAKE_DL_LIBS})
+target_compile_options(linux_shakecursor_test PRIVATE -Wall -Wextra)
+add_test(NAME linux_shakecursor COMMAND linux_shakecursor_test)

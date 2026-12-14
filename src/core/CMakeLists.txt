@@ -1,5 +1,5 @@
 # Portable settings model, INI storage, scroll physics and shape recognition.
-add_library(smooly_core STATIC ini.cpp store.cpp)
+add_library(smooly_core STATIC ini.cpp store.cpp pixscale.cpp)
 target_include_directories(smooly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(smooly_core PUBLIC SMOOLY_VERSION="${PROJECT_VERSION}")
 if(MSVC)

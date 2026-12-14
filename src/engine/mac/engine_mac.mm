@@ -1011,7 +1011,7 @@ void MacEngine::updateMoveTap() {
     else if (m_pBtn.load() && m_pBtn.load() <= 2) want = true;   // retype the swallowed button's drags
     else {
         std::lock_guard<std::mutex> l(g_mutex);
-        want = g_cfg.stopMove && m_glideWheel;
+        want = m_glideWheel;            // moving away stops a glide (sooner with stopMove)
     }
     if (want != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, want); m_moveOn = want; }
 }
@@ -1047,10 +1047,12 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     }
     if (!pb) {   // "Moving the mouse stops the glide"
         m_moveSinceNotch += std::abs(dx) + std::abs(dy);
-        if (m_moveSinceNotch > 24.0) {
-            m_moveSinceNotch = -1e12;   // once per glide
+        if (m_moveSinceNotch > kGlideNudgePx) {
             std::lock_guard<std::mutex> l(g_mutex);
-            if (g_cfg.stopMove && m_glideWheel) { stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; }
+            if (m_moveSinceNotch > (g_cfg.stopMove ? kGlideNudgePx : kGlideLeavePx)) {
+                m_moveSinceNotch = -1e12;   // once per glide
+                if (m_glideWheel) { stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; }
+            }
         }
         updateMoveTap();   // switches this tap off once the glide is over
         return ev;

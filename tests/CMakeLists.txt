@@ -18,3 +18,6 @@ add_executable(sigcheck_test sigcheck_test.cpp ${PROJECT_SOURCE_DIR}/src/app/sig
 target_include_directories(sigcheck_test PRIVATE ${PROJECT_SOURCE_DIR}/src/app ${PROJECT_SOURCE_DIR}/third_party/tweetnacl)
 target_link_libraries(sigcheck_test PRIVATE Qt6::Core)
 add_test(NAME sigcheck COMMAND sigcheck_test)
+add_executable(pixel_test pixel_test.cpp)
+target_link_libraries(pixel_test PRIVATE smooly_core)
+add_test(NAME pixel COMMAND pixel_test)

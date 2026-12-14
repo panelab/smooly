@@ -57,6 +57,8 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <tlhelp32.h>
 #include "hidpp.h"
 #include "touch.h"
+#include "ease.h"
+#include "pixscale.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -157,7 +159,6 @@ static std::atomic<int>      g_dragCmd{0};     // 1 desktop-left · 2 desktop-ri
 static std::atomic<bool>     g_grabWant{false};    // hook: a Grab (hand-pan) drag is active
 static std::atomic<bool>     g_grabApplied{false}; // anim: the hand cursor is currently installed
 static void ApplyGrabCursor();     // install a Figma-style grab hand as every cursor (anim thread)
-static void ReleaseGrabCursor();   // restore the theme cursors when the grab ends
 static int      g_lastClickBtn = 0; static LONGLONG g_lastClickAt = 0;   // click cycle (hook only)
 static int      g_clickLevel   = 0;                 // click level: 1 single, 2 double, 3 triple (hook only)
 static LONG     g_dragLastX = 0, g_dragLastY = 0; static int g_dragTotal = 0, g_dragAccX = 0;  // drag (hook only)
@@ -201,13 +202,15 @@ static LONG                   g_cDownX = 0, g_cDownY = 0;
 static std::atomic<ULONGLONG> g_copyDeadline{0};    // GetTickCount64() at which to fire the deferred Ctrl+C (0 = none)
 static HHOOK    g_kbHook     = nullptr;             // persistent low-level keyboard hook (C-key tracking)
 
-// shake-to-locate state (touched only by the animation thread, except g_bigUntil)
+// shake-to-locate state (touched only by the pointer-effects thread, except g_bigUntil / g_findReq)
 static std::atomic<LONGLONG> g_bigUntil{0};    // keep cursor big until this tick
 static std::atomic<bool>     g_findReq{false}; // "Find cursor" action: grow even with shake-to-locate off
 static double g_shakeScale = 1.0;              // current eased zoom factor
 static bool   g_cursorBig  = false;            // are the system cursors currently scaled?
 static bool   g_othersBig  = false;            // have the non-arrow cursors been set big?
-static double g_shakeVel   = 0.0;              // the zoom spring's speed (scale per second)
+static HANDLE g_fxWake     = nullptr;          // pokes the pointer-effects thread (shake, grab hand)
+static std::atomic<int> g_themeGen{0};         // bumped whenever the scheme or its size is (re)applied
+static void wakeFx() { if (g_fxWake) SetEvent(g_fxWake); }
 static long long g_lastShakeKey = 0;           // last applied arrow (size, trail): throttles re-applies
 static POINT  g_trailLast  = {};               // pointer position last frame, for the motion trail
 static bool   g_trailHave  = false;
@@ -783,33 +786,19 @@ static CursorArt ExtractCursorArt(HCURSOR src) {
     return art;
 }
 
-// `art` redrawn `targetPx` wide (GDI+ high-quality bicubic, edges clamped so nothing dark
+// `art` redrawn `targetPx` wide (src/core/pixscale.cpp: Lanczos when shrinking, Catmull-Rom
+// plus an unsharp mask sized to the scale when enlarging, edges clamped so nothing dark
 // bleeds in). The source is the largest frame a theme ships (256 px for smooly's own
-// themes), so this almost always shrinks: no enlarged pixels.
+// themes), so this almost always shrinks; when it has to enlarge, edges stay crisp
+// instead of smearing over `scale` pixels as GDI+'s bicubic does.
 static CursorArt ScaleArt(const CursorArt& art, int targetPx) {
     CursorArt out;
     if (!art.ok() || targetPx < 1) return out;
     double scale = (double)targetPx / art.w;
-    int w = targetPx, h = (int)(art.h * scale + 0.5);
-    if (h < 1) h = 1;
-    Gdiplus::Bitmap srcBmp(art.w, art.h, art.w * 4, PixelFormat32bppARGB, const_cast<BYTE*>(art.px.data()));
-    Gdiplus::Bitmap dst(w, h, PixelFormat32bppARGB);
-    {
-        Gdiplus::Graphics g(&dst);
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-        Gdiplus::ImageAttributes ia;
-        ia.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-        g.DrawImage(&srcBmp, Gdiplus::Rect(0, 0, w, h), 0, 0, art.w, art.h, Gdiplus::UnitPixel, &ia);
-    }
-    Gdiplus::Rect rc(0, 0, w, h);
-    Gdiplus::BitmapData bd;
-    if (dst.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) return out;
-    out.px.resize((size_t)w * h * 4);
-    for (int y = 0; y < h; y++)
-        memcpy(out.px.data() + (size_t)y * w * 4, (BYTE*)bd.Scan0 + (size_t)y * bd.Stride, (size_t)w * 4);
-    dst.UnlockBits(&bd);
+    int w = targetPx, h = std::max(1, (int)(art.h * scale + 0.5));
+    if (w == art.w && h == art.h) return art;
+    out.px = smooly::pix::resample(art.px.data(), art.w, art.h, w, h, false);
+    if (out.px.empty()) return CursorArt();
     out.w = w; out.h = h;
     out.hotX = art.hotX * scale; out.hotY = art.hotY * scale;
     return out;
@@ -817,7 +806,7 @@ static CursorArt ScaleArt(const CursorArt& art, int targetPx) {
 
 static HCURSOR CursorFromScaled(const CursorArt& a) {
     if (!a.ok()) return nullptr;
-    int hx = std::clamp((int)a.hotX, 0, a.w - 1), hy = std::clamp((int)a.hotY, 0, a.h - 1);
+    int hx = std::clamp((int)std::lround(a.hotX), 0, a.w - 1), hy = std::clamp((int)std::lround(a.hotY), 0, a.h - 1);
     return CursorFromARGB(a.px.data(), a.w, a.h, hx, hy);
 }
 static HCURSOR CursorFromArt(const CursorArt& art, int targetPx) { return CursorFromScaled(ScaleArt(art, targetPx)); }
@@ -913,9 +902,11 @@ static std::wstring schemeFile(const ThemeRole& r) {
 // The sharpest art for a role: the biggest frame of the scheme's .cur file, so growing the
 // cursor (shake to locate, a size above the scheme's) shrinks a large image instead of
 // enlarging the small one on screen. Falls back to the cursor on screen.
+static std::wstring sharpestSibling(const std::wstring& path, const ThemeRole& r, int* big);
 static CursorArt RoleArt(const ThemeRole& r, int shownPx) {
     std::wstring path = schemeFile(r);
-    int big = path.empty() ? 0 : largestCurFrame(path);
+    int big = 0;
+    if (!path.empty()) path = sharpestSibling(path, r, &big);
     if (big > shownPx) {
         HCURSOR hi = (HCURSOR)LoadImageW(nullptr, path.c_str(), IMAGE_CURSOR, big, big, LR_LOADFROMFILE);
         CursorArt art = ExtractCursorArt(hi);
@@ -967,7 +958,7 @@ static void DetectShake(const MSLLHOOKSTRUCT* ms) {
             if (t != 0 && ticksToMs(now - t) <= kShakeWindowMs) cnt++;
         if (cnt >= kShakeSensRev[clampIdx(g_cfg.shakeSens, 3, 1)]) {
             g_bigUntil.store(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000);
-            if (g_wake) SetEvent(g_wake);      // unpark the anim thread to run the zoom
+            wakeFx();                          // unpark the pointer-effects thread to run the zoom
         }
     }
     sSign = sign;
@@ -1134,6 +1125,57 @@ static std::wstring resolveFile(const std::wstring& dir, const ThemeRole& r) {
     return r.file;
 }
 
+// Packs often ship each size as its own folder of single-size files (Normal\, Large\,
+// Extra Large\ ...), and the scheme points at one of them. Growing the pointer should
+// draw from the biggest art the pack has, not enlarge the one in use: this returns the
+// same role's file with the largest frame among the folders next to `path`'s own, and
+// that frame's width in *big. Only folders whose name reads as a size are searched, so a
+// flat folder like C:\Windows\Cursors never makes us scan its parent. Cached per path.
+static bool sizeFolderName(std::wstring n) {
+    n = lowerW(n);
+    static const wchar_t* const kWords[] = { L"small", L"normal", L"regular", L"medium", L"default", L"large",
+                                             L"big", L"huge", L"xl", L"xxl", L"hd", L"hidpi", L"retina" };
+    for (auto w : kWords) if (n.find(w) != std::wstring::npos) return true;
+    for (wchar_t c : n) if (c >= L'0' && c <= L'9') return true;   // 32px, 64x64, 2x, 150%
+    return false;
+}
+static std::wstring sharpestSibling(const std::wstring& path, const ThemeRole& r, int* big) {
+    static std::mutex mx;
+    static std::vector<std::pair<std::wstring, std::pair<std::wstring, int>>> cache;
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        for (auto& e : cache) if (e.first == path) { *big = e.second.second; return e.second.first; }
+    }
+    std::wstring best = path;
+    int bestPx = largestCurFrame(path);
+    size_t s1 = path.find_last_of(L"\\/");
+    size_t s0 = s1 == std::wstring::npos || s1 == 0 ? std::wstring::npos : path.find_last_of(L"\\/", s1 - 1);
+    if (bestPx > 0 && s0 != std::wstring::npos && sizeFolderName(path.substr(s0 + 1, s1 - s0 - 1))) {
+        const std::wstring parent = path.substr(0, s0), file = path.substr(s1 + 1);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((parent + L"\\*").c_str(), &fd);
+        int seen = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+                if (++seen > 16) break;
+                const std::wstring dir = parent + L"\\" + fd.cFileName;
+                if (!sizeFolderName(fd.cFileName) || !hasCursorFiles(dir)) continue;
+                std::wstring cand = dir + L"\\" + file;
+                if (!fileExists(cand)) cand = dir + L"\\" + resolveFile(dir, r);
+                const int px = fileExists(cand) ? largestCurFrame(cand) : 0;
+                if (px > bestPx) { bestPx = px; best = cand; }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    std::lock_guard<std::mutex> lk(mx);
+    if (cache.size() > 64) cache.clear();
+    cache.push_back({ path, { best, bestPx } });
+    *big = bestPx;
+    return best;
+}
+
 // The theme and pointer size (percent) the app last set. g_cfg.theme is a string the app's
 // thread writes, so the anim and control threads copy it under g_mutex (callers must not
 // hold it).
@@ -1160,6 +1202,7 @@ struct ResidualCursor { std::wstring path; int target = 0; HCURSOR master = null
 static ResidualCursor g_residual[kNumRoles];
 static std::mutex     g_residualMx;   // control thread (theme change) and anim thread (reassert)
 static void ApplyResidualScale() {
+    g_themeGen.fetch_add(1);
     std::wstring theme; int pct = 100; themeSnap(theme, pct);
     if (pct == 100) return;
     std::lock_guard<std::mutex> lk(g_residualMx);
@@ -1182,7 +1225,9 @@ static void ApplyResidualScale() {
 }
 // Reload the active theme from the registry, then reapply the size scaling.
 static void ReassertCursors() {
-    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_SENDCHANGE);
+    // No SPIF_SENDCHANGE: the scheme itself didn't change, so there is nothing to tell
+    // every window on the desktop about (that broadcast stalls whatever is scrolling).
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
     ApplyResidualScale();
 }
 
@@ -1223,6 +1268,7 @@ static bool ApplyCursorTheme(const std::wstring& name) {
     }
     RegCloseKey(k);
     if (ok) {
+        g_themeGen.fetch_add(1);
         SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
         ApplyResidualScale();   // apply the chosen size (e.g. Small) on top of the base scheme
     }
@@ -1532,7 +1578,7 @@ static int gestSlot(const BtnMap* m, double dx, double dy) {
 // grab, precision...) without firing anything. Hook thread.
 static void dropPressEffects() {
     if (int hb = g_holdHeldBtn.exchange(0)) { g_btnRelease.store(hb); }
-    g_modWant.store(0); g_autoOn.store(false); g_grabWant.store(false); g_autoClickHeld.store(false);
+    g_modWant.store(0); g_autoOn.store(false); g_grabWant.store(false); wakeFx(); g_autoClickHeld.store(false);
     if (g_precSaved) { SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)g_precSaved, 0); g_precSaved = 0; }
     int da = g_pDragAction.load();
     if (da == 7 || da == 8 || da == 14) overlay(0);
@@ -1711,7 +1757,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (g_dragTotal >= zone || g_pDragged.load()) {
                     bool first = !g_pDragged.exchange(true);
                     if (da == 1 || da == 2) {      // pan: Scroll (1) frozen-cursor · Grab (2) cursor follows
-                        if (da == 2 && first) g_grabWant.store(true);   // Grab shows the hand cursor
+                        if (da == 2 && first) { g_grabWant.store(true); wakeFx(); }   // Grab shows the hand cursor
                         // Feed the drag through the smooth engine with a SHORT glide so the content
                         // tracks the hand tightly, and track velocity for the release coast.
                         // Pan speed follows the Scrolling page's Speed (150 = 1:1 with the tuning).
@@ -1794,11 +1840,11 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             break;                                 // held: pass move, don't shake
         }
         if (!injected) DetectShake(ms);             // real hand movement only
-        if (!injected && g_cfg.stopMove) {          // "Moving the mouse stops the glide"
+        if (!injected) {                            // moved away (or "Moving the mouse stops the glide")
             static POINT s_lastMv = { LONG_MIN, 0 };
             if (s_lastMv.x != LONG_MIN) g_moveSinceNotch += std::abs(ms->pt.x - s_lastMv.x) + std::abs(ms->pt.y - s_lastMv.y);
             s_lastMv = ms->pt;
-            if (g_moveSinceNotch > 24.0) {
+            if (g_moveSinceNotch > (g_cfg.stopMove ? kGlideNudgePx : kGlideLeavePx)) {
                 g_moveSinceNotch = -1e12;              // once per glide
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (g_glideWheel) { stopAxis(g_axV); stopAxis(g_axH); g_glideWheel = false; }
@@ -1947,7 +1993,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             launchInertia(g_axV, g_dragVY, kInertiaCap);
             launchInertia(g_axH, g_dragVX, kInertiaCap);
         }
-        if (g_grabWant.exchange(false)) wakeAnim();   // end a grab -> anim restores the theme cursors
+        if (g_grabWant.exchange(false)) wakeFx();     // end a grab -> the effects thread restores the cursors
         int act[4] = { 0, 0, 0, 0 }, cmb[4] = { 0, 0, 0, 0 };   // click, double, triple, release-after-hold
         std::wstring txt[4]; int dms = dblMs();
         {
@@ -2535,6 +2581,7 @@ static void PerformSystemAction(int a) {
     case ACT_FIND:
         g_findReq.store(true);
         g_bigUntil.store(nowTicks() + (LONGLONG)kShakeHoldMs * 3 / 2 * g_qpcFreq / 1000);
+        wakeFx();
         break;
     case ACT_PRECISION: TogglePrecision(); break;
     case ACT_PAUSE: if (g_wnd) PostMessageW(g_wnd, WM_APP_TOGGLE, 0, 0); break;
@@ -2777,84 +2824,6 @@ static void AnimationLoop() {
             if (pa) performAct(pa, pc, t);
         }
 
-        // shake-to-locate: zoom the cursor on a spring (a small overshoot growing, none
-        // settling back), with a motion trail behind the arrow while it moves.
-        {
-            const double shakeF = g_cfg.shakeZoom / 100.0;
-            bool wantBig  = (g_cfg.shake || g_findReq.load()) && (g_bigUntil.load() > cur);
-            if (!wantBig) g_findReq.store(false);
-            double target = wantBig ? shakeF : 1.0;
-            if (g_shakeScale > 1.0 || wantBig) {
-                const double zeta = wantBig ? kShakeGrowDamping : kShakeShrinkDamping;
-                const double damp = 2.0 * zeta * std::sqrt(kShakeSpringK);
-                for (double rem = std::min(dt, 0.1); rem > 1e-6; ) {   // small fixed steps: stable at any refresh rate
-                    double h = std::min(rem, 1.0 / 480.0);
-                    g_shakeVel += (kShakeSpringK * (target - g_shakeScale) - damp * g_shakeVel) * h;
-                    g_shakeScale += g_shakeVel * h;
-                    rem -= h;
-                }
-                if (std::fabs(target - g_shakeScale) < 0.01 && std::fabs(g_shakeVel) < 0.08) { g_shakeScale = target; g_shakeVel = 0.0; }
-                if (!wantBig && g_shakeScale < 1.02) { g_shakeScale = 1.0; g_shakeVel = 0.0; }
-            }
-
-            // pointer velocity (px/s), smoothed over a few frames
-            POINT pt; GetCursorPos(&pt);
-            if (g_trailHave && dt > 0) {
-                double k = 1.0 - std::exp(-dt * 30.0);
-                g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
-                g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
-            }
-            g_trailLast = pt; g_trailHave = true;
-
-            if (g_shakeScale <= 1.0) {
-                if (g_cursorBig) {
-                    FreeShakeBase(); ReassertCursors();
-                    g_cursorBig = false; g_othersBig = false; g_lastShakeKey = 0; g_trailHave = false; g_trailVX = g_trailVY = 0.0;
-                }
-            } else {
-                if (!g_cursorBig) { CaptureShakeBase(); g_cursorBig = true; }   // stable base, captured once
-                int px = (int)(g_shakeShown[0] * g_shakeScale + 0.5);
-                // Trail: as long as the arrow travels in ~25 ms, at most its own width,
-                // pointing back where it came from. Quantised (3 px, 15 degrees) so a
-                // steady shake doesn't rebuild the cursor for every pixel.
-                double speed = std::hypot(g_trailVX, g_trailVY);
-                int len = (int)std::min(speed * 0.025, px * 0.9) / 3 * 3;
-                int ang = 0;
-                if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
-                else len = 0;
-                long long key = (long long)px * 1000000 + len * 1000 + ang;
-                if (key != g_lastShakeKey && g_shakeArt[0].ok()) {
-                    g_lastShakeKey = key;
-                    if (g_shakeScaledPx != px) { g_shakeScaled = ScaleArt(g_shakeArt[0], px); g_shakeScaledPx = px; }
-                    double rad = ang * 3.14159265 / 180.0;
-                    HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))
-                                    : CursorFromScaled(g_shakeScaled);
-                    if (c) SetSystemCursor(c, kThemeRoles[0].ocr);
-                }
-                if (!g_othersBig && g_shakeScale > shakeF * 0.5) {   // other roles: once each, one per frame
-                    while (g_shakeNext < kNumRoles && !scalable(kThemeRoles[g_shakeNext])) g_shakeNext++;
-                    if (g_shakeNext < kNumRoles) {
-                        int i = g_shakeNext++;
-                        CaptureShakeRole(i);
-                        if (g_shakeArt[i].ok())
-                            if (HCURSOR c = CursorFromArt(g_shakeArt[i], (int)(g_shakeShown[i] * shakeF + 0.5)))
-                                SetSystemCursor(c, kThemeRoles[i].ocr);
-                    } else {
-                        g_othersBig = true;
-                    }
-                }
-            }
-        }
-
-        // Grab (hand-pan): swap every cursor to a hand while a grab-drag is held, and
-        // restore the theme cursors on release. Gated on !g_cursorBig so a finishing
-        // shake zoom doesn't fight it (it re-applies a frame later once shake settles).
-        {
-            bool want = g_grabWant.load();
-            if (want && !g_grabApplied.load() && !g_cursorBig) { ApplyGrabCursor(); g_grabApplied.store(true); }
-            else if (!want && g_grabApplied.load())            { ReleaseGrabCursor(); g_grabApplied.store(false); }
-        }
-
         double emitV = 0.0, emitH = 0.0;
         bool scrollBusy, whole = false, plain = false;
         {
@@ -2896,8 +2865,8 @@ static void AnimationLoop() {
                     }
                 }
                 if (stop) {
-                    g_axV.rem = g_axV.vel = g_axV.cruise = 0.0;
-                    g_axH.rem = g_axH.vel = g_axH.cruise = 0.0;
+                    stopAxis(g_axV);
+                    stopAxis(g_axH);
                     g_glideWheel = false;
                 }
             }
@@ -2983,14 +2952,12 @@ static void AnimationLoop() {
 
         // Idle park: nothing moving and nothing timed pending -> block on the wake
         // event (the hook signals it) instead of burning 120 frames/s forever.
-        bool busy = scrollBusy || g_shakeScale > 1.0
-                 || ((g_cfg.shake || g_findReq.load()) && g_bigUntil.load() > cur)
+        bool busy = scrollBusy
                  || g_pBtn.load() || g_pendAction.load() || g_gesture.load() || g_actReady.load()
                  || g_zoomDelta.load() || g_dragCmd.load() || g_copyDeadline.load()
                  || g_rawV.load() || g_rawH.load() || g_btnRelease.load() || g_maskKey.load() || g_brightQ.load()
                  || g_undoSteps.load() || g_custSteps.load() || g_appSwSteps.load() || g_appSwEnd.load()
                  || g_autoClickHeld.load() || g_autoClickLatch.load() || g_holdRepNext
-                 || g_grabWant.load() || g_grabApplied.load()
                  || g_tiltCmd.load() || g_volSteps.load() || g_tabSteps.load() || g_deskSteps.load() || g_pageSteps.load()
                  || g_autoOn.load() || g_modWant.load() != g_modApplied
                  || g_rotQ.load() || g_rotOn;
@@ -3024,10 +2991,144 @@ static void AnimationLoop() {
     if (g_modApplied) { SendKey((WORD)g_modApplied, true); g_modApplied = 0; }   // ...or a modifier key
     if (g_appSwAlt) { SendKey(VK_MENU, true); g_appSwAlt = false; }
     if (int sp = g_precToggleSaved.exchange(0)) SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)sp, 0);
-    if (g_grabApplied.load()) { ReleaseGrabCursor(); g_grabApplied.store(false); }
-    if (g_cursorBig) { FreeShakeBase(); RestoreCursors(); g_cursorBig = false; }
     if (hrTimer) CloseHandle(hrTimer);
     timeEndPeriod(1);
+}
+
+// ---------------------------------------------------------------- pointer effects
+// Shake to locate and the grab hand change the system cursors, which means reading cursor
+// files, resampling art and SetSystemCursor calls: a few ms each time. They run here, on
+// their own thread, so a frame of smooth scrolling never waits behind them. Parked on
+// g_fxWake while nothing is happening; while the zoom moves it paces itself to the screen's
+// refresh rate like the scroll loop.
+//
+// The cursors on screen before an effect are kept (CopyCursor) and put back afterwards,
+// instead of reloading the scheme with SPI_SETCURSORS: that reads every cursor file again,
+// and its SPIF_SENDCHANGE broadcast makes every window on the desktop handle
+// WM_SETTINGCHANGE, a visible hitch in whatever is scrolling.
+static HCURSOR g_savedRole[kNumRoles] = {};
+static int     g_savedGen = -1;
+static void SaveRoles() {
+    for (int i = 0; i < kNumRoles; i++) {
+        if (g_savedRole[i]) { DestroyCursor(g_savedRole[i]); g_savedRole[i] = nullptr; }
+        if (scalable(kThemeRoles[i]))
+            g_savedRole[i] = CopyCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(kThemeRoles[i].ocr)));
+    }
+    g_savedGen = g_themeGen.load();
+}
+static void RestoreRoles() {
+    const bool fresh = g_savedGen == g_themeGen.load();   // no theme or size change meanwhile
+    for (int i = 0; i < kNumRoles; i++) {
+        if (!g_savedRole[i]) continue;
+        if (fresh) SetSystemCursor(g_savedRole[i], kThemeRoles[i].ocr);   // takes ownership
+        else DestroyCursor(g_savedRole[i]);
+        g_savedRole[i] = nullptr;
+    }
+    if (!fresh) ReassertCursors();
+    g_savedGen = -1;
+}
+
+static void PointerFxLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    smooly::EasedValue zoom; zoom.reset(1.0);
+    LONGLONG prev = nowTicks(), nextDue = 0, frameTicks = (LONGLONG)(g_qpcFreq / 60.0);
+    while (g_running.load()) {
+        const LONGLONG cur = nowTicks();
+        const double nowMs = ticksToMs(cur), dt = std::min(0.1, ticksToMs(cur - prev) / 1000.0);
+        prev = cur;
+
+        // shake to locate: the zoom follows a bezier curve in time, retargeted from
+        // wherever it is when the shake starts or ends, with a motion trail behind the
+        // arrow while it moves.
+        const double shakeF = std::max(1.0, g_cfg.shakeZoom / 100.0);
+        bool wantBig = (g_cfg.shake || g_findReq.load()) && g_bigUntil.load() > cur && !g_grabApplied.load();
+        if (!wantBig) g_findReq.store(false);
+        if (wantBig) zoom.retarget(shakeF, nowMs, smooly::kShakeGrowMs, smooly::kShakeGrowCurve, shakeF - 1.0);
+        else         zoom.retarget(1.0, nowMs, smooly::kShakeShrinkMs, smooly::kShakeShrinkCurve, shakeF - 1.0);
+        g_shakeScale = zoom.at(nowMs);
+        if (g_shakeScale < 1.0 + 1e-3 && !wantBig) g_shakeScale = 1.0;
+
+        if (g_shakeScale <= 1.0) {
+            if (g_cursorBig) {
+                RestoreRoles(); FreeShakeBase();
+                g_cursorBig = false; g_othersBig = false; g_lastShakeKey = 0; g_trailHave = false; g_trailVX = g_trailVY = 0.0;
+            }
+        } else {
+            POINT pt; GetCursorPos(&pt);                     // pointer velocity (px/s), smoothed
+            if (g_trailHave && dt > 0) {
+                double k = 1.0 - std::exp(-dt * 30.0);
+                g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
+                g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+            }
+            g_trailLast = pt; g_trailHave = true;
+
+            if (!g_cursorBig) { SaveRoles(); CaptureShakeBase(); g_cursorBig = true; }   // stable base, captured once
+            int px = (int)(g_shakeShown[0] * g_shakeScale + 0.5);
+            // Trail: as long as the arrow travels in ~25 ms, at most its own width,
+            // pointing back where it came from. Quantised (3 px, 15 degrees) so a
+            // steady shake doesn't rebuild the cursor for every pixel.
+            double speed = std::hypot(g_trailVX, g_trailVY);
+            int len = (int)std::min(speed * 0.025, px * 0.9) / 3 * 3;
+            int ang = 0;
+            if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
+            else len = 0;
+            long long key = (long long)px * 1000000 + len * 1000 + ang;
+            if (key != g_lastShakeKey && g_shakeArt[0].ok()) {
+                g_lastShakeKey = key;
+                if (g_shakeScaledPx != px) { g_shakeScaled = ScaleArt(g_shakeArt[0], px); g_shakeScaledPx = px; }
+                double rad = ang * 3.14159265 / 180.0;
+                HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))
+                                : CursorFromScaled(g_shakeScaled);
+                if (c) SetSystemCursor(c, kThemeRoles[0].ocr);
+            }
+            if (!g_othersBig && g_shakeScale > 1.0 + (shakeF - 1.0) * 0.5) {   // other roles: once each, one per frame
+                while (g_shakeNext < kNumRoles && !scalable(kThemeRoles[g_shakeNext])) g_shakeNext++;
+                if (g_shakeNext < kNumRoles) {
+                    int i = g_shakeNext++;
+                    CaptureShakeRole(i);
+                    if (g_shakeArt[i].ok())
+                        if (HCURSOR c = CursorFromArt(g_shakeArt[i], (int)(g_shakeShown[i] * shakeF + 0.5)))
+                            SetSystemCursor(c, kThemeRoles[i].ocr);
+                } else {
+                    g_othersBig = true;
+                }
+            }
+        }
+
+        // Grab (hand-pan): every cursor becomes a hand while a grab-drag is held, and the
+        // cursors from before come back on release. Waits for a shake zoom to finish.
+        {
+            bool want = g_grabWant.load();
+            if (want && !g_grabApplied.load() && !g_cursorBig) { SaveRoles(); ApplyGrabCursor(); g_grabApplied.store(true); }
+            else if (!want && g_grabApplied.load())            { RestoreRoles(); g_grabApplied.store(false); }
+        }
+
+        const bool busy = g_cursorBig || wantBig || !zoom.done(nowMs) || g_grabWant.load() != g_grabApplied.load();
+        if (!busy) {
+            nextDue = 0;
+            WaitForSingleObjectEx(g_fxWake, 250, FALSE);
+            prev = nowTicks();
+            continue;
+        }
+        if (nextDue == 0) { frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor()); nextDue = cur + frameTicks; }
+        else { nextDue += frameTicks; if (nextDue < cur) nextDue = cur + frameTicks; }
+        LONGLONG wait = nextDue - nowTicks();
+        if (wait > 0) {
+            if (hrTimer) {
+                LARGE_INTEGER due; due.QuadPart = -((wait * 10000000LL) / g_qpcFreq);
+                SetWaitableTimer(hrTimer, &due, 0, nullptr, nullptr, FALSE);
+                HANDLE hs[2] = { hrTimer, g_fxWake };
+                WaitForMultipleObjectsEx(2, hs, FALSE, 50, FALSE);
+            } else {
+                WaitForSingleObjectEx(g_fxWake, (DWORD)std::max(1.0, ticksToMs(wait)), FALSE);
+            }
+        }
+    }
+    if (g_grabApplied.load()) { RestoreRoles(); g_grabApplied.store(false); }
+    if (g_cursorBig) { FreeShakeBase(); RestoreRoles(); g_cursorBig = false; }
+    for (auto& c : g_savedRole) if (c) { DestroyCursor(c); c = nullptr; }
+    if (hrTimer) CloseHandle(hrTimer);
 }
 
 // ---------------------------------------------------------------- hook thread
@@ -3209,19 +3310,24 @@ static HCURSOR BuildGrabCursor() {
 // Install the grab hand as every (non-animated) cursor role so it shows over any
 // app, exactly like the target would otherwise. SetSystemCursor destroys the
 // handle it's given, so hand each role its own copy.
+// The hand is built once per theme, size and DPI and kept: building it reads the theme's
+// file and resamples 256 px art, which a grab shouldn't pay every time it starts.
 static void ApplyGrabCursor() {
-    HCURSOR hand = BuildGrabCursor();
+    static HCURSOR hand = nullptr;
+    static std::wstring handKey;
+    std::wstring theme; int pct = 100; themeSnap(theme, pct);
+    std::wstring key = theme + L"|" + std::to_wstring(pct) + L"|" + std::to_wstring(GetSystemMetrics(SM_CXCURSOR));
+    if (!hand || key != handKey) {
+        if (hand) DestroyCursor(hand);
+        hand = BuildGrabCursor(); handKey = key;
+    }
     if (!hand) return;
     for (auto& role : kThemeRoles) {
         if (!scalable(role)) continue;
         if (HCURSOR c = CopyCursor(hand)) SetSystemCursor(c, role.ocr);
     }
-    DestroyCursor(hand);
 }
 
-static void ReleaseGrabCursor() {
-    ReassertCursors();   // reload the theme scheme + reapply the chosen size
-}
 
 // ---------------------------------------------------------------- updates (prompts)
 // Run the whole update on a worker thread: no app thread waits on the network. `silent` is
@@ -3312,8 +3418,8 @@ static void SetMaster(bool on, bool save) {
         g_autoClickLatch.store(false);
         PostThreadMessageW(g_hookTid, WM_HOOK_RESET, 0, 0);
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_axV.rem = g_axV.vel = g_axV.cruise = 0.0;
-        g_axH.rem = g_axH.vel = g_axH.cruise = 0.0;
+        stopAxis(g_axV);
+        stopAxis(g_axH);
     }
     if (g_cfg.curve || g_curveApplied) ApplyPointerAll();   // paused: Windows' own pointer feel comes back
     g_applied.enabled = on ? 1 : 0;
@@ -4004,6 +4110,7 @@ public:
         g_wake      = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset anim wake
         g_hookReady = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
         g_curEv     = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_fxWake    = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset pointer-effects wake
         m_hook = std::thread(HookThread, GetModuleHandleW(nullptr));   // input on its own time-critical pump
         WaitForSingleObject(g_hookReady, 3000);
         if (!g_hook) {
@@ -4018,6 +4125,7 @@ public:
             return false;
         }
         m_anim = std::thread(AnimationLoop);
+        m_fx   = std::thread(PointerFxLoop);   // shake zoom and grab hand, off the scroll thread
         m_cur  = std::thread(CursorThread);    // places the pointer for the custom curve
 
         g_ctlReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -4055,7 +4163,8 @@ public:
         g_running.store(false);
         SetEvent(g_wake);                            // unpark the anim thread so it can exit
         PostThreadMessageW(g_hookTid, WM_QUIT, 0, 0);
-        m_anim.join();                               // lets go of held buttons / keys, restores shake / grab cursors
+        m_anim.join();                               // lets go of held buttons / keys
+        SetEvent(g_fxWake); m_fx.join();             // restores shake / grab cursors
         SetEvent(g_curEv); m_cur.join();
         logi::Stop();                                // hand the thumb / wheel-mode buttons back to the mouse
         if (g_curveApplied) { int c = g_cfg.curve; g_cfg.curve = 0; ApplyPointerAll(); g_cfg.curve = c; }
@@ -4147,10 +4256,10 @@ public:
 private:
     void post(UINT msg, WPARAM w = 0) { if (HWND h = g_wnd) PostMessageW(h, msg, w, 0); }
     static void closeHandles() {
-        for (HANDLE* h : { &g_wake, &g_hookReady, &g_curEv, &g_ctlReady }) if (*h) { CloseHandle(*h); *h = nullptr; }
+        for (HANDLE* h : { &g_wake, &g_hookReady, &g_curEv, &g_ctlReady, &g_fxWake }) if (*h) { CloseHandle(*h); *h = nullptr; }
     }
     bool m_started = false;
-    std::thread m_hook, m_anim, m_cur, m_ctl;
+    std::thread m_hook, m_anim, m_fx, m_cur, m_ctl;
 };
 
 } // namespace

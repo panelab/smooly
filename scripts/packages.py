@@ -196,7 +196,10 @@ package() {{
   install -dm755 "$pkgdir/opt/smooly" "$pkgdir/usr/bin"
   cp -a squashfs-root/. "$pkgdir/opt/smooly/"
   chmod -R u+rwX,go+rX,go-w "$pkgdir/opt/smooly"
-  ln -s /opt/smooly/AppRun "$pkgdir/usr/bin/smooly"
+  # A wrapper, not a symlink: AppRun finds its hooks next to $0, so through /usr/bin it
+  # looked in /usr/bin/apprun-hooks/ and exited before the app started.
+  printf '#!/bin/sh\\nexec /opt/smooly/AppRun "$@"\\n' > "$pkgdir/usr/bin/smooly"
+  chmod 755 "$pkgdir/usr/bin/smooly"
   install -Dm644 squashfs-root/usr/share/applications/com.smooly.Smooly.desktop "$pkgdir/usr/share/applications/com.smooly.Smooly.desktop"
   install -Dm644 squashfs-root/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.smooly.Smooly.svg"
   install -Dm644 99-smooly-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules"
