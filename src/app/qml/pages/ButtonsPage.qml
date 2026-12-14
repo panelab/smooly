@@ -27,9 +27,26 @@ Page {
             sourceSize: Qt.size(46 * Screen.devicePixelRatio, 46 * Screen.devicePixelRatio)
             source: Theme.icon("plus", App.capturing ? Theme.accent : Theme.text2)
         }
+        // Tell the engine exactly where the field is on screen, then start capturing. The
+        // place is sent again as the pointer moves over the field, so a page scrolled (or a
+        // window moved) under a resting hover never leaves a stale rectangle behind.
+        function sendRect() {
+            const p = capture.mapToGlobal(0, 0)
+            App.setCaptureRect(p.x, p.y, capture.width, capture.height)
+        }
         HoverHandler {
             id: capHover
-            onHoveredChanged: App.capturing = hovered
+            onHoveredChanged: {
+                if (hovered) capture.sendRect()
+                App.capturing = hovered
+            }
+            onPointChanged: if (hovered) capture.sendRect()
+        }
+        // The page scrolled under a resting pointer: no pointer event, but the field moved.
+        Connections {
+            target: page
+            enabled: capHover.hovered
+            function onContentYChanged() { capture.sendRect() }
         }
         // A plain left or right click is never captured (it reaches this field like any
         // click): say why nothing was added rather than doing nothing.

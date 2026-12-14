@@ -88,6 +88,10 @@ public:
     virtual void setMaster(bool on) = 0;           // master switch: off lets go of everything mid-flight
     virtual void reloadAll() = 0;                  // after Import: everything came from disk again
     virtual void setCapture(bool on) = 0;          // Buttons page open: report presses via `captured`
+    // Where the "+" capture field is on screen, in global points (top-left origin); w <= 0
+    // = unknown. An engine that sees the press position captures only presses inside it, so
+    // a stale hover never swallows gestures made elsewhere in smooly's own window.
+    virtual void setCaptureRect(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
     virtual void applyProfileRules() = 0;          // g_rules changed (tray pin, settings window in front)
     virtual void previewPointerSpeed(int speed) { (void)speed; }   // slider being dragged
 
