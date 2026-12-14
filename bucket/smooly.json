@@ -1,12 +1,12 @@
 {
-    "version": "0.6.11",
+    "version": "0.6.12",
     "description": "Smooth scrolling, button remapping and gestures for any mouse.",
     "homepage": "https://github.com/panelab/smooly",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/panelab/smooly/releases/download/v0.6.11/smooly-0.6.11-portable.zip",
-            "hash": "97f7682e20dacd3a724485d9d09c96fe0aa98ff647951a442e94265514451f1c"
+            "url": "https://github.com/panelab/smooly/releases/download/v0.6.12/smooly-0.6.12-portable.zip",
+            "hash": "2fce5bf8c8e0d5f0c138bd0592b67ea2f433ab0abdb7924b37ba73b1a3890c0e"
         }
     },
     "bin": "smooly.exe",
