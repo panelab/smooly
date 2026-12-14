@@ -173,9 +173,38 @@ jobs:
           # Sparkle compares the bundle version (CMake's project VERSION) with the feed's.
           got=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/src/app/smooly.app/Contents/Info.plist)
           [ "$got" = "${{ steps.ver.outputs.version }}" ] || { echo "::error::project VERSION is $got but the tag is ${{ steps.ver.outputs.version }}"; exit 1; }
-      - name: Disk image
+      # macOS keeps the Accessibility permission only while the app's signature requirement
+      # stays the same. Ad-hoc signatures change with every build (users had to allow smooly
+      # again after each update); one certificate for every release keeps it. Made once with
+      # scripts/mac_signing_cert.sh; see docs/SIGNING.md.
+      - name: Signing certificate
+        id: macsign
+        env:
+          P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: |
-          # Qt copied in, what smooly never loads dropped, the whole bundle signed again (ad-hoc).
+          if [ -z "$P12" ]; then
+            echo "::warning::no MACOS_SIGNING_P12: ad-hoc signature, users must allow Accessibility again after this update"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/smooly-signing.keychain-db"; kpw=$(openssl rand -hex 16)
+          security create-keychain -p "$kpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kpw" "$kc"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          sha=$(security find-certificate -a -Z "$kc" | awk '/SHA-1/ { print $NF; exit }')
+          [ -n "$sha" ] || { echo "::error::certificate not found after import"; exit 1; }
+          echo "identity=$sha" >> "$GITHUB_OUTPUT"
+      - name: Disk image
+        env:
+          SMOOLY_CODESIGN_IDENTITY: ${{ steps.macsign.outputs.identity }}
+        run: |
+          # Qt copied in, what smooly never loads dropped, the whole bundle signed again
+          # (with the release certificate, or ad-hoc without one).
           scripts/mac_bundle.sh build/src/app/smooly.app
           mkdir -p dmg && cp -R build/src/app/smooly.app dmg/ && ln -s /Applications dmg/Applications   # drag to install
           hdiutil create -volname smooly -srcfolder dmg -ov -format UDZO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"

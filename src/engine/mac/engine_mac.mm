@@ -696,11 +696,27 @@ static void hidDeviceCb(void* ctx, IOReturn, void*, IOHIDDeviceRef) { static_cas
 
 static std::wstring otherScrollTools();
 
+// macOS keeps a granted Accessibility entry after the app's signature changes, still
+// switched on but no longer matching, so smooly looks allowed in System Settings and isn't.
+// Without access, drop smooly's own entry before prompting: the prompt then adds a fresh
+// one and turning it on works the first time. Once per launch, only while not allowed.
+static void forgetStaleAccessibilityEntry() {
+    NSString* bundleId = NSBundle.mainBundle.bundleIdentifier;
+    if (!bundleId.length) return;                       // unbundled dev build: no entry by id
+    NSTask* t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tccutil"];
+    t.arguments = @[ @"reset", @"Accessibility", bundleId ];
+    t.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if ([t launchAndReturnError:nil]) [t waitUntilExit];
+}
+
 bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (m_running.load()) return true;
     m_ev = ev;
     // Prompt once per launch; a retry (the Status page's "Check again") just re-checks.
     static bool prompted = false;
+    if (!prompted && !AXIsProcessTrusted()) forgetStaleAccessibilityEntry();
     NSDictionary* opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt : @(!prompted) };
     prompted = true;
     m_trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
