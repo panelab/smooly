@@ -146,6 +146,9 @@ public:
     QString frontAppName() const { return frontAppName_; }    // what the tray menu shows
     bool capturing() const { return capturing_; }
     void setCapturing(bool on);
+    // The "+" field's place on screen (global coordinates), so the engine captures only
+    // presses inside it.
+    Q_INVOKABLE void setCaptureRect(qreal x, qreal y, qreal w, qreal h);
     int lastSeen() const { return lastSeen_; }
     int titleBarInset() const { return titleBarInset_; }
     void setTitleBarInset(int px) { if (px != titleBarInset_) { titleBarInset_ = px; emit titleBarInsetChanged(); } }

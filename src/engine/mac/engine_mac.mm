@@ -667,6 +667,18 @@ public:
     void setMaster(bool on) override;
     void reloadAll() override { settingsChanged(); refreshFront(); }
     void setCapture(bool on) override { m_capture.store(on); }
+    void setCaptureRect(double x, double y, double w, double h) override {
+        std::lock_guard<std::mutex> l(m_capRectMx); m_capRect = CGRectMake(x, y, w, h);
+    }
+    // Capture mode applies to this press: the field is hovered and, when its place is
+    // known, the press is inside it. Qt's global coordinates on macOS are the same points,
+    // top-left origin, as an event's location.
+    bool capturesAt(CGEventRef ev) {
+        if (!m_capture.load()) return false;
+        std::lock_guard<std::mutex> l(m_capRectMx);
+        if (m_capRect.size.width <= 0 || m_capRect.size.height <= 0) return true;
+        return CGRectContainsPoint(CGRectInset(m_capRect, -2, -2), CGEventGetLocation(ev));
+    }
     void applyProfileRules() override { applyRules(); }
     std::vector<DeviceInfo> mice() override;
     std::vector<std::wstring> runningApps() override;
@@ -765,6 +777,8 @@ private:
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_capture{false};
+    std::mutex        m_capRectMx;               // guards m_capRect (UI thread writes, tap thread reads)
+    CGRect            m_capRect = CGRectNull;     // the "+" field on screen; null = unknown
     std::atomic<int>  m_capBtn{0};            // a press taken by capture mode, until its release (tap thread)
     std::atomic<bool> m_capWheeled{false};
     int               m_capCode = 0, m_capMoved = 0;
@@ -1130,7 +1144,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         if (down) m_held |= bit; else m_held &= ~bit;
         const int with = down ? heldOther(btn) : 0;
         // Capture mode (Buttons page open): the next manageable press is reported, not acted on.
-        if (down && m_capture.load() && (btn >= 3 || mods || with)) {
+        if (down && (btn >= 3 || mods || with) && capturesAt(ev)) {
             m_swallowUp |= bit;
             m_capCode = btn | (mods << 4) | (with << 8);
             m_capMoved = 0; m_capWheeled.store(false); m_capBtn.store(btn);
@@ -1751,9 +1765,9 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         double now = nowMs();
         if (tb != m_seenCode || now - m_seenAt > 120.0) {
             m_seenCode = tb; m_seenAt = now;
-            if (m_capture.load() && m_ev.captured) { m_ev.captured(tb | (mods << 4)); if (m_ev.seen) m_ev.seen(); return NULL; }
+            if (capturesAt(ev) && m_ev.captured) { m_ev.captured(tb | (mods << 4)); if (m_ev.seen) m_ev.seen(); return NULL; }
             if (m_ev.seen) m_ev.seen();
-        } else if (m_capture.load()) return NULL;
+        } else if (capturesAt(ev)) return NULL;
     }
 
     // Click + Scroll: the active managed press, or a held left / right with a scroll variant.

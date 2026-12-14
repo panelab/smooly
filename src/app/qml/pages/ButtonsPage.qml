@@ -29,7 +29,13 @@ Page {
         }
         HoverHandler {
             id: capHover
-            onHoveredChanged: App.capturing = hovered
+            onHoveredChanged: {
+                if (hovered) {   // tell the engine exactly where the field is, then start capturing
+                    const p = capture.mapToGlobal(0, 0)
+                    App.setCaptureRect(p.x, p.y, capture.width, capture.height)
+                }
+                App.capturing = hovered
+            }
         }
         // A plain left or right click is never captured (it reaches this field like any
         // click): say why nothing was added rather than doing nothing.

@@ -612,6 +612,7 @@ void Backend::setCapturing(bool on) {
     engine_->setCapture(on);
     emit capturingChanged();
 }
+void Backend::setCaptureRect(qreal x, qreal y, qreal w, qreal h) { engine_->setCaptureRect(x, y, w, h); }
 void Backend::suggestionClicked() {
     if (suggestPattern_.empty()) return;
     apps_->add(W(suggestPattern_), suggestMode_);
