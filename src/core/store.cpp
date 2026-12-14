@@ -109,7 +109,7 @@ void copyGlobals(Config& dst, const Config& src) {
     dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
     dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize; dst.shakeZoom = src.shakeZoom;
     dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
-    dst.lockPointer = src.lockPointer;
+    dst.lockPointer = src.lockPointer; dst.trackpadSwipe = src.trackpadSwipe;
     dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
     dst.exclude = src.exclude; dst.exclMode = src.exclMode; dst.exclProf = src.exclProf;
 }
@@ -282,6 +282,7 @@ void LoadConfig() {
     c.trail      = I(L"buttons2", L"trail", 1);
     c.holdPulse  = I(L"buttons2", L"holdPulse", 1);
     c.lockPointer = I(L"buttons2", L"lockPointer", 0);
+    c.trackpadSwipe = I(L"buttons2", L"trackpadSwipe", 1) ? 1 : 0;
     c.onlyListed = I(L"exclude", L"onlyListed", 0);
     c.logi       = I(L"logitech", L"hidpp", 1) ? 1 : 0;
     c.smartShift = clampIdx(I(L"logitech", L"smartShift", 0), 6, 0);
@@ -421,6 +422,7 @@ PendingSave BuildSave() {
     f.setInt(L"buttons2", L"trail",      g_cfg.trail);
     f.setInt(L"buttons2", L"holdPulse",  g_cfg.holdPulse);
     f.setInt(L"buttons2", L"lockPointer", g_cfg.lockPointer);
+    f.setInt(L"buttons2", L"trackpadSwipe", g_cfg.trackpadSwipe);
     f.setInt(L"logitech", L"hidpp",      g_cfg.logi);
     f.setInt(L"logitech", L"smartShift", g_cfg.smartShift);
     f.removeSection(L"exclude");

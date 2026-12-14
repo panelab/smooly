@@ -52,6 +52,7 @@ struct Config {
     int trail        = 1;   // draw the flick path while a Gesture button is held
     int holdPulse    = 1;   // flash a ring around the cursor when a Hold action fires
     int lockPointer  = 0;   // keep the pointer still during gesture-like Click + Drag actions
+    int trackpadSwipe = 1;  // macOS: Spaces / Mission Control drags move like a trackpad swipe (off = shortcuts)
     int altDrag      = 0;   // Alt + left drag: index into kAltDragNames
     int onlyListed   = 0;   // 1 = smooly only acts in apps on the Apps list ("Use ... settings" rules)
     int stopRev      = 1;   // a notch against a running glide stops it instead of reversing (trackpad touch)
@@ -197,10 +198,12 @@ static inline bool actRepeats(int a) {
 //   7 Brightness · 8 Switch apps (Alt+Tab held until the button is let go) · 9 Undo / redo · 10 per-notch actions (T_SUP / T_SDN)
 //   11 Rotate (a two-finger touch rotation, for apps that take touch gestures)
 //   12 Pinch zoom (a trackpad pinch, eased; macOS)
-static const wchar_t* const kScrollActions[13] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
+//   13 Resize window (wheel up grows the window under the pointer, down shrinks it, around
+//      its centre; macOS)
+static const wchar_t* const kScrollActions[14] = { L"None", L"Horizontal scroll", L"Zoom", L"Fast scroll", L"Volume", L"Switch tabs", L"Switch desktop",
                                                    L"Brightness", L"Switch apps", L"Undo / redo", L"Custom up / down actions", L"Rotate (touch)",
-                                                   L"Pinch zoom" };
-static const int kNumScrollActions = 13;
+                                                   L"Pinch zoom", L"Resize window" };
+static const int kNumScrollActions = 14;
 // Action while the button is held and the mouse is dragged (Click and Drag).
 //   0 None · 1 Scroll (pan) · 2 Grab · 3 Switch desktop · 4 Task View · 5 Navigate · 6 Precision · 7 Gesture
 //   8 Autoscroll · 9 Zoom · 10 Volume · 11 Move window · 12 Resize window
