@@ -28,8 +28,11 @@ openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 7300 \
     -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
 # Legacy (3DES/SHA1) PKCS#12: what macOS's `security import` reads on every version.
-legacy=""; openssl version | grep -q '^OpenSSL 3' && legacy="-legacy"
-openssl pkcs12 -export $legacy -name "smooly self-signed code signing" \
+# OpenSSL 3+ defaults to AES/SHA-256, which it rejects ("MAC verification failed"), so
+# ask for the old algorithms explicitly; LibreSSL has no -legacy and uses them anyway.
+legacy=""; openssl pkcs12 -help 2>&1 | grep -q -- '-legacy' && legacy="-legacy"
+openssl pkcs12 -export $legacy -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
+    -name "smooly self-signed code signing" \
     -inkey "$out/smooly-signing.key" -in "$out/smooly-signing.pem" \
     -out "$out/smooly-signing.p12" -passout "file:$out/password"
 base64 < "$out/smooly-signing.p12" | tr -d '\n' > "$out/smooly-signing.p12.b64"
