@@ -491,6 +491,15 @@ public:
     std::vector<int> unavailableDragActions() const override { return { 6, 11, 12 }; }
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
     std::wstring status() override;
+    // Accessibility switched off while running: the tap goes quiet without an error, so
+    // the app asks every few seconds and restarts the engine (which then reports why).
+    EngineProblem problem() override {
+        if (!m_running.load() || AXIsProcessTrusted()) return {};
+        EngineProblem p;
+        p.text = L"macOS turned off smooly's Accessibility access, so scrolling and buttons pass through unchanged. "
+                 L"Turn smooly on again in System Settings > Privacy & Security > Accessibility.";
+        return p;
+    }
     bool isStartupOn() override;
     void setStartup(bool on) override;
 

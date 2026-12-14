@@ -38,7 +38,7 @@ Page {
         Layout.fillWidth: true
         Layout.topMargin: -6
         horizontalAlignment: Text.AlignHCenter
-        text: App.engineError !== ""
+        text: App.engineError !== "" || (App.engineProblem.text || "") !== ""
               ? "Buttons can be added once smooly can reach your mouse (see General)."
               : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Or <b>double-click</b>, <b>hold</b>, <b>drag</b> or <b>scroll</b> with it there to add that gesture.<br>Hold a key or another mouse button at the same time to add a combination."
     }

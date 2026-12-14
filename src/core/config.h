@@ -34,7 +34,8 @@ struct Config {
     int startup      = 0;   // launch with Windows
     int autoUpdate   = 1;   // check GitHub for a newer release shortly after launch
     std::wstring theme;     // cursor theme name ("" / "Windows Default" = system default)
-    int size         = 1;   // cursor size: 0=Small 1=Regular 2=Large 3=Extra-Large
+    int size         = 1;   // legacy cursor size (0=Small .. 3=Extra-Large), kept for older versions
+    int cursorScale  = 100; // pointer size in percent (Pointer page slider, like macOS' Pointer size)
     int pointerSpeed = 0;   // OS pointer speed 1..20 (0 = leave the system value alone)
     int noAccel      = 0;   // disable "enhance pointer precision" (linear movement)
     int holdDelay    = 1;   // index into kHoldDelayMs  (how long a press must last to count as Hold)
@@ -263,12 +264,14 @@ static const int    kZoomDragPx   = 40;     // Zoom drag: px of vertical travel 
 static const int    kTiltRepeatMs = 300;    // tilt held: repeat its action this often
 static const int    kTiltGapMs    = 120;    // tilt events further apart than this start a new tilt
 
-// Cursor sizes. Regular/Large/Extra-Large are bundled folders; "Small" has no
-// folder and is produced by runtime-downscaling. kSizeScale is the scale applied
-// when there's no native folder for the chosen size (always for Small, and for
-// every non-Regular size of the bare Windows scheme).
+// Cursor sizes. A theme ships Regular/Large/Extra-Large folders (Large and Extra-Large
+// draw the art 1.2x and 1.4x bigger on the same canvas). The pointer size is a percentage
+// (cursorScale): smooly draws each cursor that big from the theme's largest frame. The old
+// size choices map to kSizeScale percent when an older config is read.
 static const wchar_t* const kSizeNames[4] = { L"Small", L"Regular", L"Large", L"Extra-Large" };
-static const double         kSizeScale[4] = { 0.72,     1.0,        1.4,      1.85 };
+static const int            kSizeScale[4] = { 75, 100, 140, 185 };
+static const int            kCursorScaleMin = 50, kCursorScaleMax = 400;
+static const double         kSizeFolderMul[4] = { 1.0, 1.0, 1.2, 1.4 };   // art size in each folder
 
 // Shake-to-locate: detect rapid back-and-forth wiggling and grow the cursor.
 // How much bigger the cursor grows is kShakeSizeMul (Pointer page).
@@ -276,6 +279,11 @@ static const int    kShakeWindowMs     = 600;   // reversals must land within th
 static const int    kShakeHoldMs       = 900;   // stay big this long after the last wiggle
 static const double kShakeGrowRate     = 22.0;  // ease-in speed of the zoom (per second)
 static const double kShakeShrinkRate   = 15.0;  // ease-out speed back to normal (per second)
+// Windows draws the zoom with a spring: it grows with a small overshoot and settles back
+// without one. Stiffness in 1/s^2; damping ratios below 1 overshoot.
+static const double kShakeSpringK      = 380.0;
+static const double kShakeGrowDamping  = 0.6;
+static const double kShakeShrinkDamping = 1.0;
 
 // Scroll physics (curves, drag constants) live in physics.h.
 
@@ -296,7 +304,7 @@ static const wchar_t* const kShakeSensNames[3] = { L"Gentle shake", L"Normal", L
 static const int            kShakeSensRev[3]   = { 2, 3, 4 };         // direction flips needed
 static const int            kShakeSensPx[3]    = { 4, 6, 10 };        // px of travel that counts as a move
 static const wchar_t* const kShakeSizeNames[3] = { L"Small", L"Normal", L"Large" };
-static const double         kShakeSizeMul[3]   = { 2.0, 2.9, 3.8 };
+static const double         kShakeSizeMul[3]   = { 1.8, 2.4, 3.2 };
 
 // Acceleration builds with *sustained* fast scrolling rather than reacting to a
 // single notch, so a short quick flick no longer overshoots. A per-axis counter

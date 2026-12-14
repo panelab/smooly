@@ -70,13 +70,28 @@ Page {
         PopButton {
             id: themeBtn
             minWidth: 180
-            property var themes: App.caps.cursorThemes ? App.cursorThemes() : []
+            property var themes: App.cursorThemesRevision >= 0 && App.caps.cursorThemes ? App.cursorThemes() : []
             model: themes
             currentIndex: Math.max(0, themes.indexOf(App.cursorTheme === "" ? themes[0] : App.cursorTheme))
             onActivated: function (i) { App.cursorTheme = themes[i] }
         }
+        Btn {
+            text: "Add cursor pack…"
+            onClicked: App.addCursorPack()
+        }
     }
-    Choice { visible: App.caps.cursorThemes; key: "size"; text: "Size:" }
+    Caption {
+        visible: App.caps.cursorThemes
+        Layout.fillWidth: true
+        text: "Add any Windows cursor pack (a folder of .cur and .ani files) you've downloaded. smooly lists it here"
+              + (App.platform === "Linux" ? " and converts it for your desktop." : ".")
+    }
+    SliderRow {
+        visible: App.caps.cursorThemes
+        key: "cursorScale"; text: "Pointer size"; from: 50; to: 400; stepSize: 5
+        format: function (v) { return Math.round(v) === 100 ? "Normal" : (v / 100).toFixed(2).replace(/0$/, "") + "×" }
+        caption: "Cursors are drawn from vector art, so every size stays sharp."
+    }
 
     Divider { visible: App.platform === "Windows" }
     Choice {

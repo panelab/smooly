@@ -43,6 +43,17 @@ struct DeviceInfo {
     bool grabbed = false;          // Linux: smooly is driving this mouse right now
 };
 
+// The engine runs, but something keeps it from doing its job (Linux: it can't read the
+// mice; macOS: Accessibility was turned off). Shown in the window and the tray, and logged.
+struct EngineProblem {
+    std::wstring text;        // empty: all is well
+    std::wstring command;     // a terminal line that fixes it (the Copy button); may be empty
+    std::wstring fixScript;   // the same fix as a root shell script (Allow access, via pkexec); may be empty
+    bool relogin = false;     // the fix takes effect after logging out and back in
+    bool operator==(const EngineProblem& o) const { return text == o.text && command == o.command && fixScript == o.fixScript && relogin == o.relogin; }
+    bool operator!=(const EngineProblem& o) const { return !(*this == o); }
+};
+
 struct EngineEvents {
     std::function<void(const std::wstring& text)> notify;               // a tray notification
     // An offer the user can accept by clicking the notification: add `pattern` to the
@@ -58,6 +69,7 @@ struct EngineEvents {
     std::function<void()> profileChanged;                    // the live profile was swapped
     std::function<void()> showSettings;                      // hotkey asked for the settings window
     std::function<void()> devicesChanged;                    // a mouse came or went
+    std::function<void()> problemChanged;                    // problem() has something new to say
 };
 
 class Engine {
@@ -90,6 +102,9 @@ public:
     virtual std::vector<int> unavailableDragActions() const { return {}; }     // kDragActions
     virtual std::vector<int> unavailableScrollActions() const { return {}; }   // kScrollActions
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
+    // What keeps a running (or failed) engine from working, and how to fix it. Also valid
+    // after start() returned false. Cheap: the app may ask every few seconds.
+    virtual EngineProblem problem() { return {}; }
 
     virtual bool isStartupOn() = 0;                        // launch at login
     virtual void setStartup(bool on) = 0;

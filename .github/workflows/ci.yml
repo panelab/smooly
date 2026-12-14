@@ -67,6 +67,7 @@ jobs:
           nix build -L .#smooly
           test -x result/bin/smooly
           test -f result/lib/udev/rules.d/99-smooly-uinput.rules
+          test -f result/lib/udev/rules.d/70-smooly-mice.rules
           test -f result/lib/systemd/user/smooly.service
 
   arch:
@@ -82,6 +83,7 @@ jobs:
           ctest --test-dir build --output-on-failure -E loopback
           DESTDIR=$PWD/pkg cmake --install build
           test -f pkg/usr/lib/udev/rules.d/99-smooly-uinput.rules
+          test -f pkg/usr/lib/udev/rules.d/70-smooly-mice.rules
           test -f pkg/usr/lib/systemd/user/smooly.service
       - name: PKGBUILDs match their .SRCINFO
         run: |
@@ -108,6 +110,16 @@ jobs:
           cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+      # A Python with prebuilt wheels for the pinned Pillow / resvg-py (the runner's own may
+      # be newer than any wheel, and Pillow won't build from source on Windows).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Cursor themes (render the vector themes into .cur / .ani)
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check resvg-py==0.5.0 pillow==11.3.0
+          python tools/cursorgen/cursorgen.py
       - name: Stage
         shell: pwsh
         run: |

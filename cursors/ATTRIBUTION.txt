@@ -35,14 +35,37 @@ permits bundling and commercial use *with attribution*. Add a line here per pack
          Figma Community, CC BY 4.0
          https://www.figma.com/community/file/1218903777001900990/
 
-Bundled Figma-built themes
---------------------------
-HugeIcons = built from "Mouse Icons - Free Download (SVG Icons)" by Hugeicons
-            Figma Community, CC BY 4.0
-            https://www.figma.com/community/file/1485532265283423991/
-            Rendered white-on-dark-halo for on-screen visibility (line-art
-            outlines). Roles: pointer, link, text, help, unavailable, move,
-            vertical/horizontal resize. Others fall back to the Windows default.
+The PNGs in tools/cursor-art came from "Mouse Icons - Free Download (SVG Icons)" by
+Hugeicons (Figma Community, CC BY 4.0,
+https://www.figma.com/community/file/1485532265283423991/); that pipeline now builds
+a theme named "HugeIcons Figma". The bundled HugeIcons themes are the vector ones below.
+
+
+Vector themes (tools/cursorgen)
+===============================
+
+Onyx, Pearl, Graphite, Ocean, Rose, Mint, Sunset, Violet, Neon, Contrast:
+  original art drawn for smooly (MIT, like the rest of smooly).
+
+HugeIcons, HugeIcons Dark:
+  built from Huge Icons by Hugeicons, MIT licence, via Iconify
+  https://github.com/hugeicons/hugeicons  /  https://icon-sets.iconify.design/hugeicons/
+  Roles the set has no icon for (text, link, alternate) use smooly's own shapes.
+
+Phosphor, Phosphor Dark:
+  built from Phosphor Icons, MIT licence, via Iconify
+  https://github.com/phosphor-icons/core
+  The text cursor uses smooly's own I-beam.
+
+The icon data, with each set's licence and author, is kept in tools/cursorgen/icons/.
+
+
+Cursor packs you add yourself
+=============================
+
+"Add cursor pack..." copies a folder you choose into %APPDATA%\smooly\cursors (Windows)
+or ~/.local/share/smooly/cursors (Linux). Those packs stay on your computer and are
+never redistributed by smooly; their licences are between you and their authors.
 
 Note: if a pack's designs imitate Apple's macOS cursors, the Figma license
 covers that file, but Apple's cursor design/trademark is separate — use a

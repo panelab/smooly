@@ -207,7 +207,11 @@ static std::atomic<bool>     g_findReq{false}; // "Find cursor" action: grow eve
 static double g_shakeScale = 1.0;              // current eased zoom factor
 static bool   g_cursorBig  = false;            // are the system cursors currently scaled?
 static bool   g_othersBig  = false;            // have the non-arrow cursors been set big?
-static int    g_lastShakePx = 0;               // last applied arrow size (throttle re-applies)
+static double g_shakeVel   = 0.0;              // the zoom spring's speed (scale per second)
+static long long g_lastShakeKey = 0;           // last applied arrow (size, trail): throttles re-applies
+static POINT  g_trailLast  = {};               // pointer position last frame, for the motion trail
+static bool   g_trailHave  = false;
+static double g_trailVX = 0.0, g_trailVY = 0.0;   // smoothed pointer velocity, px/s
 
 // ------------------------------------------------------------------ control thread
 static std::atomic<HWND>  g_wnd{nullptr};       // the control thread's hidden top-level window
@@ -665,24 +669,31 @@ static void CALLBACK FgProc(HWINEVENTHOOK, DWORD, HWND w, LONG, LONG, DWORD, DWO
 // Every standard system cursor role: theme filename, registry value, OCR id, and
 // whether it's animated (.ani — can't be runtime-scaled without losing animation).
 // Default filenames follow the Bibata/clickgen convention; install.inf overrides.
-struct ThemeRole { const wchar_t* key; const wchar_t* file; const wchar_t* reg; DWORD ocr; bool anim; };
+// `aero` is the file the stock Windows scheme uses for the role (nullptr: built in).
+// Roles with ocr 0 (pen, pin, person) live only in the registry scheme: SetSystemCursor
+// has no id for them, so the runtime scaling below leaves them at the scheme's size.
+struct ThemeRole { const wchar_t* key; const wchar_t* file; const wchar_t* reg; DWORD ocr; bool anim; const wchar_t* aero; };
 static const ThemeRole kThemeRoles[] = {
-    { L"pointer",     L"Pointer.cur",     L"Arrow",       OCR_NORMAL,      false },
-    { L"help",        L"Help.cur",        L"Help",        OCR_HELP,        false },
-    { L"work",        L"Work.ani",        L"AppStarting", OCR_APPSTARTING, true  },
-    { L"busy",        L"Busy.ani",        L"Wait",        OCR_WAIT,        true  },
-    { L"cross",       L"Cross.cur",       L"Crosshair",   OCR_CROSS,       false },
-    { L"text",        L"Text.cur",        L"IBeam",       OCR_IBEAM,       false },
-    { L"unavailable", L"Unavailable.cur", L"No",          OCR_NO,          false },
-    { L"vert",        L"Vert.cur",        L"SizeNS",      OCR_SIZENS,      false },
-    { L"horz",        L"Horz.cur",        L"SizeWE",      OCR_SIZEWE,      false },
-    { L"dgn1",        L"Dgn1.cur",        L"SizeNWSE",    OCR_SIZENWSE,    false },
-    { L"dgn2",        L"Dgn2.cur",        L"SizeNESW",    OCR_SIZENESW,    false },
-    { L"move",        L"Move.cur",        L"SizeAll",     OCR_SIZEALL,     false },
-    { L"alternate",   L"Alternate.cur",   L"UpArrow",     OCR_UP,          false },
-    { L"link",        L"Link.cur",        L"Hand",        OCR_HAND,        false },
+    { L"pointer",     L"Pointer.cur",     L"Arrow",       OCR_NORMAL,      false, L"aero_arrow.cur"   },
+    { L"help",        L"Help.cur",        L"Help",        OCR_HELP,        false, L"aero_helpsel.cur" },
+    { L"work",        L"Work.ani",        L"AppStarting", OCR_APPSTARTING, true,  L"aero_working.ani" },
+    { L"busy",        L"Busy.ani",        L"Wait",        OCR_WAIT,        true,  L"aero_busy.ani"    },
+    { L"cross",       L"Cross.cur",       L"Crosshair",   OCR_CROSS,       false, nullptr             },
+    { L"text",        L"Text.cur",        L"IBeam",       OCR_IBEAM,       false, nullptr             },
+    { L"unavailable", L"Unavailable.cur", L"No",          OCR_NO,          false, L"aero_unavail.cur" },
+    { L"vert",        L"Vert.cur",        L"SizeNS",      OCR_SIZENS,      false, L"aero_ns.cur"      },
+    { L"horz",        L"Horz.cur",        L"SizeWE",      OCR_SIZEWE,      false, L"aero_ew.cur"      },
+    { L"dgn1",        L"Dgn1.cur",        L"SizeNWSE",    OCR_SIZENWSE,    false, L"aero_nwse.cur"    },
+    { L"dgn2",        L"Dgn2.cur",        L"SizeNESW",    OCR_SIZENESW,    false, L"aero_nesw.cur"    },
+    { L"move",        L"Move.cur",        L"SizeAll",     OCR_SIZEALL,     false, L"aero_move.cur"    },
+    { L"alternate",   L"Alternate.cur",   L"UpArrow",     OCR_UP,          false, L"aero_up.cur"      },
+    { L"link",        L"Link.cur",        L"Hand",        OCR_HAND,        false, L"aero_link.cur"    },
+    { L"handwriting", L"Handwriting.cur", L"NWPen",       0,               false, L"aero_pen.cur"     },
+    { L"pin",         L"Pin.cur",         L"Pin",         0,               false, L"aero_pin.cur"     },
+    { L"person",      L"Person.cur",      L"Person",      0,               false, L"aero_person.cur"  },
 };
 static const int kNumRoles = (int)(sizeof(kThemeRoles) / sizeof(kThemeRoles[0]));
+static bool scalable(const ThemeRole& r) { return r.ocr != 0 && !r.anim; }   // SetSystemCursor can resize it
 
 // ------------------------------------------------------------------ shake to locate
 static void RestoreCursors() {   // reload the originals from the active scheme
@@ -713,26 +724,29 @@ static HCURSOR CursorFromARGB(const BYTE* argb, int w, int h, int hotX, int hotY
     return out;
 }
 
-// Build a crisp scaled copy of a cursor from an explicit source handle (NOT the
-// live system cursor — scaling the live one each frame would compound). Recovers
-// true straight alpha by rendering the cursor over black and over white and taking
-// the per-pixel difference, so BOTH alpha and mask cursors (incl. the default Windows
-// arrow) come out with correct transparency — no black box — then bicubic-scales.
-static HCURSOR MakeScaledCursor(HCURSOR src, double scale) {
-    if (!src) return nullptr;
-    ICONINFO ii = {};
-    if (!GetIconInfo(src, &ii)) return nullptr;
+// A cursor's pixels as straight (non-premultiplied) BGRA, top-down, plus its hotspot.
+struct CursorArt {
+    std::vector<BYTE> px;
+    int w = 0, h = 0;
+    double hotX = 0, hotY = 0;
+    bool ok() const { return w > 0 && h > 0 && px.size() == (size_t)w * h * 4; }
+};
 
+// Read a cursor's true straight alpha by rendering it over black and over white and taking
+// the per-pixel difference, so BOTH alpha and mask cursors (incl. the default Windows arrow)
+// come out with correct transparency — no black box.
+static CursorArt ExtractCursorArt(HCURSOR src) {
+    CursorArt art;
+    if (!src) return art;
+    ICONINFO ii = {};
+    if (!GetIconInfo(src, &ii)) return art;
     BITMAP bm = {};
     int baseW = 32, baseH = 32;
     if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm)) { baseW = bm.bmWidth; baseH = bm.bmHeight; }
     else if (ii.hbmMask && GetObject(ii.hbmMask, sizeof(bm), &bm)) { baseW = bm.bmWidth; baseH = bm.bmHeight / 2; }
     if (ii.hbmColor) DeleteObject(ii.hbmColor);
     if (ii.hbmMask)  DeleteObject(ii.hbmMask);
-    int w = (int)(baseW * scale + 0.5), h = (int)(baseH * scale + 0.5);
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
-    int hotX = (int)(ii.xHotspot * scale + 0.5), hotY = (int)(ii.yHotspot * scale + 0.5);
+    art.hotX = ii.xHotspot; art.hotY = ii.yHotspot;
 
     auto renderOn = [&](COLORREF bg, std::vector<BYTE>& out) {
         HDC screen = GetDC(nullptr); HDC mem = CreateCompatibleDC(screen);
@@ -755,50 +769,182 @@ static HCURSOR MakeScaledCursor(HCURSOR src, double scale) {
     renderOn(RGB(0, 0, 0), onBlack);
     renderOn(RGB(255, 255, 255), onWhite);
 
-    std::vector<BYTE> base((size_t)baseW * baseH * 4);   // straight BGRA
-    for (size_t i = 0; i < base.size(); i += 4) {
+    art.px.resize((size_t)baseW * baseH * 4);
+    for (size_t i = 0; i < art.px.size(); i += 4) {
         int d = (onWhite[i] - onBlack[i]) + (onWhite[i + 1] - onBlack[i + 1]) + (onWhite[i + 2] - onBlack[i + 2]);
         int a = 255 - d / 3; if (a < 0) a = 0; else if (a > 255) a = 255;
         for (int c = 0; c < 3; c++) {                    // un-premultiply the over-black color
             int v = a > 0 ? onBlack[i + c] * 255 / a : 0;
-            base[i + c] = (BYTE)(v > 255 ? 255 : v);
+            art.px[i + c] = (BYTE)(v > 255 ? 255 : v);
         }
-        base[i + 3] = (BYTE)a;
+        art.px[i + 3] = (BYTE)a;
     }
+    art.w = baseW; art.h = baseH;
+    return art;
+}
 
-    HCURSOR out = nullptr;
-    Gdiplus::Bitmap srcBmp(baseW, baseH, baseW * 4, PixelFormat32bppARGB, base.data());
+// `art` redrawn `targetPx` wide (GDI+ high-quality bicubic, edges clamped so nothing dark
+// bleeds in). The source is the largest frame a theme ships (256 px for smooly's own
+// themes), so this almost always shrinks: no enlarged pixels.
+static CursorArt ScaleArt(const CursorArt& art, int targetPx) {
+    CursorArt out;
+    if (!art.ok() || targetPx < 1) return out;
+    double scale = (double)targetPx / art.w;
+    int w = targetPx, h = (int)(art.h * scale + 0.5);
+    if (h < 1) h = 1;
+    Gdiplus::Bitmap srcBmp(art.w, art.h, art.w * 4, PixelFormat32bppARGB, const_cast<BYTE*>(art.px.data()));
     Gdiplus::Bitmap dst(w, h, PixelFormat32bppARGB);
     {
         Gdiplus::Graphics g(&dst);
         g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.DrawImage(&srcBmp, 0, 0, w, h);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        Gdiplus::ImageAttributes ia;
+        ia.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        g.DrawImage(&srcBmp, Gdiplus::Rect(0, 0, w, h), 0, 0, art.w, art.h, Gdiplus::UnitPixel, &ia);
     }
     Gdiplus::Rect rc(0, 0, w, h);
     Gdiplus::BitmapData bd;
-    if (dst.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-        std::vector<BYTE> outBits((size_t)w * h * 4);
-        for (int y = 0; y < h; y++)
-            memcpy(outBits.data() + (size_t)y * w * 4, (BYTE*)bd.Scan0 + (size_t)y * bd.Stride, (size_t)w * 4);
-        dst.UnlockBits(&bd);
-        out = CursorFromARGB(outBits.data(), w, h, hotX, hotY);
-    }
+    if (dst.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) return out;
+    out.px.resize((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        memcpy(out.px.data() + (size_t)y * w * 4, (BYTE*)bd.Scan0 + (size_t)y * bd.Stride, (size_t)w * 4);
+    dst.UnlockBits(&bd);
+    out.w = w; out.h = h;
+    out.hotX = art.hotX * scale; out.hotY = art.hotY * scale;
     return out;
 }
 
-// Snapshot the currently-displayed cursors as the stable base for a shake zoom,
-// so every animation frame scales from these (fixed) copies — no compounding.
-static HCURSOR g_shakeBase[16] = {};
-static void CaptureShakeBase() {
-    for (int i = 0; i < kNumRoles; i++)
-        g_shakeBase[i] = CopyCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(kThemeRoles[i].ocr)));
+static HCURSOR CursorFromScaled(const CursorArt& a) {
+    if (!a.ok()) return nullptr;
+    int hx = std::clamp((int)a.hotX, 0, a.w - 1), hy = std::clamp((int)a.hotY, 0, a.h - 1);
+    return CursorFromARGB(a.px.data(), a.w, a.h, hx, hy);
 }
-static void FreeShakeBase() {
-    for (int i = 0; i < kNumRoles; i++) {
-        if (g_shakeBase[i]) DestroyCursor(g_shakeBase[i]);
-        g_shakeBase[i] = nullptr;
+static HCURSOR CursorFromArt(const CursorArt& art, int targetPx) { return CursorFromScaled(ScaleArt(art, targetPx)); }
+
+// Motion blur for the shaken pointer: fading copies of it trail behind along (ox, oy),
+// the offset of the oldest copy, under the pointer itself. The canvas grows to hold the
+// trail and the hotspot moves with the art, so the tip stays exactly where it was.
+static HCURSOR CursorWithTrail(const CursorArt& a, double ox, double oy) {
+    if (!a.ok()) return nullptr;
+    const int kCopies = 7;
+    int padL = ox < 0 ? (int)std::ceil(-ox) : 0, padR = ox > 0 ? (int)std::ceil(ox) : 0;
+    int padT = oy < 0 ? (int)std::ceil(-oy) : 0, padB = oy > 0 ? (int)std::ceil(oy) : 0;
+    int W = a.w + padL + padR, H = a.h + padT + padB;
+    std::vector<float> acc((size_t)W * H * 4, 0.0f);   // premultiplied BGRA
+    auto over = [&](double dx, double dy, float alpha) {
+        int ix = (int)std::lround(padL + dx), iy = (int)std::lround(padT + dy);
+        for (int y = 0; y < a.h; y++) {
+            int ty = iy + y; if (ty < 0 || ty >= H) continue;
+            const BYTE* s = a.px.data() + (size_t)y * a.w * 4;
+            float* d = acc.data() + ((size_t)ty * W + ix) * 4;
+            for (int x = 0; x < a.w; x++, s += 4, d += 4) {
+                int tx = ix + x; if (tx < 0 || tx >= W) continue;
+                float sa = s[3] / 255.0f * alpha;
+                if (sa <= 0.0f) continue;
+                float k = 1.0f - sa;
+                d[0] = s[0] / 255.0f * sa + d[0] * k;
+                d[1] = s[1] / 255.0f * sa + d[1] * k;
+                d[2] = s[2] / 255.0f * sa + d[2] * k;
+                d[3] = sa + d[3] * k;
+            }
+        }
+    };
+    for (int k = kCopies - 1; k >= 1; k--) {             // oldest (faintest) first
+        double t = (double)k / (kCopies - 1);
+        over(ox * t, oy * t, (float)(0.38 * std::pow(1.0 - t * 0.92, 1.6)));
     }
+    over(0, 0, 1.0f);                                      // the pointer itself, solid
+    std::vector<BYTE> out((size_t)W * H * 4);
+    for (size_t i = 0; i < out.size(); i += 4) {           // back to straight alpha
+        float al = acc[i + 3];
+        for (int c = 0; c < 3; c++) out[i + c] = (BYTE)std::clamp(al > 0 ? acc[i + c] / al * 255.0f + 0.5f : 0.0f, 0.0f, 255.0f);
+        out[i + 3] = (BYTE)std::clamp(al * 255.0f + 0.5f, 0.0f, 255.0f);
+    }
+    int hx = std::clamp((int)a.hotX + padL, 0, W - 1), hy = std::clamp((int)a.hotY + padT, 0, H - 1);
+    return CursorFromARGB(out.data(), W, H, hx, hy);
+}
+
+static int cursorWidth(HCURSOR c) {
+    ICONINFO ii = {}; if (!c || !GetIconInfo(c, &ii)) return 0;
+    BITMAP bm = {}; int wd = 0;
+    HBITMAP b = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    if (b && GetObject(b, sizeof(bm), &bm)) wd = bm.bmWidth;
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    return wd;
+}
+
+static bool fileExists(const std::wstring& p);
+
+// The largest frame stored in a .cur file (0 when it isn't one). A .cur directory entry
+// gives each frame's width in one byte, 0 meaning 256.
+static int largestCurFrame(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BYTE buf[6 + 16 * 32] = {}; DWORD got = 0;
+    ReadFile(f, buf, sizeof(buf), &got, nullptr);
+    CloseHandle(f);
+    if (got < 6 || buf[0] || buf[1] || buf[2] != 2 || buf[3]) return 0;   // reserved 0, type 2 = cursor
+    int n = buf[4] | (buf[5] << 8), best = 0;
+    for (int i = 0; i < n && 6 + 16 * (i + 1) <= (int)got; i++) {
+        int w = buf[6 + 16 * i]; if (w == 0) w = 256;
+        if (w > best) best = w;
+    }
+    return best;
+}
+
+// The file the active scheme uses for a role: the registry value Windows itself loads, or
+// for the stock scheme (empty value) the aero file it falls back to.
+static std::wstring schemeFile(const ThemeRole& r) {
+    wchar_t raw[MAX_PATH * 2] = {}; DWORD cb = sizeof(raw) - sizeof(wchar_t);
+    std::wstring path;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", r.reg, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                     nullptr, raw, &cb) == ERROR_SUCCESS && raw[0]) {
+        wchar_t ex[MAX_PATH * 2] = {};
+        path = ExpandEnvironmentStringsW(raw, ex, MAX_PATH * 2) ? ex : raw;
+    } else if (r.aero) {
+        wchar_t win[MAX_PATH] = {};
+        if (GetWindowsDirectoryW(win, MAX_PATH)) path = std::wstring(win) + L"\\Cursors\\" + r.aero;
+    }
+    return (!path.empty() && fileExists(path)) ? path : std::wstring();
+}
+
+// The sharpest art for a role: the biggest frame of the scheme's .cur file, so growing the
+// cursor (shake to locate, a size above the scheme's) shrinks a large image instead of
+// enlarging the small one on screen. Falls back to the cursor on screen.
+static CursorArt RoleArt(const ThemeRole& r, int shownPx) {
+    std::wstring path = schemeFile(r);
+    int big = path.empty() ? 0 : largestCurFrame(path);
+    if (big > shownPx) {
+        HCURSOR hi = (HCURSOR)LoadImageW(nullptr, path.c_str(), IMAGE_CURSOR, big, big, LR_LOADFROMFILE);
+        CursorArt art = ExtractCursorArt(hi);
+        if (hi) DestroyCursor(hi);
+        if (art.ok()) return art;
+    }
+    return ExtractCursorArt(LoadCursorW(nullptr, MAKEINTRESOURCEW(r.ocr)));
+}
+
+// Shake-to-locate draws every frame from these: each role's sharpest art and the width it
+// had on screen before the zoom (no compounding, and no per-frame file reads or alpha
+// recovery). The arrow is captured when the zoom starts; the other roles one per frame
+// after it (g_shakeNext), so no single frame pays for all of them.
+static CursorArt g_shakeArt[kNumRoles];
+static int       g_shakeShown[kNumRoles] = {};
+static int       g_shakeNext = 1;
+static CursorArt g_shakeScaled;        // the arrow at g_shakeScaledPx, reused while only the trail changes
+static int       g_shakeScaledPx = 0;
+static void CaptureShakeRole(int i) {
+    if (!scalable(kThemeRoles[i])) return;
+    g_shakeShown[i] = cursorWidth(LoadCursorW(nullptr, MAKEINTRESOURCEW(kThemeRoles[i].ocr)));
+    if (g_shakeShown[i] <= 0) g_shakeShown[i] = GetSystemMetrics(SM_CXCURSOR);
+    g_shakeArt[i] = RoleArt(kThemeRoles[i], (int)(g_shakeShown[i] * kShakeSizeMul[2]));
+}
+static void CaptureShakeBase() { CaptureShakeRole(0); g_shakeNext = 1; }
+static void FreeShakeBase() {
+    for (int i = 0; i < kNumRoles; i++) { g_shakeArt[i] = CursorArt(); g_shakeShown[i] = 0; }
+    g_shakeNext = 1;
+    g_shakeScaled = CursorArt(); g_shakeScaledPx = 0;
 }
 
 // Called on every raw mouse move (hook thread only -> plain statics are safe).
@@ -850,7 +996,12 @@ static std::vector<std::wstring> themeBases() {   // where themes live, bundled 
     return v;
 }
 static bool hasCursorFiles(const std::wstring& dir) {
-    return fileExists(dir + L"\\install.inf") || fileExists(dir + L"\\Pointer.cur");
+    if (fileExists(dir + L"\\install.inf") || fileExists(dir + L"\\Pointer.cur")) return true;
+    WIN32_FIND_DATAW fd;                                       // any pack of .cur files
+    HANDLE h = FindFirstFileW((dir + L"\\*.cur").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return true;
 }
 static bool looksLikeTheme(const std::wstring& dir) {   // flat pack OR one with size subfolders
     if (hasCursorFiles(dir)) return true;
@@ -894,78 +1045,139 @@ static std::vector<std::wstring> scanThemes() {
     }
     return out;
 }
+static std::wstring lowerW(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+
+// The text of an install.inf, UTF-16 or ANSI.
+static std::wstring readInf(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    std::string b; char buf[4096]; DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got && b.size() < (1u << 20)) b.append(buf, got);
+    CloseHandle(f);
+    if (b.size() >= 2 && (unsigned char)b[0] == 0xFF && (unsigned char)b[1] == 0xFE)
+        return std::wstring(reinterpret_cast<const wchar_t*>(b.data() + 2), (b.size() - 2) / 2);
+    int n = MultiByteToWideChar(CP_ACP, 0, b.data(), (int)b.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, b.data(), (int)b.size(), w.data(), n);
+    return w;
+}
+static std::wstring trimInf(std::wstring f) {
+    while (!f.empty() && (f.front() == L' ' || f.front() == L'"' || f.front() == L'\t')) f.erase(f.begin());
+    while (!f.empty() && (f.back() == L' ' || f.back() == L'"' || f.back() == L'\r' || f.back() == L'\t')) f.pop_back();
+    return f;
+}
+
+// File-name words that say which role a cursor is, for packs (like most found online)
+// whose install.inf names the files its own way.
+static const wchar_t* const kRoleWords[][2] = {
+    { L"pointer", L"pointer" }, { L"normal", L"pointer" }, { L"arrow", L"pointer" }, { L"help", L"help" },
+    { L"work", L"work" }, { L"working", L"work" }, { L"appstarting", L"work" }, { L"busy", L"busy" },
+    { L"wait", L"busy" }, { L"precision", L"cross" }, { L"cross", L"cross" }, { L"text", L"text" },
+    { L"beam", L"text" }, { L"handwriting", L"handwriting" }, { L"pen", L"handwriting" },
+    { L"unavailable", L"unavailable" }, { L"vertical", L"vert" }, { L"vert", L"vert" },
+    { L"horizontal", L"horz" }, { L"horz", L"horz" }, { L"diagonal resize 1", L"dgn1" }, { L"dgn1", L"dgn1" },
+    { L"diagonal resize 2", L"dgn2" }, { L"dgn2", L"dgn2" }, { L"move", L"move" },
+    { L"alternate", L"alternate" }, { L"link", L"link" }, { L"hand", L"link" }, { L"pin", L"pin" },
+    { L"person", L"person" },
+};
+
+// The file a pack folder uses for a role: install.inf's [Strings] entry (the clickgen
+// convention), then its registry lines, then the default name, then a file-name guess.
 static std::wstring resolveFile(const std::wstring& dir, const ThemeRole& r) {
     std::wstring inf = dir + L"\\install.inf";
     if (fileExists(inf)) {
-        wchar_t buf[128];
-        GetPrivateProfileStringW(L"Strings", r.key, r.file, buf, 128, inf.c_str());
-        std::wstring f = buf;
-        while (!f.empty() && (f.front() == L' ' || f.front() == L'"')) f.erase(f.begin());
-        while (!f.empty() && (f.back()  == L' ' || f.back()  == L'"')) f.pop_back();
-        if (!f.empty()) return f;
+        wchar_t buf[MAX_PATH];
+        GetPrivateProfileStringW(L"Strings", r.key, L"", buf, MAX_PATH, inf.c_str());
+        std::wstring f = trimInf(buf);
+        if (!f.empty() && fileExists(dir + L"\\" + f)) return f;
+        // HKCU,"Control Panel\Cursors",Arrow,0x00020000,"%10%\%CUR_DIR%\%pointer%"
+        std::wstring text = readInf(inf), want = lowerW(r.reg);
+        size_t start = 0;
+        while (start < text.size()) {
+            size_t end = text.find(L'\n', start);
+            if (end == std::wstring::npos) end = text.size();
+            std::wstring line = text.substr(start, end - start);
+            start = end + 1;
+            if (lowerW(line).find(L"control panel\\cursors\"") == std::wstring::npos) continue;
+            std::vector<std::wstring> fld; size_t a = 0, c;
+            while ((c = line.find(L',', a)) != std::wstring::npos) { fld.push_back(line.substr(a, c - a)); a = c + 1; }
+            fld.push_back(line.substr(a));
+            if (fld.size() < 5 || lowerW(trimInf(fld[2])) != want) continue;
+            std::wstring v = trimInf(fld[4]);
+            size_t sl = v.find_last_of(L'\\');
+            std::wstring last = sl == std::wstring::npos ? v : v.substr(sl + 1);
+            if (last.size() > 2 && last.front() == L'%' && last.back() == L'%') {
+                GetPrivateProfileStringW(L"Strings", last.substr(1, last.size() - 2).c_str(), L"", buf, MAX_PATH, inf.c_str());
+                last = trimInf(buf);
+            }
+            if (!last.empty() && fileExists(dir + L"\\" + last)) return last;
+        }
+    }
+    if (fileExists(dir + L"\\" + r.file)) return r.file;
+    for (auto& w : kRoleWords) {
+        if (wcscmp(w[1], r.key) != 0) continue;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"\\*.*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) break;
+        std::wstring hit;
+        do {
+            std::wstring n = fd.cFileName, ln = lowerW(n);
+            size_t dot = ln.find_last_of(L'.');
+            if (dot == std::wstring::npos) continue;
+            std::wstring ext = ln.substr(dot), base = ln.substr(0, dot);
+            if (ext != L".cur" && ext != L".ani") continue;
+            if (base == w[0] || (wcslen(w[0]) > 4 && base.find(w[0]) != std::wstring::npos)) { hit = n; break; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!hit.empty()) return hit;
     }
     return r.file;
 }
 
-// The theme and size the app last set. g_cfg.theme is a string the app's thread writes,
-// so the anim and control threads copy it under g_mutex (callers must not hold it).
-static void themeSnap(std::wstring& theme, int& size) {
+// The theme and pointer size (percent) the app last set. g_cfg.theme is a string the app's
+// thread writes, so the anim and control threads copy it under g_mutex (callers must not
+// hold it).
+static void themeSnap(std::wstring& theme, int& scalePct) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    theme = g_cfg.theme; size = (g_cfg.size >= 0 && g_cfg.size < 4) ? g_cfg.size : 1;
+    theme = g_cfg.theme;
+    scalePct = std::clamp(g_cfg.cursorScale, kCursorScaleMin, kCursorScaleMax);
 }
 
-// How much to runtime-scale the base (registry) cursors for the chosen size.
-// Native folders (Regular/Large/Extra-Large of a theme) need no scaling; "Small"
-// has no bundled folder so it's scaled down from Regular, and every size of the
-// bare Windows scheme is scaled from the OS defaults.
-static double currentResidual(const std::wstring& theme, int sz) {
-    if (theme.empty() || theme == L"Windows Default") return kSizeScale[sz];
-    std::wstring d = findThemeDir(theme);
-    if (d.empty()) return 1.0;
-    bool native = dirExists(d + L"\\" + kSizeNames[sz]);   // "Small" never has a native folder
-    return native ? 1.0 : kSizeScale[sz];
+// The size folder whose art is nearest the pointer size, for the animated roles (an .ani
+// can't be resized at run time without losing its animation).
+static int animFolderFor(int scalePct) {
+    int best = 1;
+    for (int i = 1; i < 4; i++)
+        if (std::fabs(kSizeFolderMul[i] * 100 - scalePct) < std::fabs(kSizeFolderMul[best] * 100 - scalePct)) best = i;
+    return best;
 }
 
-static int cursorWidth(HCURSOR c) {
-    ICONINFO ii = {}; if (!c || !GetIconInfo(c, &ii)) return 0;
-    BITMAP bm = {}; int wd = 0;
-    HBITMAP b = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
-    if (b && GetObject(b, sizeof(bm), &bm)) wd = bm.bmWidth;
-    if (ii.hbmColor) DeleteObject(ii.hbmColor);
-    if (ii.hbmMask)  DeleteObject(ii.hbmMask);
-    return wd;
-}
-
-// Runtime-scale the current base cursors in place for the chosen size (skips the
-// animated .ani roles). For a downscale we source from the theme's Extra-Large art
-// when available — downscaling from the largest render keeps small cursors crisp.
+// Runtime-scale the scheme's (Regular) cursors to the pointer size. Each one is drawn from
+// the biggest frame of the scheme's file, so any size stays sharp. The results are kept
+// (keyed on file and size) because this runs again after every shake zoom and grab, and
+// redrawing from 256 px art costs a few ms per role; reapplying a kept one costs a copy.
+struct ResidualCursor { std::wstring path; int target = 0; HCURSOR master = nullptr; };
+static ResidualCursor g_residual[kNumRoles];
+static std::mutex     g_residualMx;   // control thread (theme change) and anim thread (reassert)
 static void ApplyResidualScale() {
-    std::wstring theme; int sz = 1; themeSnap(theme, sz);
-    double r = currentResidual(theme, sz);
-    if (r == 1.0) return;
-
-    std::wstring hiDir;
-    if (!(theme.empty() || theme == L"Windows Default")) {
-        std::wstring d = findThemeDir(theme);
-        if (!d.empty()) hiDir = themeContentDir(d, 3);   // Extra-Large (or largest available)
-    }
-
-    for (auto& role : kThemeRoles) {
-        if (role.anim) continue;
-        HCURSOR base = LoadCursorW(nullptr, MAKEINTRESOURCEW(role.ocr));   // current (target-size) cursor
-        HCURSOR src = base; HCURSOR owned = nullptr; double s = r;
-
-        if (r < 1.0 && !hiDir.empty()) {
-            std::wstring path = hiDir + L"\\" + resolveFile(hiDir, role);
-            HCURSOR hi = (HCURSOR)LoadImageW(nullptr, path.c_str(), IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE);
-            int bw = cursorWidth(base), hw = cursorWidth(hi);
-            if (hi && bw > 0 && hw > 0) { s = r * (double)bw / hw; src = hi; owned = hi; }
-            else if (hi) DestroyCursor(hi);
+    std::wstring theme; int pct = 100; themeSnap(theme, pct);
+    if (pct == 100) return;
+    std::lock_guard<std::mutex> lk(g_residualMx);
+    for (int i = 0; i < kNumRoles; i++) {
+        const ThemeRole& role = kThemeRoles[i];
+        if (!scalable(role)) continue;
+        int shown = cursorWidth(LoadCursorW(nullptr, MAKEINTRESOURCEW(role.ocr)));   // as the scheme loaded it
+        if (shown <= 0) continue;
+        int target = (int)(shown * pct / 100.0 + 0.5);
+        std::wstring path = schemeFile(role);
+        ResidualCursor& rc = g_residual[i];
+        if (!rc.master || rc.target != target || rc.path != path) {
+            if (rc.master) DestroyCursor(rc.master);
+            rc.master = CursorFromArt(RoleArt(role, target), target);
+            rc.target = target; rc.path = path;
         }
-
-        HCURSOR scaled = MakeScaledCursor(src, s);
-        if (scaled) SetSystemCursor(scaled, role.ocr);
-        if (owned) DestroyCursor(owned);
+        if (rc.master)
+            if (HCURSOR c = CopyCursor(rc.master)) SetSystemCursor(c, role.ocr);   // SetSystemCursor takes the copy
     }
 }
 // Reload the active theme from the registry, then reapply the size scaling.
@@ -986,17 +1198,24 @@ static bool ApplyCursorTheme(const std::wstring& name) {
                        (DWORD)((data.size() + 1) * sizeof(wchar_t)));
     };
     bool ok = true;
-    if (name.empty() || name == L"Windows Default") {      // revert to system cursors
+    if (name.empty() || name == L"Windows Default") {      // revert to the stock scheme's own files
         setStr(nullptr, L"");
-        for (auto& r : kThemeRoles) setStr(r.reg, L"");
+        wchar_t win[MAX_PATH] = {}; GetWindowsDirectoryW(win, MAX_PATH);
+        for (auto& r : kThemeRoles) {
+            std::wstring f = r.aero ? std::wstring(win) + L"\\Cursors\\" + r.aero : std::wstring();
+            setStr(r.reg, (!f.empty() && fileExists(f)) ? f : std::wstring());
+        }
     } else {
         std::wstring dir = findThemeDir(name);
         if (dir.empty()) { ok = false; }
         else {
-            std::wstring t; int sz = 1; themeSnap(t, sz);
-            std::wstring content = themeContentDir(dir, sz);
+            std::wstring t; int pct = 100; themeSnap(t, pct);
+            // Still cursors come from Regular and are drawn to size at run time; animated
+            // ones from the folder nearest the size.
+            std::wstring still = themeContentDir(dir, 1), anim = themeContentDir(dir, animFolderFor(pct));
             setStr(nullptr, name);
             for (auto& r : kThemeRoles) {
+                const std::wstring& content = r.anim ? anim : still;
                 std::wstring path = content + L"\\" + resolveFile(content, r);
                 setStr(r.reg, fileExists(path) ? path : std::wstring());
             }
@@ -2558,34 +2777,71 @@ static void AnimationLoop() {
             if (pa) performAct(pa, pc, t);
         }
 
-        // shake-to-locate: smoothly zoom the cursor toward big / back to normal
+        // shake-to-locate: zoom the cursor on a spring (a small overshoot growing, none
+        // settling back), with a motion trail behind the arrow while it moves.
         {
             const double shakeF = kShakeSizeMul[clampIdx(g_cfg.shakeSize, 3, 1)];
             bool wantBig  = (g_cfg.shake || g_findReq.load()) && (g_bigUntil.load() > cur);
             if (!wantBig) g_findReq.store(false);
             double target = wantBig ? shakeF : 1.0;
-            double rate   = (target > g_shakeScale) ? kShakeGrowRate : kShakeShrinkRate;
-            g_shakeScale += (target - g_shakeScale) * (1.0 - std::exp(-rate * dt));
-            if (wantBig  && g_shakeScale > shakeF - 0.03) g_shakeScale = shakeF;
-            if (!wantBig && g_shakeScale < 1.03)                g_shakeScale = 1.0;
+            if (g_shakeScale > 1.0 || wantBig) {
+                const double zeta = wantBig ? kShakeGrowDamping : kShakeShrinkDamping;
+                const double damp = 2.0 * zeta * std::sqrt(kShakeSpringK);
+                for (double rem = std::min(dt, 0.1); rem > 1e-6; ) {   // small fixed steps: stable at any refresh rate
+                    double h = std::min(rem, 1.0 / 480.0);
+                    g_shakeVel += (kShakeSpringK * (target - g_shakeScale) - damp * g_shakeVel) * h;
+                    g_shakeScale += g_shakeVel * h;
+                    rem -= h;
+                }
+                if (std::fabs(target - g_shakeScale) < 0.01 && std::fabs(g_shakeVel) < 0.08) { g_shakeScale = target; g_shakeVel = 0.0; }
+                if (!wantBig && g_shakeScale < 1.02) { g_shakeScale = 1.0; g_shakeVel = 0.0; }
+            }
+
+            // pointer velocity (px/s), smoothed over a few frames
+            POINT pt; GetCursorPos(&pt);
+            if (g_trailHave && dt > 0) {
+                double k = 1.0 - std::exp(-dt * 30.0);
+                g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
+                g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+            }
+            g_trailLast = pt; g_trailHave = true;
 
             if (g_shakeScale <= 1.0) {
-                if (g_cursorBig) { FreeShakeBase(); ReassertCursors(); g_cursorBig = false; g_othersBig = false; g_lastShakePx = 0; }
+                if (g_cursorBig) {
+                    FreeShakeBase(); ReassertCursors();
+                    g_cursorBig = false; g_othersBig = false; g_lastShakeKey = 0; g_trailHave = false; g_trailVX = g_trailVY = 0.0;
+                }
             } else {
                 if (!g_cursorBig) { CaptureShakeBase(); g_cursorBig = true; }   // stable base, captured once
-                int px = (int)(32 * g_shakeScale);   // reapply the arrow only when the size actually changes
-                if (px != g_lastShakePx && g_shakeBase[0]) {
-                    g_lastShakePx = px;
-                    HCURSOR c = MakeScaledCursor(g_shakeBase[0], g_shakeScale);
+                int px = (int)(g_shakeShown[0] * g_shakeScale + 0.5);
+                // Trail: as long as the arrow travels in ~25 ms, at most its own width,
+                // pointing back where it came from. Quantised (3 px, 15 degrees) so a
+                // steady shake doesn't rebuild the cursor for every pixel.
+                double speed = std::hypot(g_trailVX, g_trailVY);
+                int len = (int)std::min(speed * 0.025, px * 0.9) / 3 * 3;
+                int ang = 0;
+                if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
+                else len = 0;
+                long long key = (long long)px * 1000000 + len * 1000 + ang;
+                if (key != g_lastShakeKey && g_shakeArt[0].ok()) {
+                    g_lastShakeKey = key;
+                    if (g_shakeScaledPx != px) { g_shakeScaled = ScaleArt(g_shakeArt[0], px); g_shakeScaledPx = px; }
+                    double rad = ang * 3.14159265 / 180.0;
+                    HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))
+                                    : CursorFromScaled(g_shakeScaled);
                     if (c) SetSystemCursor(c, kThemeRoles[0].ocr);
                 }
-                if (!g_othersBig && g_shakeScale > shakeF * 0.5) {   // other roles scaled once
-                    for (int i = 1; i < kNumRoles; i++) {
-                        if (kThemeRoles[i].anim || !g_shakeBase[i]) continue;
-                        HCURSOR c = MakeScaledCursor(g_shakeBase[i], shakeF);
-                        if (c) SetSystemCursor(c, kThemeRoles[i].ocr);
+                if (!g_othersBig && g_shakeScale > shakeF * 0.5) {   // other roles: once each, one per frame
+                    while (g_shakeNext < kNumRoles && !scalable(kThemeRoles[g_shakeNext])) g_shakeNext++;
+                    if (g_shakeNext < kNumRoles) {
+                        int i = g_shakeNext++;
+                        CaptureShakeRole(i);
+                        if (g_shakeArt[i].ok())
+                            if (HCURSOR c = CursorFromArt(g_shakeArt[i], (int)(g_shakeShown[i] * shakeF + 0.5)))
+                                SetSystemCursor(c, kThemeRoles[i].ocr);
+                    } else {
+                        g_othersBig = true;
                     }
-                    g_othersBig = true;
                 }
             }
         }
@@ -2895,6 +3151,27 @@ static void svgBuild(Gdiplus::GraphicsPath& gp, const char* d) {
 // Render the pan hand once into a system-sized ARGB cursor: a dark rim (wide
 // stroke) under a white fill so it reads on any background, like a real cursor.
 static HCURSOR BuildGrabCursor() {
+    std::wstring theme; int pct = 100; themeSnap(theme, pct);
+    // The theme's own closed hand when it has one (smooly's themes do), drawn from its
+    // largest frame at the pointer size.
+    if (!theme.empty() && theme != L"Windows Default") {
+        std::wstring dir = findThemeDir(theme);
+        if (!dir.empty()) {
+            std::wstring content = themeContentDir(dir, 1), inf = content + L"\\install.inf";
+            wchar_t name[128] = L"Grabbing.cur";
+            if (fileExists(inf)) GetPrivateProfileStringW(L"Strings", L"grabbing", L"Grabbing.cur", name, 128, inf.c_str());
+            std::wstring file = name;
+            file.erase(std::remove(file.begin(), file.end(), L'"'), file.end());
+            std::wstring path = content + L"\\" + file;
+            if (int big = fileExists(path) ? largestCurFrame(path) : 0) {
+                HCURSOR hi = (HCURSOR)LoadImageW(nullptr, path.c_str(), IMAGE_CURSOR, big, big, LR_LOADFROMFILE);
+                CursorArt art = ExtractCursorArt(hi);
+                if (hi) DestroyCursor(hi);
+                int px = (int)(GetSystemMetrics(SM_CXCURSOR) * pct / 100.0 + 0.5);
+                if (HCURSOR c = art.ok() ? CursorFromArt(art, px) : nullptr) return c;
+            }
+        }
+    }
     int w = GetSystemMetrics(SM_CXCURSOR), h = GetSystemMetrics(SM_CYCURSOR);
     if (w < 32) w = 32;
     if (h < 32) h = 32;
@@ -2936,7 +3213,7 @@ static void ApplyGrabCursor() {
     HCURSOR hand = BuildGrabCursor();
     if (!hand) return;
     for (auto& role : kThemeRoles) {
-        if (role.anim) continue;
+        if (!scalable(role)) continue;
         if (HCURSOR c = CopyCursor(hand)) SetSystemCursor(c, role.ocr);
     }
     DestroyCursor(hand);
@@ -3044,9 +3321,8 @@ static void SetMaster(bool on, bool save) {
 
 // Re-apply the cursor theme when it isn't the plain Windows one at the regular size.
 static void ReapplyTheme() {
-    std::wstring theme; int sz = 1; themeSnap(theme, sz);
-    int rawSize; { std::lock_guard<std::mutex> lock(g_mutex); rawSize = g_cfg.size; }
-    if ((!theme.empty() && theme != L"Windows Default") || rawSize != 1) ApplyCursorTheme(theme);
+    std::wstring theme; int pct = 100; themeSnap(theme, pct);
+    if ((!theme.empty() && theme != L"Windows Default") || pct != 100) ApplyCursorTheme(theme);
 }
 
 // Re-establish everything Windows may have reset behind our back.
@@ -3452,7 +3728,7 @@ static void OnSettingsChanged() {
     if (cur.curve != was.curve || cur.noAccel != was.noAccel) ApplyPointerAll();
     else if (cur.pointerSpeed != was.pointerSpeed && !g_curveApplied)
         ApplyPointerSpeed(cur.pointerSpeed > 0 ? cur.pointerSpeed : g_sysSpeed);
-    if (cur.theme != was.theme || cur.size != was.size) ApplyCursorTheme(cur.theme);
+    if (cur.theme != was.theme || cur.cursorScale != was.cursorScale) ApplyCursorTheme(cur.theme);
     if (cur.logi != was.logi) logi::Rescan();
     // The wheel-mode button's mapping or SmartShift changed: tell the mouse (HID++ traffic,
     // so only when it did).

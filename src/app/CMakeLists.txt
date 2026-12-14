@@ -58,6 +58,14 @@ if(UNIX AND NOT APPLE)
     FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(GNUInstallDirs)
+  target_sources(smooly PRIVATE cursors_linux.cpp cursors_linux.h)
+  target_compile_definitions(smooly PRIVATE
+    SMOOLY_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}"
+    SMOOLY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+endif()
+
 target_link_libraries(smooly PRIVATE
   ${SMOOLY_ENGINE} smooly_core
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)
@@ -156,6 +164,15 @@ install(TARGETS smooly
   BUNDLE DESTINATION .
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # smooly's cursor themes: only the SVG masters ship; the app renders them into an
+  # XCursor theme on first use (cursors_linux.h).
+  file(GLOB _cursor_indexes ${PROJECT_SOURCE_DIR}/cursors/*/svg/index.ini)
+  foreach(_idx ${_cursor_indexes})
+    get_filename_component(_svgdir ${_idx} DIRECTORY)
+    get_filename_component(_theme ${_svgdir} DIRECTORY)
+    get_filename_component(_theme ${_theme} NAME)
+    install(DIRECTORY ${_svgdir} DESTINATION ${CMAKE_INSTALL_DATADIR}/smooly/cursors/${_theme})
+  endforeach()
   install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/com.smooly.Smooly.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/icons/smooly.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps RENAME com.smooly.Smooly.svg)
   # What a package needs for smooly to reach the mouse without root: /dev/uinput for the
@@ -165,6 +182,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     configure_file(${PROJECT_SOURCE_DIR}/packaging/linux/smooly.service.in ${CMAKE_CURRENT_BINARY_DIR}/smooly.service @ONLY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/smooly.service DESTINATION lib/systemd/user)
     install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/99-smooly-uinput.rules DESTINATION lib/udev/rules.d)
+    # Mice (not keyboards) readable by the person at the computer: works without the input group.
+    install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/70-smooly-mice.rules DESTINATION lib/udev/rules.d)
     install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/smooly-uinput.conf DESTINATION lib/modules-load.d RENAME smooly.conf)
   endif()
 endif()

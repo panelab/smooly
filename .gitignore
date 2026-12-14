@@ -22,3 +22,24 @@ shapes_test
 /build*/
 /AppDir/
 *.AppImage
+
+# Windows cursor files rendered from the vector themes by tools/cursorgen (CI renders
+# them before staging; only the SVG masters in cursors/<Theme>/svg are kept in git)
+/cursors/Onyx/*/
+/cursors/Pearl/*/
+/cursors/Graphite/*/
+/cursors/Ocean/*/
+/cursors/Rose/*/
+/cursors/Mint/*/
+/cursors/Sunset/*/
+/cursors/Violet/*/
+/cursors/Neon/*/
+/cursors/Contrast/*/
+/cursors/HugeIcons/*/
+/cursors/HugeIcons Dark/*/
+/cursors/Phosphor/*/
+/cursors/Phosphor Dark/*/
+!/cursors/*/svg/
+
+# Python bytecode (tools/cursorgen)
+__pycache__/

@@ -102,10 +102,14 @@ class Backend : public QObject {
     Q_PROPERTY(bool isMac READ isMac CONSTANT)
     Q_PROPERTY(bool dark READ dark NOTIFY darkChanged)
     Q_PROPERTY(QString engineError READ engineError NOTIFY engineErrorChanged)
+    // {text, command, canFix, relogin}: the engine runs but can't do its job (engine.h).
+    Q_PROPERTY(QVariantMap engineProblem READ engineProblem NOTIFY engineProblemChanged)
+    Q_PROPERTY(bool fixingAccess READ fixingAccess NOTIFY fixingAccessChanged)
     Q_PROPERTY(QStringList profiles READ profiles NOTIFY profilesChanged)
     Q_PROPERTY(int editProfile READ editProfile WRITE setEditProfile NOTIFY editProfileChanged)
     Q_PROPERTY(int activeProfile READ activeProfile NOTIFY profilesChanged)
     Q_PROPERTY(QString cursorTheme READ cursorTheme WRITE setCursorTheme NOTIFY cursorThemeChanged)
+    Q_PROPERTY(int cursorThemesRevision READ cursorThemesRevision NOTIFY cursorThemesListChanged)
     Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
     // Height of the macOS title bar the toolbar is drawn under (0 where there is a separate one).
@@ -128,6 +132,10 @@ public:
     bool isMac() const;
     bool dark() const;
     QString engineError() const { return engineError_; }
+    QVariantMap engineProblem() const { return problem_; }
+    bool fixingAccess() const { return fixing_; }
+    // What the tray shows: the start error, else the problem, else "".
+    QString trouble() const { return !engineError_.isEmpty() ? engineError_ : problem_.value("text").toString(); }
     QStringList profiles() const;
     int editProfile() const;
     void setEditProfile(int k);
@@ -150,6 +158,10 @@ public:
     QString dragLabel(int action) const;     // kDragActions
     QString platformWords(const QString& s) const;
     Q_INVOKABLE QStringList cursorThemes() const;
+    // Copy a cursor pack folder the user picks (Windows .cur/.ani, or an svg theme) into
+    // their own themes folder, then switch to it. Returns at once; the copy runs off the GUI thread.
+    Q_INVOKABLE void addCursorPack();
+    int cursorThemesRevision() const { return themesRev_; }
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;
     Q_INVOKABLE QString status() const;
@@ -169,6 +181,8 @@ public:
     Q_INVOKABLE void checkForUpdates();
     Q_INVOKABLE void setStartup(bool on);
     Q_INVOKABLE bool retryEngine();
+    Q_INVOKABLE void fixAccess();                               // Linux: run the problem's fix through pkexec
+    Q_INVOKABLE void copyText(const QString& text);
     Q_INVOKABLE void setWindowInFront(bool front);
     Q_INVOKABLE void previewPointerSpeed(int v);
 
@@ -178,9 +192,12 @@ public:
 
 signals:
     void engineErrorChanged();
+    void engineProblemChanged();
+    void fixingAccessChanged();
     void profilesChanged();
     void editProfileChanged();
     void cursorThemeChanged();
+    void cursorThemesListChanged();
     void frontAppChanged();
     void capturingChanged();
     void titleBarInsetChanged();
@@ -192,6 +209,10 @@ signals:
     void darkChanged();
 
 private:
+    void applyCursors();          // Linux: build and switch to the chosen theme when it changed
+    QString cursorsApplied_;      // theme|size last handed to cursors::apply
+    int themesRev_ = 0;           // bumped when a pack is added, so QML re-reads the theme list
+
     std::unique_ptr<smooly::Engine> engine_;
     SettingsMap* settings_ = nullptr;
     ButtonsModel* buttons_ = nullptr;
@@ -202,6 +223,15 @@ private:
     int lastSeen_ = 0;
     int titleBarInset_ = 0;
     QTimer saveTimer_;
+    // While the engine can't start: try again every 2 s (granting access needs no click).
+    // macOS: also every 3 s while running, to notice Accessibility being switched off.
+    QTimer healthTimer_;
+    QVariantMap problem_;
+    QString problemScript_;
+    bool fixing_ = false;
+    void setEngineError(const QString& e);
+    void refreshProblem();
+    void syncHealth();
     std::wstring suggestPattern_; int suggestMode_ = 0;
     void saveNow();
     void onEngineSettingsChanged();

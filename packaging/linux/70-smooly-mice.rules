@@ -1,0 +1,6 @@
+# smooly: let the person at the computer read their mice and create smooly's virtual
+# mouse, without joining the `input` group. Keyboards are left alone.
+# logind turns the uaccess tag into an ACL for the active session, so this file has to
+# sort before 73-seat-late.rules.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

@@ -105,7 +105,7 @@ std::wstring profileName(int id) {
 
 void copyGlobals(Config& dst, const Config& src) {
     dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate;
-    dst.theme = src.theme; dst.size = src.size;
+    dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
     dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize;
     dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
     dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
@@ -282,6 +282,9 @@ void LoadConfig() {
     c.autoUpdate = I(L"scroll", L"autoUpdate", 1);
     c.theme      = f.getStr(L"cursor", L"theme").substr(0, 127);
     c.size       = clampIdx(I(L"cursor", L"size", 1), 4, 1);
+    c.cursorScale = f.has(L"cursor", L"scale") ? I(L"cursor", L"scale", 100) : kSizeScale[c.size];
+    if (c.cursorScale < kCursorScaleMin) c.cursorScale = kCursorScaleMin;
+    if (c.cursorScale > kCursorScaleMax) c.cursorScale = kCursorScaleMax;
     int ex = I(L"exclude", L"count", 0);
     if (ex > kMaxExclusions) ex = kMaxExclusions;
     for (int i = 0; i < ex; i++) {
@@ -391,7 +394,13 @@ PendingSave BuildSave() {
     f.setInt(L"scroll", L"autoUpdate", g_cfg.autoUpdate);
     if (!f.has(L"scroll", L"scrollOn")) f.setInt(L"scroll", L"scrollOn", g_profiles.empty() ? g_cfg.scrollOn : g_profiles[0].cfg.scrollOn);
     f.setStr(L"cursor", L"theme", g_cfg.theme);
-    f.setInt(L"cursor",  L"size",    g_cfg.size);
+    f.setInt(L"cursor",  L"scale",   g_cfg.cursorScale);
+    {   // the nearest old size, so an older smooly reading this file stays close
+        int best = 1;
+        for (int i = 0; i < 4; i++)
+            if (std::abs(kSizeScale[i] - g_cfg.cursorScale) < std::abs(kSizeScale[best] - g_cfg.cursorScale)) best = i;
+        f.setInt(L"cursor", L"size", best);
+    }
     f.setInt(L"pointer",  L"shakeSens",  g_cfg.shakeSens);
     f.setInt(L"pointer",  L"shakeSize",  g_cfg.shakeSize);
     f.setInt(L"buttons2", L"debounce",   g_cfg.debounce);

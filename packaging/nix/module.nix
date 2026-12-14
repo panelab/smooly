@@ -4,7 +4,7 @@
 #   ...
 #   modules = [ smooly.nixosModules.default {
 #     programs.smooly.enable = true;
-#     users.users.<you>.extraGroups = [ "input" ];   # read the mice
+#     users.users.<you>.extraGroups = [ "input" ];   # optional: keyboard combinations (the package's udev rule already lets you read the mice)
 #   } ];
 self:
 { config, lib, pkgs, ... }:
@@ -30,7 +30,8 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
-    # /dev/uinput, writable by the `input` group (the package's udev rule), loaded at boot.
+    # The package's udev rules: mice and /dev/uinput for the person at the computer
+    # (70-smooly-mice.rules), /dev/uinput for the `input` group; uinput loaded at boot.
     boot.kernelModules = [ "uinput" ];
     services.udev.packages = [ cfg.package ];
     # The package's user unit (lib/systemd/user/smooly.service).
