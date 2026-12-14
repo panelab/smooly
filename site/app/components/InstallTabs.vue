@@ -2,19 +2,13 @@
 // Install commands per OS. Tabs follow the ARIA tabs pattern (arrow keys move between
 // them); the indicator travels between tabs, the panel swaps instantly. Copy cross-fades
 // its icon to a check and back after 1.6 s.
-const tabs = [
-  { id: 'macos', label: 'macOS', rows: [
-    { k: 'Homebrew', c: 'brew tap panelab/smooly https://github.com/panelab/smooly && brew install --cask smooly' },
-  ], note: 'Or download the .dmg. On first run, macOS asks for Accessibility once; updates keep the permission.' },
-  { id: 'windows', label: 'Windows', rows: [
-    { k: 'Scoop', c: 'scoop bucket add smooly https://github.com/panelab/smooly && scoop install smooly' },
-    { k: 'PowerShell', c: 'irm https://raw.githubusercontent.com/panelab/smooly/master/install.ps1 | iex' },
-  ], note: 'Or download the installer. smooly updates itself from inside the app.' },
-  { id: 'linux', label: 'Linux', rows: [
-    { k: 'Shell', c: 'curl -fsSL https://raw.githubusercontent.com/panelab/smooly/master/install.sh | sh' },
-  ], note: 'Or download the AppImage. A Nix flake is in the repository. Works on X11 and Wayland.' },
-] as const
-const active = ref(0)
+import { install, platforms, type OS } from '#shared/content'
+const props = defineProps<{ start?: OS }>()
+const tabs = install.map(({ os, label }) => ({ id: os, label, rows: platforms[os].install, note: platforms[os].note }))
+const active = ref(Math.max(0, tabs.findIndex((t) => t.id === props.start)))
+// On the home page, open the visitor's own OS once it is known.
+const os = useOs()
+watch(os, (o) => { if (!props.start && o) active.value = tabs.findIndex((t) => t.id === o) })
 const tabEls = ref<HTMLElement[]>([])
 const ind = reactive({ x: 0, w: 0 })
 function place() { const t = tabEls.value[active.value]; if (t) { ind.x = t.offsetLeft; ind.w = t.offsetWidth } }
@@ -38,7 +32,7 @@ onBeforeUnmount(() => clearTimeout(t))
 </script>
 
 <template>
-  <div class="install card">
+  <div class="install">
     <div class="tabs" role="tablist" aria-label="Operating system" @keydown="key">
       <span class="ind" aria-hidden="true" :style="{ translate: `${ind.x}px 0`, width: `${ind.w}px` }" />
       <button v-for="(tb, n) in tabs" :id="`tab-${tb.id}`" :key="tb.id" ref="tabEls" role="tab" type="button"
@@ -65,15 +59,15 @@ onBeforeUnmount(() => clearTimeout(t))
 </template>
 
 <style scoped>
-.install { padding: 8px; max-width: 860px; margin-inline: auto; }
+.install { max-width: 900px; }
 .tabs { position: relative; display: flex; gap: 4px; padding: 4px; background: var(--bg); border-radius: 12px; border: 1px solid var(--line); width: max-content; max-width: 100%; }
 .tab { position: relative; z-index: 1; background: none; border: 0; padding: 8px 16px; min-height: 36px; border-radius: 8px; cursor: pointer; color: var(--text-2); font-size: 14px; font-weight: 550; transition: color 150ms ease-out; -webkit-tap-highlight-color: transparent; }
 .tab[aria-selected="true"] { color: var(--bg); }
 .ind { position: absolute; inset-block: 4px; inset-inline-start: 0; border-radius: 8px; background: var(--text); }
 @media (prefers-reduced-motion: no-preference) { .ind { transition-property: translate, width; transition-duration: 300ms; transition-timing-function: var(--ease-out); } }
 @media (hover: hover) { .tab[aria-selected="false"]:hover { color: var(--text); } }
-.panel { padding: 20px 14px 14px; }
-.cmd { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 10px 10px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.panel { padding-block-start: 24px; }
+.cmd { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 10px 10px 14px; background: var(--bg-1); border: 1px solid var(--line); border-radius: 12px; }
 .cmd + .cmd { margin-block-start: 8px; }
 .k { color: var(--text-3); font-size: 13px; }
 code { font-size: 13.5px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; color: var(--text); }

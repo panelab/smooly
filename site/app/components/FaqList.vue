@@ -17,7 +17,7 @@ defineProps<{ items: readonly { q: string; a: string }[] }>()
 </template>
 
 <style scoped>
-.faq { max-width: 820px; margin-inline: auto; border-block-start: 1px solid var(--line); }
+.faq { border-block-start: 1px solid var(--line); }
 .item { border-block-end: 1px solid var(--line); }
 summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 22px 4px; cursor: pointer; font-size: 17px; font-weight: 560; letter-spacing: -0.01em; }
 summary::-webkit-details-marker { display: none; }
