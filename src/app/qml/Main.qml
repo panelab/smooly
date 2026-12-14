@@ -9,7 +9,7 @@ import Smooly
 // built the first time they are opened.
 ApplicationWindow {
     id: win
-    title: "smooly"
+    title: "Smooly"
     width: 580
     height: Math.min(640, Screen.desktopAvailableHeight - 80)
     minimumWidth: 520
@@ -52,11 +52,17 @@ ApplicationWindow {
         color: Theme.toolbar
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
         // macOS draws the toolbar under the title bar (App.titleBarInset > 0): its empty
-        // area then moves the window, as a title bar would.
-        DragHandler {
+        // area then moves the window, as a title bar would. The move starts on the press:
+        // macOS hands the drag to the window server only while the event being handled is
+        // that mouse event, and a DragHandler that waited for the drag threshold often
+        // asked later than that, so the window sometimes didn't move. The tabs sit above
+        // this and keep their clicks.
+        MouseArea {
+            anchors.fill: parent
             enabled: App.titleBarInset > 0
-            target: null
-            onActiveChanged: if (active) win.startSystemMove()
+            acceptedButtons: Qt.LeftButton
+            onPressed: win.startSystemMove()
+            onDoubleClicked: win.visibility === Window.Maximized ? win.showNormal() : win.showMaximized()
         }
         Row {
             anchors.centerIn: parent
@@ -92,7 +98,7 @@ ApplicationWindow {
                         font.pixelSize: Theme.small
                     }
                     HoverHandler { id: hover }
-                    TapHandler { onTapped: win.page = tab.index }
+                    TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: win.page = tab.index }   // keeps the press: no window move
                 }
             }
         }

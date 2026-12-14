@@ -131,6 +131,7 @@ void Core::fire(int a, int combo, const std::wstring& text) {
     case ACT_AUTOCLICK: autoClickLatch_ = !autoClickLatch_; autoClickNext_ = 0; kick_ = true; return;
     case ACT_FIND: h_.shake(kShakeHoldMs * 1.5); return;
     case ACT_PAUSE: { Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); return; }
+    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); glideWheel_ = false; kick_ = true; return;   // a finger on the trackpad
     }
     Cmd c; c.kind = Cmd::Act; c.a = a; c.b = combo;
     if (actTakesText(a)) c.text = text;

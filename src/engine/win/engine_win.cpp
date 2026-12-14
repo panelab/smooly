@@ -2603,6 +2603,7 @@ static void PerformSystemAction(int a) {
         break;
     case ACT_PRECISION: TogglePrecision(); break;
     case ACT_PAUSE: if (g_wnd) PostMessageW(g_wnd, WM_APP_TOGGLE, 0, 0); break;
+    case ACT_STOPSCROLL: { std::lock_guard<std::mutex> lock(g_mutex); stopAxis(g_axV); stopAxis(g_axH); g_glideWheel = false; } break;
     case ACT_MICMUTE:
         comWorker([]() { int r = SysToggleMicMute(); Notify(r == 1 ? L"Microphone muted" : r == 0 ? L"Microphone on" : L"No microphone found"); });
         break;

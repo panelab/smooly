@@ -1757,6 +1757,7 @@ void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
     case ACT_RUN:   runCommand(t); return;
     case ACT_MACRO: runMacro(t); return;
     case ACT_PAUSE: togglePause(); return;
+    case ACT_STOPSCROLL: { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; return; }
     case ACT_AUTOCLICK: m_autoClickLatch.store(!m_autoClickLatch.load()); autoClickUpdate(); return;
     }
     if (actIsModifier(a)) { holdMod(a, true); holdMod(a, false); return; }   // a tap (Double / Triple)

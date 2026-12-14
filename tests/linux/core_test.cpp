@@ -211,6 +211,27 @@ static double framesT(Core& core, double t0, double t1) {
     return t;
 }
 
+// "Stop scrolling" ends a running glide at once: no wheel output after the click lands.
+static void testStopScroll() {
+    BtnMap m; m.button = 4; m.act[T_CLICK] = ACT_STOPSCROLL;
+    FakeHost h; Core core(h); core.setSettings(baseCfg(), { m });
+    double t = 0;
+    for (int i = 0; i < 6; i++) { g_t = t; core.onReport(wheel(120), t); t = framesT(core, t, t + 12); }   // a fast spin
+    t = framesT(core, t, t + 30);
+    size_t during = h.log.size();
+    CHECK(during > 0);                                       // it is gliding
+    CHECK(core.busy());
+    g_t = t; core.onReport(button(BTN_SIDE, 1), t);
+    t = framesT(core, t, t + 20);
+    g_t = t; core.onReport(button(BTN_SIDE, 0), t);
+    double stopAt = t;
+    t = framesT(core, t, t + 600);
+    long after = 0;
+    for (auto& e : h.log) if (e.kind == 'w' && e.t > stopAt + 1000.0 / 120.0 + 1e-9) after += std::abs(e.v);
+    CHECK_EQ(after, 0L);                                     // nothing after the frame it landed in
+    CHECK(!core.busy());
+}
+
 // Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
 // first wheel event and stay down until after the last, or the app scrolls instead.
 static void testZoomCtrl() {
@@ -575,6 +596,7 @@ int main() {
     testWheelEmission();
     testGlideLeave();
     testZoomCtrl();
+    testStopScroll();
     testScrollNavigate();
     testGesturePointerMoves();
     testButtons();
