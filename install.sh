@@ -121,7 +121,7 @@ uinput_access() {
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
 MICE
-        as_root install -Dm644 "$TMP/mice" "$mice" && MICE_RULE=1 || true
+        if as_root install -Dm644 "$TMP/mice" "$mice"; then MICE_RULE=1; fi
     fi
     need_group=1
     id -nG "$(id -un)" | tr ' ' '\n' | grep -qx input && need_group=0

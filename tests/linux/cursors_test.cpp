@@ -8,6 +8,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QBuffer>
+#include <QImage>
+#include <QPainter>
+#include <QPolygonF>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -17,6 +21,59 @@
 using namespace smooly::cursors;
 
 struct Entry { quint32 size, w, h, hx, hy, delay; };
+
+// A Windows .cur with one PNG frame per size (hotspot scaled from 3,2 at 32 px), and an
+// .ani of such frames, written here so the test needs no generated files (CI has none).
+static void put16(QByteArray& b, int v) { char c[2]; qToLittleEndian<quint16>(quint16(v), c); b.append(c, 2); }
+static void put32(QByteArray& b, quint32 v) { char c[4]; qToLittleEndian<quint32>(v, c); b.append(c, 4); }
+static QByteArray makeCur(const QList<int>& sizes, int shade = 0) {
+    QList<QByteArray> pngs;
+    for (int s : sizes) {
+        QImage img(s, s, QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        QPainter g(&img);
+        g.setRenderHint(QPainter::Antialiasing);
+        const qreal k = s / 32.0;
+        QPolygonF arrow({ { 3 * k, 2 * k }, { 3 * k, 26 * k }, { 9 * k, 20 * k }, { 19 * k, 20 * k } });
+        g.setPen(QPen(Qt::white, 1.5 * k));
+        g.setBrush(QColor(shade, shade, shade));
+        g.drawPolygon(arrow);
+        g.end();
+        QBuffer buf; buf.open(QIODevice::WriteOnly);
+        img.save(&buf, "PNG");
+        pngs << buf.data();
+    }
+    QByteArray b;
+    put16(b, 0); put16(b, 2); put16(b, int(sizes.size()));
+    quint32 off = 6 + 16 * quint32(sizes.size());
+    for (int i = 0; i < sizes.size(); i++) {
+        const int s = sizes[i];
+        b.append(char(s >= 256 ? 0 : s)); b.append(char(s >= 256 ? 0 : s)); b.append(char(0)); b.append(char(0));
+        put16(b, 3 * s / 32); put16(b, 2 * s / 32);
+        put32(b, quint32(pngs[i].size())); put32(b, off);
+        off += quint32(pngs[i].size());
+    }
+    for (auto& p : pngs) b += p;
+    return b;
+}
+static QByteArray makeAni(int frames, const QList<int>& sizes, int jiffies) {
+    QByteArray fram("fram");
+    for (int f = 0; f < frames; f++) {
+        QByteArray cur = makeCur(sizes, f * 10);
+        fram += "icon"; put32(fram, quint32(cur.size())); fram += cur;
+        if (cur.size() & 1) fram.append(char(0));
+    }
+    QByteArray body("ACON");
+    body += "anih"; put32(body, 36);
+    for (quint32 v : { 36u, quint32(frames), quint32(frames), 0u, 0u, 0u, 0u, quint32(jiffies), 1u }) put32(body, v);
+    body += "LIST"; put32(body, quint32(fram.size())); body += fram;
+    QByteArray b("RIFF"); put32(b, quint32(body.size())); b += body;
+    return b;
+}
+static bool writeBytes(const QString& path, const QByteArray& data) {
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+}
 
 // Parse an XCursor file: every image chunk's size, dimensions, hotspot and delay.
 static QList<Entry> readXcursor(const QString& path) {
@@ -109,13 +166,13 @@ int main(int argc, char** argv) {
     CHECK(!QFileInfo::exists(home.filePath("share/icons/smooly-Neon")));
     // A Windows pack someone adds: files named like the macOS megapack, no install.inf.
     {
-        const QString src = QStringLiteral(SMOOLY_SOURCE_DIR "/cursors/Onyx/Regular/");
         const QString pack = home.filePath("share/smooly/cursors/My Pack");
         QDir().mkpath(pack);
-        const char* map[][2] = { { "Pointer.cur", "Normal.cur" }, { "Work.ani", "Working.ani" },
-                                 { "Grabbing.cur", "Closehand.cur" }, { "Vert.cur", "Vertical Resize.cur" },
-                                 { "Text.cur", "Text.cur" } };
-        for (auto& m : map) CHECK(QFile::copy(src + m[0], pack + "/" + m[1]));
+        const QList<int> stat { 32, 40, 48, 56, 64, 72, 80, 96, 128, 160, 192, 256 };
+        const QByteArray cur = makeCur(stat);
+        for (const char* n : { "Normal.cur", "Closehand.cur", "Vertical Resize.cur", "Text.cur" })
+            CHECK(writeBytes(pack + "/" + n, cur));
+        CHECK(writeBytes(pack + "/Working.ani", makeAni(18, { 32, 40, 48, 56, 64, 80, 96, 128 }, 3)));
         CHECK(themes().contains("My Pack"));
         CHECK(apply("My Pack", 100, &err));
         const QString d = home.filePath("share/icons/smooly-My-Pack/cursors/");
