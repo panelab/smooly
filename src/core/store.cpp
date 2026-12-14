@@ -347,7 +347,12 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     W(L"ctrlTurbo", c.ctrlTurbo);
     W(L"modCtrl", c.modCtrl);       W(L"modAlt", c.modAlt);
     W(L"modCmd", c.modCmd);         W(L"slowPrecise", c.slowPrecise);
-    W(L"modsV3", 1);                // the macOS modifier defaults have been applied (see load)
+    W(L"modsV2", 1);                // keeps 0.6.12 from re-applying its defaults after a downgrade
+#ifdef __APPLE__
+    // Only macOS runs the migration, so only it marks it done: a backup saved on Windows or
+    // Linux still gets the macOS defaults when restored on a Mac.
+    W(L"modsV3", 1);
+#endif
     W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
     f.setInt(L"pointer", L"speed",   c.pointerSpeed);
     f.setInt(L"pointer", L"noAccel", c.noAccel);
