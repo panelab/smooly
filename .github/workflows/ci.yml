@@ -128,6 +128,20 @@ jobs:
           windeployqt --release --qmldir src\app\qml --no-translations --no-system-d3d-compiler --no-opengl-sw stage\smooly.exe
           Copy-Item cursors stage -Recurse
           Copy-Item README.md,LICENSE stage
+      # Memory with the window open, hidden and unloaded, for each renderer: how the
+      # default renderer is chosen (see main.cpp). Reported, never fails the build.
+      - name: Memory (window open / hidden / unloaded)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          foreach ($be in @('default', 'software')) {
+            $env:SMOOLY_HOME = "$env:RUNNER_TEMP\mem-$be"; New-Item -ItemType Directory -Force $env:SMOOLY_HOME | Out-Null
+            $env:SMOOLY_MEM_TEST = '1'
+            if ($be -eq 'software') { $env:QT_QUICK_BACKEND = 'software' } else { Remove-Item Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue }
+            $p = Start-Process stage\smooly.exe -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP\mem-$be.txt"
+            if (-not $p.WaitForExit(60000)) { $p.Kill() }
+            "== $be"; Get-Content "$env:RUNNER_TEMP\mem-$be.txt"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: smooly-windows-dev
@@ -164,6 +178,15 @@ jobs:
           ls $RUNNER_TEMP/mac-shots
           test -f $RUNNER_TEMP/mac-shots/page-4.png
           ! grep -E "is not installed|module .* not found|Cannot load library|failed to load" mac-ui.log
+      - name: Memory (window open / hidden / unloaded)
+        continue-on-error: true
+        run: |
+          for be in default metal; do
+            export SMOOLY_HOME=$RUNNER_TEMP/mem-$be SMOOLY_MEM_TEST=1; mkdir -p $SMOOLY_HOME
+            if [ $be = metal ]; then export QSG_RHI_BACKEND=metal; else unset QSG_RHI_BACKEND; fi
+            echo "== $be"
+            perl -e 'alarm 60; exec @ARGV' build/src/app/smooly.app/Contents/MacOS/smooly 2>/dev/null | grep -E "window|resident" || true
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: smooly-macos-dev

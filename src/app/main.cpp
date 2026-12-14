@@ -24,6 +24,14 @@
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
 #include <cstdio>
 #include <QFile>
 #include <QElapsedTimer>
@@ -348,17 +356,31 @@ public:
     // SMOOLY_MEM_TEST=1 (Linux): memory with the window open, after closing it, and after
     // it is unloaded (the tray-only state smooly spends its life in), printed, then quit.
     void runMemTest() {
+        // resident = what the OS has in RAM for us; own = memory only this process holds
+        // (Linux private dirty, Windows private bytes, macOS phys_footprint: Activity Monitor).
         auto mem = [](const char* label) {
+            double resident = 0, own = 0;
+#if defined(Q_OS_LINUX)
             QFile f(QStringLiteral("/proc/self/smaps_rollup"));
-            long rss = 0, dirty = 0;
             if (f.open(QIODevice::ReadOnly))
                 for (const QByteArray& l : f.readAll().split('\n')) {
                     const auto parts = l.simplified().split(' ');
                     if (parts.size() < 2) continue;
-                    if (parts[0] == "Rss:") rss = parts[1].toLong();
-                    if (parts[0] == "Private_Dirty:") dirty = parts[1].toLong();
+                    if (parts[0] == "Rss:") resident = parts[1].toDouble() / 1024;
+                    if (parts[0] == "Private_Dirty:") own = parts[1].toDouble() / 1024;
                 }
-            std::printf("%-22s RSS %5.1f MB  private dirty %5.1f MB\n", label, rss / 1024.0, dirty / 1024.0);
+#elif defined(Q_OS_WIN)
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof pmc)) {
+                resident = pmc.WorkingSetSize / 1048576.0; own = pmc.PrivateUsage / 1048576.0;
+            }
+#elif defined(Q_OS_MACOS)
+            task_vm_info_data_t vi{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) {
+                resident = vi.resident_size / 1048576.0; own = vi.phys_footprint / 1048576.0;
+            }
+#endif
+            std::printf("%-22s resident %6.1f MB  own %6.1f MB\n", label, resident, own);
             std::fflush(stdout);
         };
         showWindow();
@@ -378,8 +400,14 @@ private:
         if (!qml_ || (win_ && win_->isVisible())) return;
         win_ = nullptr;
         delete qml_; qml_ = nullptr;
+        // The allocator keeps freed memory for reuse; hand the window's back to the system.
 #if defined(Q_OS_LINUX) && defined(__GLIBC__)
-        malloc_trim(0);   // glibc keeps freed heap; hand the window's back to the system
+        malloc_trim(0);
+#elif defined(Q_OS_MACOS)
+        malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(Q_OS_WIN)
+        HeapCompact(GetProcessHeap(), 0);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   // Task Manager's "Memory"
 #endif
     }
 
