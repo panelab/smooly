@@ -42,3 +42,33 @@ back once signing is live.
 - **Sigstore / cosign** — signs artifacts but is not Authenticode, so it does *not* remove
   Windows SmartScreen warnings.
 - **Self-signed** — only useful for internal machines that trust your test cert.
+
+# macOS: one certificate for every release
+
+macOS remembers the Accessibility permission by the app's *designated requirement*. An
+ad-hoc signature's requirement is a hash of that one build, so each update looked like a
+new app: the old switch stayed on in System Settings but no longer applied, and users had
+to remove smooly and allow it again. Signed with the same certificate every time, the
+requirement is `identifier "com.smooly.app" and certificate root = H"…"`, identical across
+releases, and the permission carries over. A self-signed certificate is enough for that
+(Gatekeeper treats the app the same as before; a paid Developer ID would also add
+notarization).
+
+One-time setup:
+
+1. `scripts/mac_signing_cert.sh` writes the certificate and its password to
+   `~/.config/smooly-signing`. Back that folder up: a new certificate means every user has
+   to allow smooly once more.
+2. Store it as repository secrets:
+   ```
+   gh secret set MACOS_SIGNING_P12          < ~/.config/smooly-signing/smooly-signing.p12.b64
+   gh secret set MACOS_SIGNING_P12_PASSWORD < ~/.config/smooly-signing/password
+   ```
+3. The release workflow imports it into a temporary keychain and `scripts/mac_bundle.sh`
+   signs with it, printing the designated requirement. Without the secrets it falls back
+   to ad-hoc with a warning.
+
+The first release signed this way still asks once (the old entry matched the old ad-hoc
+hash). smooly clears its own outdated entry with `tccutil reset Accessibility
+com.smooly.app` before prompting, so users turn the switch on once and it then sticks
+through every later update.

@@ -67,6 +67,15 @@ find "$fw" -type l ! -exec test -e {} \; -delete 2>/dev/null || true          # 
 
 codesign --force --deep --sign "${SMOOLY_CODESIGN_IDENTITY:--}" "$app"
 codesign --verify --deep --strict "$app"
+# The designated requirement is what macOS matches the Accessibility permission against.
+# With a certificate it names the bundle id and the certificate, the same every release;
+# ad-hoc it is a hash of this build only, so updates lose the permission.
+req=$(codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')
+echo "designated requirement: $req"
+if [ -n "${SMOOLY_CODESIGN_IDENTITY:-}" ] && ! printf '%s' "$req" | grep -q 'identifier "com.smooly.app"'; then
+    echo "error: signed with $SMOOLY_CODESIGN_IDENTITY but the requirement doesn't name com.smooly.app" >&2
+    exit 1
+fi
 
 echo "frameworks kept: $(ls "$fw" | sed 's/\.framework$//' | tr '\n' ' ')"
 echo "smooly.app: $(du -sm "$app" | cut -f1) MB"
