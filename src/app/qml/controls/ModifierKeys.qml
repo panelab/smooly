@@ -11,8 +11,8 @@ GridLayout {
     Layout.alignment: Qt.AlignHCenter
     Layout.topMargin: 4
     columns: 2                      // the window is never narrower than 520 px
-    columnSpacing: 36
-    rowSpacing: 18
+    columnSpacing: 56
+    rowSpacing: 14
 
     // kModActions ids: 1 Turbo · 2 Precise · 3 Scroll sideways · 4 Page by page · 5 Smooth zoom
     readonly property var actions: [
@@ -60,17 +60,21 @@ GridLayout {
 
     Repeater {
         model: root.actions
-        // Label centred over its key box, the remove button to the box's left (Mac Mouse Fix's
-        // layout). "Page by page" only shows while a key is set to it (older settings).
+        // Mac Mouse Fix's proportions: the label centred over a small inset key box, a small
+        // grey ⓧ to its left. "Page by page" only shows while a key is set to it (older settings).
         delegate: Item {
             id: tile
             required property var modelData
             readonly property var bound: { S.modCtrl; S.modAlt; S.modCmd; S.shiftHoriz; return root.keysFor(modelData.id) }
             property bool listening: false
             property string note: ""
+            readonly property int boxW: 76
+            readonly property int gap: 8
+            readonly property int disc: 14
             visible: modelData.id !== 4 || bound.length > 0
-            implicitWidth: 34 + field.width
-            implicitHeight: name.height + 8 + field.height + (tile.note !== "" ? noteText.height + 4 : 0)
+            // Wide enough that a long label, centred over the box, never reaches the next column.
+            implicitWidth: Math.max(disc + gap + boxW, disc + gap + boxW / 2 + name.implicitWidth / 2)
+            implicitHeight: name.height + 6 + field.height + (noteText.visible ? noteText.height + 4 : 0)
 
             Text {
                 id: name
@@ -80,45 +84,53 @@ GridLayout {
                 color: Theme.text
                 font.pixelSize: Theme.fontSize
             }
-            Rectangle {   // remove: a grey disc with a cross
+            Rectangle {   // remove: a small grey disc with a cross
                 id: clearBtn
                 anchors.right: field.left
-                anchors.rightMargin: 12
+                anchors.rightMargin: tile.gap
                 anchors.verticalCenter: field.verticalCenter
-                width: 20; height: 20; radius: 10
+                width: tile.disc; height: tile.disc; radius: tile.disc / 2
                 color: Theme.text2
-                opacity: tile.bound.length ? (clearHover.hovered ? 1.0 : 0.75) : 0.3
+                opacity: tile.bound.length ? (clearHover.hovered ? 0.95 : 0.7) : 0.3
+                Behavior on opacity { NumberAnimation { duration: 120 } }
                 Accessible.role: Accessible.Button
                 Accessible.name: "Remove the key for " + tile.modelData.name
                 Accessible.onPressAction: { root.clear(tile.modelData.id); tile.note = "" }
-                Text {
-                    anchors.centerIn: parent
-                    anchors.verticalCenterOffset: -1
-                    text: "×"
-                    color: Theme.window
-                    font.pixelSize: 16; font.bold: true
+                // The cross is drawn, not typed, so it sits dead centre in any font.
+                Repeater {
+                    model: [45, -45]
+                    Rectangle {
+                        required property int modelData
+                        anchors.centerIn: parent
+                        width: 7; height: 1.6; radius: 0.8
+                        rotation: modelData
+                        color: Theme.window
+                        antialiasing: true
+                    }
                 }
                 HoverHandler { id: clearHover }
                 TapHandler { enabled: tile.bound.length > 0; onTapped: { root.clear(tile.modelData.id); tile.note = "" } }
             }
-            Rectangle {
+            Rectangle {   // the key box: an inset well, darker than the window in dark mode
                 id: field
-                anchors.right: parent.right
+                x: tile.disc + tile.gap
                 anchors.top: name.bottom
-                anchors.topMargin: 8
-                width: 148; height: 44
-                radius: 8
-                color: Theme.control
-                border.color: tile.listening ? Theme.accent : fieldHover.hovered ? Theme.controlLine : Theme.line
-                border.width: tile.listening ? 2 : 1
+                anchors.topMargin: 6
+                width: tile.boxW; height: 26
+                radius: 6
+                color: tile.listening ? (Theme.dark ? "#202a36" : "#eef5ff")
+                     : Theme.dark ? (fieldHover.hovered ? "#1b1b1b" : "#161616") : (fieldHover.hovered ? "#f2f2f2" : "#fafafa")
+                border.color: tile.listening || field.activeFocus ? Theme.accent : Theme.line
+                border.width: 1
                 activeFocusOnTab: true
                 Accessible.role: Accessible.Button
                 Accessible.name: tile.modelData.name + ": " + (tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : "no key")
                 Text {
                     anchors.centerIn: parent
-                    text: tile.listening ? "Press a key…" : tile.bound.length ? tile.bound.map(root.keyLabel).join("  ") : ""
+                    text: tile.listening ? "…" : tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : ""
                     color: tile.listening ? Theme.text2 : Theme.text
-                    font.pixelSize: tile.listening ? Theme.fontSize : (App.isMac ? 20 : Theme.fontSize + 2)
+                    font.pixelSize: App.isMac ? 14 : Theme.fontSize - 1
+                    font.weight: Font.Medium
                 }
                 onActiveFocusChanged: if (!activeFocus) tile.listening = false
                 Keys.onPressed: function (e) {
@@ -129,7 +141,7 @@ GridLayout {
                     e.accepted = true
                     if (e.key === Qt.Key_Escape) { tile.listening = false; return }
                     const k = root.keyOf(e.key)
-                    if (k === "") { tile.note = App.isMac ? "Use ⇧, ⌃, ⌥ or ⌘." : "Use Shift, Ctrl or Alt."; return }
+                    if (k === "") { tile.note = App.isMac ? "Use ⇧, ⌃, ⌥ or ⌘" : "Use Shift, Ctrl or Alt"; return }
                     tile.note = root.assign(tile.modelData.id, k)
                     tile.listening = false
                 }
@@ -141,8 +153,8 @@ GridLayout {
                 anchors.horizontalCenter: field.horizontalCenter
                 anchors.top: field.bottom
                 anchors.topMargin: 4
-                visible: tile.note !== ""
-                text: tile.note
+                visible: tile.note !== "" || tile.listening
+                text: tile.note !== "" ? tile.note : (App.isMac ? "Press ⇧ ⌃ ⌥ or ⌘" : "Press Shift, Ctrl or Alt")
             }
         }
     }
