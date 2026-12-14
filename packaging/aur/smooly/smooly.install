@@ -1,18 +1,12 @@
 post_install() {
-  # Mice (not keyboards) become readable by whoever sits at the computer, right away.
-  udevadm control --reload 2>/dev/null || true
-  udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
-  modprobe uinput 2>/dev/null || true
   cat <<'EOF'
-smooly can read your mice now. Start it with your session:
-  systemctl --user enable --now smooly
-For smooly's own Ctrl / Alt + wheel actions and key + button combinations it also
-needs your keyboard (the input group can read every keyboard):
+smooly reads your mouse below the compositor. Once:
   sudo usermod -aG input "$USER"     # then log out and back in
+  sudo modprobe uinput               # loads at boot from now on
+Start it with your session:
+  systemctl --user enable --now smooly
 EOF
 }
 post_upgrade() {
-  udevadm control --reload 2>/dev/null || true
-  udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
   systemctl --user daemon-reload 2>/dev/null || true
 }

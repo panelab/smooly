@@ -1,6 +1,6 @@
 # Maintainer: Nischal Dahal (broisnees) <nischaldahal01395 at gmail dot com>
 pkgname=smooly
-pkgver=0.6.5
+pkgver=0.6.6
 pkgrel=1
 pkgdesc="Smooth scrolling, button remapping and gestures for any mouse"
 arch=('x86_64' 'aarch64')
@@ -11,7 +11,7 @@ makedepends=('cmake' 'ninja')
 optdepends=('qt6-wayland: native Wayland windows')
 install=smooly.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('c048292689c78c823c150bd0c34ddb775d8bb4219ea31110b0e296a87dcbf505')
+sha256sums=('4d2bb159fcdbe164a16675e9d63b5d6cff2ed50755f8ec7c0affdc0c1836f1e0')
 
 build() {
   cmake -S "$pkgname-$pkgver" -B build -G Ninja \
@@ -28,7 +28,6 @@ package() {
   cd "$pkgname-$pkgver/packaging/linux"
   # Older tags didn't install these through CMake.
   [ -e "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules" ] || install -Dm644 99-smooly-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-smooly-uinput.rules"
-  [ -e "$pkgdir/usr/lib/udev/rules.d/70-smooly-mice.rules" ] || [ ! -e 70-smooly-mice.rules ] || install -Dm644 70-smooly-mice.rules "$pkgdir/usr/lib/udev/rules.d/70-smooly-mice.rules"
   [ -e "$pkgdir/usr/lib/systemd/user/smooly.service" ] || install -Dm644 smooly.service "$pkgdir/usr/lib/systemd/user/smooly.service"
   [ -e "$pkgdir/usr/lib/modules-load.d/smooly.conf" ] || { install -dm755 "$pkgdir/usr/lib/modules-load.d"; echo uinput > "$pkgdir/usr/lib/modules-load.d/smooly.conf"; }
 }
