@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -213,6 +214,9 @@ static const wchar_t* kAccessHelp =
 bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (running_) return true;
     ev_ = ev;
+    // An entry written by an older smooly may start /opt/smooly/usr/bin/smooly directly
+    // (skipping AppRun): point it at the launcher's command.
+    if (isStartupOn()) setStartup(true);
     std::string err;
     if (!out_->open(&err)) {
         { std::lock_guard<std::mutex> lk(accMx_); uinputDenied_ = true; uinputErr_ = err; }
@@ -825,7 +829,11 @@ void LinuxEngine::effectLoop() {
             if (zoom.done(now)) px = want;
             if (px != lastPx && now - lastSendMs >= kShakeStepMs) { send(anim, px); lastPx = px; }
         }
-        fxCv_.wait_for(lk, std::chrono::milliseconds(16));
+        // Next step one refresh after this one started (not 16 ms after the IPC returned),
+        // so a 120 / 144 Hz screen gets a step every frame.
+        const double frame = 1000.0 / std::max(30, frameHz_.load());
+        const double left = now + frame - monoMs();
+        if (left > 0.5) fxCv_.wait_for(lk, std::chrono::microseconds((long long)(left * 1000)));
     }
     if (lastPx != 0) { lk.unlock(); hypr::request("setcursor " + theme + " " + std::to_string(base)); }
 }
@@ -896,8 +904,23 @@ static std::string autostartPath() {
     std::string base = x && *x ? x : std::string(h ? h : "") + "/.config";
     return base + "/autostart/smooly.desktop";
 }
+// The command that starts smooly the way the launcher does. Run from an AppDir (the
+// AppImage, or smooly-bin's /opt/smooly) the binary itself skips AppRun and its hooks
+// (qt.conf, the library path): use the AppImage, the /usr/bin/smooly that runs this
+// AppDir's AppRun, or that AppRun.
 static std::string selfExe() {
     if (const char* ai = std::getenv("APPIMAGE")) if (*ai) return ai;     // the AppImage, not its mount
+    if (const char* ad = std::getenv("APPDIR"); ad && *ad == '/') {
+        const std::string dir = ad, apprun = dir + "/AppRun";
+        if (access(apprun.c_str(), X_OK) == 0) {
+            char lb[4096] = {}; char rp[PATH_MAX] = {};
+            std::string launcher;
+            if (FILE* f = std::fopen("/usr/bin/smooly", "r")) { size_t n = std::fread(lb, 1, sizeof lb - 1, f); lb[n] = 0; std::fclose(f); launcher = lb; }
+            const bool wraps = launcher.find(apprun) != std::string::npos
+                            || (realpath("/usr/bin/smooly", rp) && std::string(rp) == apprun);
+            return wraps ? "/usr/bin/smooly" : apprun;
+        }
+    }
     char buf[4096]; ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n > 0) {
         buf[n] = 0; std::string p = buf;
@@ -924,11 +947,18 @@ void LinuxEngine::setStartup(bool on) {
     for (size_t i = 1; i <= dir.size(); i++) if (i == dir.size() || dir[i] == '/') ::mkdir(dir.substr(0, i).c_str(), 0755);
     std::string exe = selfExe();
     if (exe.find(' ') != std::string::npos) exe = "\"" + exe + "\"";
+    const std::string text = "[Desktop Entry]\nType=Application\nName=smooly\nComment=Smooth scrolling and mouse buttons\n"
+                             "Exec=" + exe + " --background\nIcon=smooly\nTerminal=false\nX-GNOME-Autostart-enabled=true\n";
+    if (FILE* cur = std::fopen(p.c_str(), "r")) {         // already right: leave the file alone
+        std::string have; char b[1024]; size_t n;
+        while ((n = std::fread(b, 1, sizeof b, cur)) > 0) have.append(b, n);
+        std::fclose(cur);
+        if (have == text) return;
+    }
     std::string tmp = p + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "w");
     if (!f) return;
-    std::fprintf(f, "[Desktop Entry]\nType=Application\nName=smooly\nComment=Smooth scrolling and mouse buttons\n"
-                    "Exec=%s --background\nIcon=smooly\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", exe.c_str());
+    std::fputs(text.c_str(), f);
     bool ok = std::fclose(f) == 0;
     if (ok) std::rename(tmp.c_str(), p.c_str()); else ::unlink(tmp.c_str());
 }

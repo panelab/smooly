@@ -16,6 +16,7 @@
 #include <vector>
 #include "config.h"
 #include "physics.h"
+#include "draglock.h"
 #include "shapes.h"
 
 namespace smooly { namespace lnx {
@@ -135,6 +136,17 @@ private:
     double holdRepNext_ = 0;
     int heldBtn_ = 0, heldKey_ = 0;             // a mouse button / modifier key a press keeps down
     int dragTotal_ = 0, dragAccX_ = 0, dragAccY_ = 0;
+    DragLock lock_;                                // Scroll & Navigate: scroll or swipe, per drag
+    // Zoom = Ctrl + wheel. Ctrl goes out on the virtual keyboard and the wheel on the virtual
+    // mouse: two devices, which the compositor doesn't promise to read in order, so a Ctrl
+    // pressed and released around one wheel event in the same instant often arrived after it
+    // (or its release before it) and the app scrolled instead of zooming. Ctrl is pressed
+    // kZoomLeadMs before the first wheel event and held until kZoomHoldMs after the last.
+    int    zoomQ_ = 0;                             // wheel units waiting to go out as zoom
+    bool   zoomCtrl_ = false;                      // our Ctrl is down
+    double zoomCtrlAt_ = 0, zoomCtrlUntil_ = 0;
+    void   zoomKey(bool down);
+    bool   zoomReady(double now);                  // Ctrl is down (ours, long enough, or the user's)
     int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;

@@ -39,10 +39,12 @@ struct CubicBezier {
     }
 };
 
-// Grow: quick start, long soft landing (like macOS's shake). Shrink: gentle both ends.
+// Grow: quick start, soft landing (like macOS's shake). Shrink: moves the moment it starts
+// and settles softly, so the pointer is visibly on its way back at once (a slow-in shrink
+// read as hanging big, then snapping).
 inline constexpr CubicBezier kShakeGrowCurve   { 0.16, 1.0, 0.3, 1.0 };
-inline constexpr CubicBezier kShakeShrinkCurve { 0.4, 0.0, 0.2, 1.0 };
-inline constexpr double kShakeGrowMs = 260.0, kShakeShrinkMs = 340.0;
+inline constexpr CubicBezier kShakeShrinkCurve { 0.25, 0.8, 0.3, 1.0 };
+inline constexpr double kShakeGrowMs = 200.0, kShakeShrinkMs = 220.0;
 
 // One eased value that can be retargeted at any moment: a new target starts a new curve
 // from wherever the value is now, so turning around mid-way never jumps. The duration is

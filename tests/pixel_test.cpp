@@ -64,7 +64,7 @@ int main() {
     for (int i = 1; i <= 1000; i++) { double v = kShakeGrowCurve(i / 1000.0); if (v < prev - 1e-9) mono = false; prev = v; }
     CHECK(mono);
     CHECK(kShakeGrowCurve(0.25) > 0.6);                              // grows fast at first
-    CHECK(kShakeShrinkCurve(0.1) < 0.1);                             // shrinks gently at first
+    CHECK(kShakeShrinkCurve(0.1) > 0.15 && kShakeShrinkCurve(0.25) > 0.5);   // shrinking starts at once
 
     // ---- retargeting never jumps
     EasedValue v; v.reset(1.0);
@@ -74,7 +74,7 @@ int main() {
     CHECK(mid > 1.5 && mid < 2.4);
     v.retarget(1.0, 100.0, kShakeShrinkMs, kShakeShrinkCurve, 1.4);
     CHECK(std::fabs(v.at(100.0) - mid) < 1e-9);
-    CHECK(std::fabs(v.at(100.0 + 1.0) - mid) < 0.01);               // a millisecond on: still near
+    CHECK(std::fabs(v.at(100.0 + 1.0) - mid) < 0.03);               // a millisecond on: still near (no jump)
     CHECK(v.done(100.0 + kShakeShrinkMs) && v.at(1e6) == 1.0);
     double maxStep = 0, last = 1.0;                                   // per-frame change stays small
     v.reset(1.0); v.retarget(5.0, 0.0, kShakeGrowMs, kShakeGrowCurve, 4.0);

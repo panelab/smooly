@@ -124,6 +124,15 @@ Page {
         Btn { text: "Restore…"; onClicked: backup(false) }
     }
     Caption { Layout.fillWidth: true; text: "The backup is smooly's own config.ini, so it stays readable. Restoring replaces every setting." }
+    Btn {
+        text: "Reset all settings…"
+        danger: true
+        onClicked: confirm.ask("Reset every setting to how smooly starts fresh? Scrolling, buttons, pointer, cursor theme, the Apps list and all profiles go back to their defaults. Starting at login stays as it is.",
+                               "Reset", true, function () {
+                                   const err = App.resetAllSettings()
+                                   toast.show(err !== "" ? err : "All settings reset. The previous ones are kept as config.ini.bak.")
+                               })
+    }
 
     Divider {}
     SectionTitle { text: "Status" }

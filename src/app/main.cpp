@@ -21,6 +21,14 @@
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QDir>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QThread>
+#include <cerrno>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <QProcess>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -44,6 +52,10 @@
 #include <dwmapi.h>
 #endif
 #ifdef Q_OS_LINUX
+#include <csignal>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 namespace smooly { void migrateLegacyLinuxConfig(); }   // src/engine/linux: imports the old smooly-linux config.toml once
 #endif
 
@@ -52,15 +64,147 @@ static QString instanceName() {
     return QStringLiteral("smooly-") + user;
 }
 
-// A second copy hands its request to the running one and exits.
-static bool forwardToRunning(const QString& cmd) {
-    QLocalSocket s;
-    s.connectToServer(instanceName());
-    if (!s.waitForConnected(300)) return false;
-    s.write(cmd.toUtf8() + '\n');
-    s.waitForBytesWritten(300);
+// ---- single instance --------------------------------------------------------------------
+// The running copy greets every connection with "smooly-hello <version>". A second copy
+// reads that: the same version gets its request ("show", "background", "toggle") and the
+// second copy exits; a different version (a package upgrade left the old one running) is
+// told to "quit", and the new copy takes over. Copies up to 0.6.8 never greet; on Linux
+// one whose binary has been deleted from disk is an upgraded-away copy, and is stopped
+// with SIGTERM (the kernel releases its mouse grabs and virtual devices as it exits).
+static const QByteArray kHello = "smooly-hello ";
+static const int kRestartCode = 75;   // app.exec() result: re-exec the updated binary
+
+struct Running { std::unique_ptr<QLocalSocket> sock; QString version; qint64 pid = 0; };
+
+static Running findRunning() {
+    Running r;
+    r.sock = std::make_unique<QLocalSocket>();
+    r.sock->connectToServer(instanceName());
+    if (!r.sock->waitForConnected(300)) { r.sock.reset(); return r; }
+#ifdef Q_OS_LINUX
+    ucred cr{}; socklen_t len = sizeof cr;
+    if (getsockopt((int)r.sock->socketDescriptor(), SOL_SOCKET, SO_PEERCRED, &cr, &len) == 0) r.pid = cr.pid;
+#endif
+    // A busy copy (loading its window) may take a moment to greet.
+    QElapsedTimer t; t.start();
+    while (!r.sock->canReadLine() && t.elapsed() < 1500 && r.sock->state() == QLocalSocket::ConnectedState)
+        r.sock->waitForReadyRead(100);
+    if (r.sock->canReadLine()) {
+        const QByteArray line = r.sock->readLine().trimmed();
+        if (line.startsWith(kHello)) r.version = QString::fromUtf8(line.mid(kHello.size()));
+    }
+    return r;
+}
+
+static bool processGone(qint64 pid) {
+#ifdef Q_OS_LINUX
+    return pid <= 0 || (::kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+#else
+    Q_UNUSED(pid); return true;
+#endif
+}
+static bool waitGone(qint64 pid, int ms) {
+    QElapsedTimer t; t.start();
+    while (!processGone(pid)) { if (t.elapsed() > ms) return false; QThread::msleep(20); }
     return true;
 }
+
+// Linux: whether a copy that doesn't greet runs a binary since replaced on disk.
+static bool runsDeletedBinary(qint64 pid) {
+#ifdef Q_OS_LINUX
+    if (pid <= 0) return false;
+    const QString exe = QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid));
+    return exe.endsWith(QStringLiteral(" (deleted)"));
+#else
+    Q_UNUSED(pid); return false;
+#endif
+}
+
+// Stop the running copy and wait until it's gone (its mouse grabs with it).
+static bool stopRunning(Running& r) {
+    if (!r.version.isEmpty()) {                          // speaks the protocol: ask it
+        r.sock->write("quit\n");
+        r.sock->waitForBytesWritten(300);
+        if (r.sock->state() == QLocalSocket::ConnectedState) r.sock->waitForDisconnected(6000);
+        if (waitGone(r.pid, 3000)) return true;
+    }
+#ifdef Q_OS_LINUX
+    if (r.pid > 0 && r.pid != QCoreApplication::applicationPid()) {
+        ::kill((pid_t)r.pid, SIGTERM);
+        if (waitGone(r.pid, 3000)) return true;
+        ::kill((pid_t)r.pid, SIGKILL);
+        return waitGone(r.pid, 1000);
+    }
+#endif
+    return r.version.isEmpty() ? false : r.sock->state() != QLocalSocket::ConnectedState;
+}
+
+static void sendTo(Running& r, const QString& cmd) {
+    r.sock->write(cmd.toUtf8() + '\n');
+    r.sock->waitForBytesWritten(300);
+}
+
+// ---- update watch (Linux) -----------------------------------------------------------------
+// A package upgrade replaces smooly's files under a running background copy, which then
+// keeps running the deleted old binary (and would load new QML plugins into old code the
+// next time its window opens). It watches its own binary: once that's replaced and the
+// upgrade has settled, it restarts itself in place (exec, so a systemd service keeps its
+// PID) while the window is closed, or right after the window closes.
+#ifdef Q_OS_LINUX
+static QString ownBinary() {
+    const QString ai = qEnvironmentVariable("APPIMAGE");
+    if (!ai.isEmpty()) return ai;
+    QString exe = QFile::symLinkTarget(QStringLiteral("/proc/self/exe"));
+    if (exe.endsWith(QStringLiteral(" (deleted)"))) exe.chop(10);
+    return exe;
+}
+// What to exec to start the new version the way the launcher does: the AppImage, else
+// AppRun (its hooks set qt.conf and the library path), else the binary itself.
+static QString relaunchProgram() {
+    const QString ai = qEnvironmentVariable("APPIMAGE");
+    if (!ai.isEmpty() && QFile::exists(ai)) return ai;
+    const QString dir = qEnvironmentVariable("APPDIR");
+    if (!dir.isEmpty() && QFile::exists(dir + QStringLiteral("/AppRun"))) return dir + QStringLiteral("/AppRun");
+    return ownBinary();
+}
+
+class UpdateWatch : public QObject {
+public:
+    explicit UpdateWatch(std::function<void()> ready) : ready_(std::move(ready)) {
+        path_ = ownBinary();
+        struct stat st{};
+        if (path_.isEmpty() || ::stat(QFile::encodeName(path_).constData(), &st) != 0) return;
+        ino_ = st.st_ino; dev_ = st.st_dev; mtime_ = st.st_mtime;
+        settle_.setSingleShot(true);
+        settle_.setInterval(3000);                       // let the package manager finish
+        connect(&settle_, &QTimer::timeout, this, [this] { check(); });
+        auto poke = [this] { settle_.start(); };
+        connect(&w_, &QFileSystemWatcher::fileChanged, this, poke);
+        connect(&w_, &QFileSystemWatcher::directoryChanged, this, poke);   // replaced by rename
+        w_.addPath(path_);
+        w_.addPath(QFileInfo(path_).absolutePath());
+    }
+private:
+    void check() {
+        if (done_) return;
+        struct stat st{};
+        if (::stat(QFile::encodeName(path_).constData(), &st) != 0) { settle_.start(); return; }   // mid-replace
+        if (st.st_ino == ino_ && st.st_dev == dev_ && st.st_mtime == mtime_) {
+            if (!w_.files().contains(path_)) w_.addPath(path_);
+            return;                                      // something else in the folder changed
+        }
+        if (!(st.st_mode & S_IXUSR)) { settle_.start(); return; }
+        done_ = true;
+        ready_();
+    }
+    QFileSystemWatcher w_;
+    QTimer settle_;
+    QString path_;
+    ino_t ino_ = 0; dev_t dev_ = 0; time_t mtime_ = 0;
+    bool done_ = false;
+    std::function<void()> ready_;
+};
+#endif
 
 // The window's font, set once before the first window is built (a tray-only session never
 // pays for it). Each platform gets its own UI face: the system font on macOS, Segoe UI
@@ -178,7 +322,19 @@ public:
         if (!background || !tray_ || !b_->trouble().isEmpty() || g_firstRun) showWindow();
     }
 
+    // A newer version was installed under us: restart into it now if the window is closed,
+    // else say so and restart as soon as it closes.
+    void updateReady() {
+        restartPending_ = true;
+        if (!win_ || !win_->isVisible()) { QCoreApplication::exit(kRestartCode); return; }
+        if (tray_ && QSystemTrayIcon::supportsMessages())
+            tray_->showMessage(QStringLiteral("smooly was updated"),
+                               QStringLiteral("Restart to finish updating: smooly restarts into the new version when you close this window."),
+                               QSystemTrayIcon::NoIcon, 10000);
+    }
+
     void command(const QString& c) {
+        if (c == QLatin1String("quit")) { QCoreApplication::quit(); return; }
         if (c == QLatin1String("toggle")) b_->settings()->set(QStringLiteral("enabled"), b_->settings()->value("enabled").toBool() ? 0 : 1);
         else if (c != QLatin1String("background")) showWindow();
     }
@@ -218,7 +374,11 @@ public:
                 frame();
 #endif
                 connect(win_, &QQuickWindow::visibleChanged, this, [this](bool v) {
-                    if (!v) { b_->setCapturing(false); b_->setWindowInFront(false); if (tray_) unload_.start(); }
+                    if (!v) {
+                        b_->setCapturing(false); b_->setWindowInFront(false);
+                        if (restartPending_) { QCoreApplication::exit(kRestartCode); return; }
+                        if (tray_) unload_.start();
+                    }
                 });
                 connect(win_, &QQuickWindow::activeChanged, this, [this] { b_->setWindowInFront(win_ && win_->isActive()); });
             }
@@ -351,6 +511,7 @@ private:
     QAction* enabled_ = nullptr;
     QAction* ignore_ = nullptr;
     QTimer unload_;
+    bool restartPending_ = false;
 
 public:
     // SMOOLY_MEM_TEST=1 (Linux): memory with the window open, after closing it, and after
@@ -515,6 +676,10 @@ int main(int argc, char* argv[]) {
     QApplication::setApplicationName(QStringLiteral("smooly"));
     QApplication::setOrganizationName(QStringLiteral("smooly"));
     QApplication::setApplicationVersion(QStringLiteral(SMOOLY_VERSION));
+    // Tests of the upgrade takeover run two copies that claim different versions; only in a
+    // throwaway SMOOLY_HOME, never against real settings.
+    if (qEnvironmentVariableIsSet("SMOOLY_HOME") && qEnvironmentVariableIsSet("SMOOLY_TEST_VERSION"))
+        QApplication::setApplicationVersion(qEnvironmentVariable("SMOOLY_TEST_VERSION"));
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication app(argc, argv);
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg")));
@@ -531,12 +696,32 @@ int main(int argc, char* argv[]) {
     QCommandLineOption bg(QStringLiteral("background"), QStringLiteral("Start in the tray without opening the settings window."));
     QCommandLineOption startup(QStringLiteral("startup"), QStringLiteral("Same as --background (used by the login item)."));
     QCommandLineOption toggle(QStringLiteral("toggle"), QStringLiteral("Pause or resume the running smooly."));
-    p.addOptions({ bg, startup, toggle });
+    QCommandLineOption quitOpt(QStringLiteral("quit"), QStringLiteral("Quit the running smooly (and wait until it has)."));
+    p.addOptions({ bg, startup, toggle, quitOpt });
     p.process(app);
     bool background = p.isSet(bg) || p.isSet(startup);
     QString cmd = p.isSet(toggle) ? QStringLiteral("toggle") : background ? QStringLiteral("background") : QStringLiteral("show");
 
-    if (forwardToRunning(cmd)) return 0;
+    {
+        Running run = findRunning();
+        if (p.isSet(quitOpt)) {
+            if (!run.sock) return 0;                     // nothing running: done
+            if (stopRunning(run)) return 0;
+            std::fprintf(stderr, "smooly: the running copy (pid %lld) didn't quit\n", (long long)run.pid);
+            return 1;
+        }
+        if (run.sock) {
+            const bool other = run.version.isEmpty() ? runsDeletedBinary(run.pid)
+                                                     : run.version != QCoreApplication::applicationVersion();
+            if (!other || cmd == QLatin1String("toggle")) { sendTo(run, cmd); return 0; }
+            std::fprintf(stderr, "smooly: replacing the running %s (pid %lld) with %s\n",
+                         run.version.isEmpty() ? "older copy" : qPrintable(run.version), (long long)run.pid, qPrintable(QCoreApplication::applicationVersion()));
+            if (!stopRunning(run)) {                      // couldn't: at least show it, as before
+                if (run.sock->state() == QLocalSocket::ConnectedState) sendTo(run, cmd);
+                return 0;
+            }
+        }
+    }
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));      // every control is styled by smooly's own QML
 
@@ -554,6 +739,8 @@ int main(int argc, char* argv[]) {
     server.listen(instanceName());
     QObject::connect(&server, &QLocalServer::newConnection, [&] {
         while (QLocalSocket* s = server.nextPendingConnection()) {
+            s->write(kHello + QCoreApplication::applicationVersion().toUtf8() + '\n');   // lets a second copy compare versions
+            s->flush();
             QObject::connect(s, &QLocalSocket::readyRead, s, [s, &ui] {
                 while (s->canReadLine()) ui.command(QString::fromUtf8(s->readLine()).trimmed());
             });
@@ -571,7 +758,26 @@ int main(int argc, char* argv[]) {
         QTimer::singleShot(300, &app, [&ui, shotDir] { ui.runShots(shotDir); });
     }
 
+#ifdef Q_OS_LINUX
+    UpdateWatch updates([&ui] { ui.updateReady(); });
+#endif
+
     int rc = app.exec();
     backend.stopEngine();
-    return rc;
+#ifdef Q_OS_LINUX
+    if (rc == kRestartCode) {
+        // Grabs released and the instance socket gone, so the new copy starts clean; exec
+        // keeps this PID, so a systemd service sees the same process carry on.
+        server.close();
+        QLocalServer::removeServer(instanceName());
+        const QByteArray prog = QFile::encodeName(relaunchProgram());
+        std::fprintf(stderr, "smooly: updated on disk, restarting %s\n", prog.constData());
+        std::fflush(stderr);
+        char* argv[] = { const_cast<char*>(prog.constData()), const_cast<char*>("--background"), nullptr };
+        ::execv(argv[0], argv);
+        std::fprintf(stderr, "smooly: restart failed (%s); start smooly again to use the new version\n", std::strerror(errno));
+        return 1;
+    }
+#endif
+    return rc == kRestartCode ? 0 : rc;
 }

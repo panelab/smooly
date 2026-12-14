@@ -583,6 +583,16 @@ QString Backend::importSettings(const QUrl& file) {
     emit editProfileChanged();
     return QString();
 }
+QString Backend::resetAllSettings() {
+    std::wstring err; bool ok;
+    { std::lock_guard<std::mutex> lk(g_mutex); ok = ResetSettings(&err); }
+    if (!ok) return W(err);
+    engine_->reloadAll();
+    onEngineSettingsChanged();
+    emit editProfileChanged();
+    applyCursors();                                     // back to the system's own cursors
+    return QString();
+}
 void Backend::openUrl(const QString& url) { QDesktopServices::openUrl(QUrl(url)); }
 void Backend::checkForUpdates() {
 #ifdef SMOOLY_HAVE_UPDATER

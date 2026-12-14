@@ -1,4 +1,5 @@
 #include "actions.h"
+#include <chrono>
 #include "hypr.h"
 #include "keys.h"
 #include "config.h"
@@ -121,12 +122,21 @@ void Actions::zoom(int units) {
     int d = (int)(zoomLo_ / 120.0); zoomLo_ -= d * 120.0;
     input_event ev[6]; int n = 0;
     bool wrap = !(held_.load() & 1);
-    if (wrap) { ev[n++] = mk(EV_KEY, KEY_LEFTCTRL, 1); ev[n++] = mk(EV_SYN, SYN_REPORT, 0); out_->keyboard(ev, n); n = 0; }
+    // Ctrl and the wheel go out on two virtual devices, which the compositor may read in
+    // either order: give Ctrl a moment to land first, and the wheel one before letting go
+    // (this runs on the action thread, never the input or frame thread).
+    if (wrap) {
+        ev[n++] = mk(EV_KEY, KEY_LEFTCTRL, 1); ev[n++] = mk(EV_SYN, SYN_REPORT, 0); out_->keyboard(ev, n); n = 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
     ev[n++] = mk(EV_REL, REL_WHEEL_HI_RES, units);
     if (d) ev[n++] = mk(EV_REL, REL_WHEEL, d);
     ev[n++] = mk(EV_SYN, SYN_REPORT, 0);
     out_->pointer(ev, n);
-    if (wrap) { n = 0; ev[n++] = mk(EV_KEY, KEY_LEFTCTRL, 0); ev[n++] = mk(EV_SYN, SYN_REPORT, 0); out_->keyboard(ev, n); }
+    if (wrap) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        n = 0; ev[n++] = mk(EV_KEY, KEY_LEFTCTRL, 0); ev[n++] = mk(EV_SYN, SYN_REPORT, 0); out_->keyboard(ev, n);
+    }
 }
 void Actions::releaseHeld() {
     int h = held_.exchange(0);

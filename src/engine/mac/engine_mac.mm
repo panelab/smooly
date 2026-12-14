@@ -55,6 +55,7 @@
 #include "shapes.h"
 #include "mac_keys.h"
 #include "mac_logic.h"
+#include "draglock.h"
 
 // A display link's target (macOS 14+): passes each vsync's time and period on. See "frames".
 @interface SmoolyVsyncTarget : NSObject {
@@ -655,6 +656,7 @@ private:
     std::atomic<unsigned> m_pendGen{0};
     bool     m_frozen = false;
     int      m_dragTotal = 0, m_dragAccX = 0, m_dragAccY = 0;
+    DragLock m_lock;                                   // Scroll & Navigate: scroll or swipe
     double   m_dragVX = 0, m_dragVY = 0, m_dragLastT = 0;
     int      m_gestDx = 0, m_gestDy = 0; bool m_gestArmed = true, m_gestFired = false; double m_gestLastT = 0;
     long     m_trailX = 0, m_trailY = 0;
@@ -1017,10 +1019,10 @@ void MacEngine::updateMoveTap() {
 }
 
 // Click + Drag modes that keep the pointer still while they act (the hand drives them).
-static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 13 || da == 14 || da == 15 || da == 16; }
+static bool dragFreezes(int da) { return da == 1 || da == 3 || da == 4 || da == 5 || da == 7 || da == 8 || da == 9 || da == 10 || da == 13 || da == 14 || da == 15 || da == 16 || da == 17 || da == 18; }
 // Modes macOS can do. 6 Precision would need pointer warping, 11 / 12 window moves need
 // the Accessibility window API per drag: not those.
-static bool dragSupported(int da) { return da >= 1 && da <= 16 && da != 6 && da != 11 && da != 12; }
+static bool dragSupported(int da) { return da >= 1 && da <= 18 && da != 6 && da != 11 && da != 12; }
 
 void MacEngine::freeze(bool on) {
     if (on == m_frozen) return;
@@ -1034,8 +1036,8 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
-    const int dx = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX);
-    const int dy = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY);
+    int dx = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX);
+    int dy = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY);
     const int pb = m_pBtn.load();
 
     if (m_capBtn.load()) {   // a captured press that travels far enough is Click and Drag
@@ -1090,10 +1092,22 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     }
     m_dragTotal += std::abs(dx) + std::abs(dy);
     if (m_dragTotal < zone && !m_pDragged.load()) return ev;
-    const bool first = !m_pDragged.exchange(true);
+    bool first = !m_pDragged.exchange(true);
     if (first && dragFreezes(da)) freeze(true);
 
-    switch (da) {
+    int mode = da;
+    if (da == 18) {   // Scroll & Navigate: lock the direction first
+        const bool decided = m_lock.feed(dx, dy);
+        if (m_lock.mode == DragLock::Scroll) {
+            mode = 1;
+            if (decided) { dx = (int)m_lock.bx; dy = (int)m_lock.by; first = true; }   // pay the travel it took to decide
+        } else {
+            if (int sw = m_lock.swipeStep(decided ? 0 : dx, kNavPx * dmul, inv)) fire(sw > 0 ? 4 : 5, 0, L"");   // hand right = back, like a trackpad swipe
+            return NULL;
+        }
+    }
+
+    switch (mode) {
     case 1: case 2: {   // pan: content follows the hand (Scroll freezes the pointer, Grab lets it travel)
         double uv = inv * dy * pu, uh = inv * dx * pu;   // drag down = content down; drag right = content right
         double t = nowMs();
@@ -1109,7 +1123,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
           queueScroll(m_axV, uv, kInertiaCap, kDragGlideMs);
           queueScroll(m_axH, uh, kInertiaCap, kDragGlideMs); }
         kick();
-        return da == 2 ? ev : NULL;
+        return mode == 2 ? ev : NULL;
     }
     case 3: {   // switch desktop
         m_dragAccX += inv * dx;
@@ -1146,14 +1160,15 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         kick();
         break;
     }
-    case 9: case 10: {   // Zoom / Volume: vertical travel in steps, up = more
-        m_dragAccY -= inv * dy;
-        const int unit = da == 9 ? kZoomDragPx : kVolumePx;
+    case 9: case 10: case 17: {   // Zoom / Volume: travel in steps, up (or right) = more
+        if (da == 17) m_dragAccY += inv * dx;   // Zoom sideways: right = in
+        else          m_dragAccY -= inv * dy;
+        const int unit = da == 10 ? kVolumePx : kZoomDragPx;
         int n = 0;
         while (m_dragAccY >= unit)  { m_dragAccY -= unit; n++; }
         while (m_dragAccY <= -unit) { m_dragAccY += unit; n--; }
         for (int i = 0; i < std::abs(n) && i < 10; i++)
-            fire(da == 9 ? (n > 0 ? 37 : 38) : (n > 0 ? 14 : 15), 0, L"");
+            fire(da != 10 ? (n > 0 ? 37 : 38) : (n > 0 ? 14 : 15), 0, L"");
         break;
     }
     case 16:   // Pinch zoom: the hand's vertical travel is the pinch, up = closer
@@ -1530,7 +1545,7 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
         else fire(pa, pk, pt);
         return NULL;   // the release is swallowed too
     }
-    m_dragTotal = 0; m_dragAccX = m_dragAccY = 0;
+    m_dragTotal = 0; m_dragAccX = m_dragAccY = 0; m_lock.reset();
     m_gestDx = m_gestDy = 0; m_gestFired = false; m_gestArmed = true; m_gestLastT = nowMs();
     m_trailX = m_trailY = 0; m_shape.clear();
     m_autoX.store(0); m_autoY.store(0); m_wheelAcc = 0;
@@ -1583,7 +1598,7 @@ CGEventRef MacEngine::onUp(int btn, CGEventRef ev) {
         return NULL;
     }
     // Coast only if the hand was still moving at release.
-    if (dragged && (da == 1 || da == 2) && nowMs() - m_dragLastT < 40.0) {
+    if (dragged && (da == 1 || da == 2 || (da == 18 && m_lock.mode == DragLock::Scroll)) && nowMs() - m_dragLastT < 40.0) {
         bool go;
         { std::lock_guard<std::mutex> l(g_mutex);
           go = planInertia(m_axV, m_dragVY, kInertiaCap, kInertiaMinVel);
