@@ -119,10 +119,151 @@ int main() {
     struct stat st{};
     CHECK(stat((icons + "/smooly-shake/cursors/default").c_str(), &st) == 0);
     CHECK(access((icons + "/smooly-shake/cursors/left_ptr").c_str(), R_OK) == 0);
+    CHECK(access((icons + "/smooly-shake/cursors/top_left_arrow").c_str(), R_OK) == 0);
     CHECK(access((icons + "/smooly-shake/index.theme").c_str(), R_OK) == 0);
+    CHECK(access((icons + "/smooly-shake/manifest.hl").c_str(), R_OK) == 0);
+    CHECK(access((icons + "/smooly-shake/hyprcursors/left_ptr.hlc").c_str(), R_OK) == 0);
     std::printf("shake theme: %zu sizes (%d-%d px), %.0f KB, built in %.1f ms, kept in %.2f ms\n",
                 sizes.size(), sizes.front(), sizes.back(), st.st_size / 1024.0, firstMs, againMs);
     CHECK(againMs < firstMs);
+
+    // ---- PNG & .hlc encoding: valid PNG header/chunks and valid ZIP container
+    {
+        Image im = arrow(32);
+        std::string png = encodePng(im);
+        CHECK(png.size() > 64 && png.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0);
+        CHECK(png.find("IHDR") != std::string::npos && png.find("IDAT") != std::string::npos && png.find("IEND") != std::string::npos);
+        std::string hlc = encodeHlc(im);
+        CHECK(hlc.size() > png.size() && hlc.compare(0, 4, "PK\x03\x04") == 0);
+        CHECK(hlc.find("meta.hl") != std::string::npos && hlc.find("arrow.png") != std::string::npos);
+        CHECK(hlc.find("resize_algorithm = bilinear") != std::string::npos);
+        CHECK(hlc.find("nominal_size = 1.000000") != std::string::npos);
+        // Non-1:1 nominal-to-bitmap ratio (e.g. 72x72 bitmap with nominal=96) preserves apparent scale.
+        Image scaled = arrow(72); scaled.nominal = 96;
+        std::string hlcNom = encodeHlc(scaled);
+        CHECK(hlcNom.find("nominal_size = 1.333333") != std::string::npos);
+    }
+
+    // ---- hyprcursor theme lookup & buildHypr: uses the native .hlc, never steals Inherits= XCursor
+    {
+        const std::string hicons = root + "/hicons";
+        mkdir(hicons.c_str(), 0755);
+        mkdir((hicons + "/Adwaita").c_str(), 0755);
+        mkdir((hicons + "/Adwaita/cursors").c_str(), 0755);
+        put(hicons + "/Adwaita/cursors/default", encode({ arrow(48) }));
+        mkdir((hicons + "/MyHypr").c_str(), 0755);
+        mkdir((hicons + "/MyHypr/hc").c_str(), 0755);
+        put(hicons + "/MyHypr/manifest.hl", "name = MyHypr\ncursors_directory = hc\n");
+        put(hicons + "/MyHypr/index.theme", "[Icon Theme]\nName=MyHypr\nInherits=Adwaita\n");
+        const std::string fakeHlc = encodeHlc(arrow(48));
+        put(hicons + "/MyHypr/hc/left_ptr.hlc", fakeHlc);
+        setenv("XCURSOR_PATH", hicons.c_str(), 1);
+        CHECK(findHyprArrow("MyHypr") == hicons + "/MyHypr/hc/left_ptr.hlc");
+        CHECK(findArrow("MyHypr").empty());                    // must NOT follow Inherits=Adwaita
+        CHECK(buildHypr(icons, "smooly-shake", findHyprArrow("MyHypr")));
+        CHECK(access((icons + "/smooly-shake/manifest.hl").c_str(), R_OK) == 0);
+        CHECK(access((icons + "/smooly-shake/hyprcursors/left_ptr.hlc").c_str(), R_OK) == 0);
+        CHECK(access((icons + "/smooly-shake/cursors/default").c_str(), R_OK) != 0);   // stale XCursor removed
+        CHECK(buildHypr(icons, "smooly-shake", findHyprArrow("MyHypr")));              // kept on repeat
+        // TOML-only hyprcursor theme (`manifest.toml`) is also recognized and blocks Inherits= fallback.
+        mkdir((hicons + "/TomlHypr").c_str(), 0755);
+        mkdir((hicons + "/TomlHypr/toml_hc").c_str(), 0755);
+        put(hicons + "/TomlHypr/manifest.toml", "[General]\nname = \"TomlHypr\"\ncursors_directory = \"toml_hc\"\n");
+        put(hicons + "/TomlHypr/index.theme", "[Icon Theme]\nName=TomlHypr\nInherits=Adwaita\n");
+        put(hicons + "/TomlHypr/toml_hc/default.hlc", fakeHlc);
+        CHECK(findHyprArrow("TomlHypr") == hicons + "/TomlHypr/toml_hc/default.hlc");
+        CHECK(findArrow("TomlHypr").empty());
+        // Manifest write failure (e.g. manifest.hl.tmp is an obstructing dir) must fail both builders;
+        // removing manifest.hl must invalidate cache hits.
+        const std::string obsIcons = root + "/obs";
+        mkdir(obsIcons.c_str(), 0755);
+        mkdir((obsIcons + "/smooly-shake").c_str(), 0755);
+        put(obsIcons + "/smooly-shake/.smooly-stamp", "smooly-shake 1\n");
+        mkdir((obsIcons + "/smooly-shake/manifest.hl.tmp").c_str(), 0755);
+        CHECK(!build(obsIcons, "smooly-shake", src, sizes));
+        CHECK(!buildHypr(obsIcons, "smooly-shake", findHyprArrow("MyHypr")));
+        rmdir((obsIcons + "/smooly-shake/manifest.hl.tmp").c_str());
+        CHECK(buildHypr(obsIcons, "smooly-shake", findHyprArrow("MyHypr")));
+        unlink((obsIcons + "/smooly-shake/manifest.hl").c_str());
+        CHECK(buildHypr(obsIcons, "smooly-shake", findHyprArrow("MyHypr")));           // rebuilt missing manifest.hl
+        CHECK(access((obsIcons + "/smooly-shake/manifest.hl").c_str(), R_OK) == 0);
+        // Ownership guard: never destructively overwrite an existing non-shake theme directory.
+        const std::string foreignIcons = root + "/foreign";
+        mkdir(foreignIcons.c_str(), 0755);
+        mkdir((foreignIcons + "/smooly-shake").c_str(), 0755);
+        put(foreignIcons + "/smooly-shake/.smooly-stamp", "smooly-cursors 1\n");
+        put(foreignIcons + "/smooly-shake/index.theme", "[Icon Theme]\nName=smooly shake\n");
+        CHECK(!build(foreignIcons, "smooly-shake", src, sizes));
+        CHECK(!buildHypr(foreignIcons, "smooly-shake", findHyprArrow("MyHypr")));
+        CHECK(access((foreignIcons + "/smooly-shake/index.theme").c_str(), R_OK) == 0);
+        unsetenv("XCURSOR_PATH");
+        // Rebuild XCursor shake theme into `icons` so the load benchmark below still measures it.
+        CHECK(build(icons, "smooly-shake", src, sizes));
+    }
+
+    // ---- desktop cursor detection: env, GTK settings, KDE kcminputrc, ~/.icons/default, fallback
+    {
+        const char* oldHome = std::getenv("HOME");
+        const char* oldCfg = std::getenv("XDG_CONFIG_HOME");
+        const char* oldData = std::getenv("XDG_DATA_HOME");
+        const char* oldHT = std::getenv("HYPRCURSOR_THEME");
+        const char* oldHS = std::getenv("HYPRCURSOR_SIZE");
+        const char* oldXT = std::getenv("XCURSOR_THEME");
+        const char* oldXS = std::getenv("XCURSOR_SIZE");
+        auto save = [](const char* v) { return v ? std::string(v) : std::string(); };
+        std::string sHome = save(oldHome), sCfg = save(oldCfg), sData = save(oldData);
+        std::string sHT = save(oldHT), sHS = save(oldHS), sXT = save(oldXT), sXS = save(oldXS);
+
+        const std::string fakeHome = root + "/home";
+        mkdir(fakeHome.c_str(), 0755);
+        mkdir((fakeHome + "/.config").c_str(), 0755);
+        mkdir((fakeHome + "/.config/gtk-3.0").c_str(), 0755);
+        mkdir((fakeHome + "/.icons").c_str(), 0755);
+        mkdir((fakeHome + "/.icons/default").c_str(), 0755);
+        setenv("HOME", fakeHome.c_str(), 1);
+        setenv("XDG_CONFIG_HOME", (fakeHome + "/.config").c_str(), 1);
+        setenv("XDG_DATA_HOME", (fakeHome + "/.local/share").c_str(), 1);
+        unsetenv("HYPRCURSOR_THEME"); unsetenv("HYPRCURSOR_SIZE");
+        unsetenv("XCURSOR_THEME"); unsetenv("XCURSOR_SIZE");
+
+        // Nothing configured -> default, explicitTheme == false
+        auto ci = detectDesktopCursor();
+        CHECK(ci.theme == "default" && ci.size == 24 && !ci.explicitTheme);
+
+        // ~/.icons/default/index.theme
+        put(fakeHome + "/.icons/default/index.theme", "[Icon Theme]\nInherits=Bibata-Modern-Classic\n");
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "Bibata-Modern-Classic" && ci.explicitTheme);
+
+        // kcminputrc beats ~/.icons/default
+        put(fakeHome + "/.config/kcminputrc", "[Mouse]\ncursorTheme=breeze_cursors\ncursorSize=32\n");
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "breeze_cursors" && ci.size == 32 && ci.explicitTheme);
+
+        // gtk-3.0/settings.ini beats kcminputrc
+        put(fakeHome + "/.config/gtk-3.0/settings.ini", "[Settings]\ngtk-cursor-theme-name=Catppuccin\ngtk-cursor-theme-size=28\n");
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "Catppuccin" && ci.size == 28 && ci.explicitTheme);
+
+        // Env vars beat config files; smooly-shake is ignored
+        setenv("XCURSOR_THEME", "smooly-shake", 1);
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "Catppuccin");
+        setenv("XCURSOR_THEME", "EnvXCursor", 1);
+        setenv("XCURSOR_SIZE", "36", 1);
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "EnvXCursor" && ci.size == 36 && ci.explicitTheme);
+        setenv("HYPRCURSOR_THEME", "EnvHypr", 1);
+        ci = detectDesktopCursor();
+        CHECK(ci.theme == "EnvHypr" && ci.explicitTheme);
+
+        auto restore = [](const char* k, const char* orig, const std::string& val) {
+            if (orig) setenv(k, val.c_str(), 1); else unsetenv(k);
+        };
+        restore("HOME", oldHome, sHome); restore("XDG_CONFIG_HOME", oldCfg, sCfg); restore("XDG_DATA_HOME", oldData, sData);
+        restore("HYPRCURSOR_THEME", oldHT, sHT); restore("HYPRCURSOR_SIZE", oldHS, sHS);
+        restore("XCURSOR_THEME", oldXT, sXT); restore("XCURSOR_SIZE", oldXS, sXS);
+    }
 
     // ---- what one size change loads: the shake theme vs a full theme
     void* lib = dlopen("libXcursor.so.1", RTLD_NOW);

@@ -14,11 +14,24 @@
 namespace smooly { namespace lnx { namespace shakecursor {
 
 struct Image { int w = 0, h = 0, hotX = 0, hotY = 0, nominal = 0; std::vector<uint8_t> px; };   // premultiplied BGRA
+struct CursorInfo {
+    std::string theme = "default";
+    int size = 24;
+    bool explicitTheme = false;
+};
 
 // The largest image (first frame) of an XCursor file.
 bool readLargest(const std::string& path, Image* out);
 // An XCursor file holding `frames` (one image each, in the order given).
 std::string encode(const std::vector<Image>& frames);
+// Encode `im` (premultiplied BGRA) as a square RGBA PNG, and package it as a hyprcursor .hlc archive.
+std::string encodePng(const Image& im);
+std::string encodeHlc(const Image& im);
+// Detect the desktop's active cursor theme and size from environment, GTK/KDE configs, and
+// user default icon theme. `explicitTheme` is false when nothing configured a theme.
+CursorInfo detectDesktopCursor();
+// The arrow's compiled .hlc file in a hyprcursor theme (`manifest.hl` + cursors_directory).
+std::string findHyprArrow(const std::string& theme);
 // The arrow's file in `theme`, following index.theme's Inherits= (a few levels), searching
 // the places libXcursor and Hyprland look. Empty when the theme has none (a hyprcursor-only
 // theme, or not installed).
@@ -30,9 +43,13 @@ std::vector<int> sizesFor(int base, double factor, const std::vector<int>& scale
 int snap(const std::vector<int>& sizes, int px);
 
 // Write (or keep, when already current) the theme `name` under `iconsDir`, its arrow drawn
-// from `arrowFile` at `sizes`. Returns false when the arrow can't be read or written.
+// from `arrowFile` at `sizes` (both XCursor and Hyprcursor `.hlc` formats). Returns false
+// when the arrow can't be read or written.
 bool build(const std::string& iconsDir, const std::string& name, const std::string& arrowFile,
            const std::vector<int>& sizes);
+// Write (or keep, when already current) a single-shape Hyprcursor theme `name` under
+// `iconsDir` copied directly from a Hyprcursor theme's arrow `.hlc` file.
+bool buildHypr(const std::string& iconsDir, const std::string& name, const std::string& hlcFile);
 
 // $XDG_DATA_HOME/icons (~/.local/share/icons), where smooly writes its themes.
 std::string userIconsDir();
