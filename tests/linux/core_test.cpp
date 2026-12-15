@@ -1088,6 +1088,78 @@ static void testPendingClickMultiButton() {
     }
 }
 
+// #37: Holding an unrelated mapped button must preserve Precision mode and custom acceleration.
+static void testPrecisionDuringHold() {
+    {
+        FakeHost h; Core core(h);
+        BtnMap back; back.button = 4; back.act[T_CLICK] = ACT_PRECISION;
+        BtnMap fwd;  fwd.button = 5;  fwd.act[T_CLICK] = 14;  // Volume up, no drag
+        BtnMap prec; prec.button = 3; prec.drag = 6;          // Dedicated Precision drag
+        core.setSettings(baseCfg(), { back, fwd, prec });
+        core.onReport(button(BTN_SIDE, 1), 0); core.onReport(button(BTN_SIDE, 0), 10);
+        h.relX = 0;
+        core.onReport(motion(100, 0), 20);
+        CHECK_EQ(h.relX, 35L);                                // before hold
+        h.relX = 0;
+        core.onReport(button(BTN_EXTRA, 1), 30);              // hold Forward (da == 0)
+        core.onReport(motion(100, 0), 40);
+        CHECK_EQ(h.relX, 35L);                                // during unrelated mapped hold
+        h.relX = 0;
+        core.onReport(button(BTN_EXTRA, 0), 50);
+        core.onReport(motion(100, 0), 60);
+        CHECK_EQ(h.relX, 35L);                                // after hold
+        // Dedicated Precision drag must NOT apply the 0.35 factor twice.
+        h.relX = 0;
+        core.onReport(button(BTN_MIDDLE, 1), 70);
+        core.onReport(motion(100, 0), 80);
+        CHECK_EQ(h.relX, 35L);
+        core.onReport(button(BTN_MIDDLE, 0), 90);
+    }
+    {   // Pointer-locking drag still consumes motion even with Precision toggled on.
+        FakeHost h; Core core(h);
+        BtnMap back; back.button = 4; back.act[T_CLICK] = ACT_PRECISION;
+        BtnMap pan;  pan.button = 5;  pan.drag = 1;
+        core.setSettings(baseCfg(), { back, pan });
+        core.onReport(button(BTN_SIDE, 1), 0); core.onReport(button(BTN_SIDE, 0), 10);
+        core.onReport(button(BTN_EXTRA, 1), 20);
+        h.relX = h.relY = 0;
+        core.onReport(motion(0, 20), 30);
+        CHECK_EQ(h.relX + h.relY, 0L);
+        core.onReport(button(BTN_EXTRA, 0), 40);
+    }
+    {   // Custom acceleration curve produces identical output during an unrelated mapped hold.
+        Config c = baseCfg(); c.curve = 1; c.curveSens = 10; c.curveAccel = 50; c.curveCap = 30; c.curveOffset = 0;
+        BtnMap fwd; fwd.button = 5; fwd.act[T_CLICK] = 14;
+        FakeHost hFree, hHeld; Core cFree(hFree), cHeld(hHeld);
+        cFree.setSettings(c, { fwd }); cHeld.setSettings(c, { fwd });
+        cHeld.onReport(button(BTN_EXTRA, 1), 0);
+        long rawTotal = 0;
+        for (int i = 1; i <= 20; i++) {
+            const int dx = 8;
+            rawTotal += dx;
+            hFree.relX = hHeld.relX = 0;
+            cFree.onReport(motion(dx, 0), i * 1.0);
+            cHeld.onReport(motion(dx, 0), i * 1.0);
+            CHECK_EQ(hHeld.relX, hFree.relX);
+        }
+        cHeld.onReport(button(BTN_EXTRA, 0), 25);
+        CHECK(rawTotal > 0);
+    }
+    {   // Non-locking window Move drag keeps Precision scaling even with lockPointer enabled.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.lockPointer = 1;
+        BtnMap back; back.button = 4; back.act[T_CLICK] = ACT_PRECISION;
+        BtnMap move; move.button = 5; move.drag = 11;         // Move window (non-locking)
+        core.setSettings(c, { back, move });
+        core.onReport(button(BTN_SIDE, 1), 0); core.onReport(button(BTN_SIDE, 0), 10);
+        core.onReport(button(BTN_EXTRA, 1), 20);
+        h.relX = 0;
+        core.onReport(motion(100, 0), 30);                    // crosses drag threshold
+        CHECK_EQ(h.relX, 35L);
+        core.onReport(button(BTN_EXTRA, 0), 40);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -1110,6 +1182,7 @@ int main() {
     testShapesHighRate();
     testProfileSwapMidPress();
     testPendingClickMultiButton();
+    testPrecisionDuringHold();
     benchHotPath();
     return finish("linux_core");
 }

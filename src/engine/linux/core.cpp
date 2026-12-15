@@ -518,6 +518,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
         capMoved_ += iabs(dx) + iabs(dy);
         if (capMoved_ >= kCapDragPx) { capMoved_ = -1; h_.captured(capCode_ | kCapDrag); }
     }
+    bool inDrag = false;
     if (pBtn_) {                                              // a managed button is held
         if (pPrecision_) {                                    // Precision: a smaller delta, the remainder kept
             double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
@@ -525,130 +526,135 @@ void Core::onMotion(int& dx, int& dy, double now) {
             return;
         }
         const int da = pDrag_;
-        if (da == 0) return;
-        const int zone = dragPx();
-        const int inv = s_.invertDrag ? -1 : 1;
-        const BtnMap* m = pHasMap_ ? &pMap_ : nullptr;
-        if (da == 7 && m) {                                   // Gesture (flick)
-            if (!gestArmed_ && now - gestLastT_ > 140.0) { gestDx_ = gestDy_ = 0; gestArmed_ = true; }   // a pause re-arms
-            gestLastT_ = now;
-            gestDx_ += dx; gestDy_ += dy;
-            if (gestArmed_ && std::hypot((double)gestDx_, (double)gestDy_) >= gestPx()) {
-                int sl = gestSlot(m, gestDx_, gestDy_);
-                if (m->act[sl] > 0) fire(m->act[sl], m->key[sl], m->txt[sl]);   // act the moment the direction is clear
-                gestFired_ = true; gestArmed_ = false;
-            }
-        }
-        if (da == 14) {                                       // Shapes: record the path
-            trailX_ += dx; trailY_ += dy;
-            recordShapePt();
-        }
-        dragTotal_ += iabs(dx) + iabs(dy);
-        if (dragTotal_ < zone && !pDragged_) return;          // not a drag yet: the pointer moves
-        bool first = !pDragged_;
-        pDragged_ = true;
-        int mode = da;
-        if (da == 18) {                                       // Scroll & Navigate: lock the direction first
-            const bool decided = lock_.feed(dx, dy);
-            if (lock_.mode == DragLock::Scroll) {
-                mode = 1;
-                if (decided) { dx = (int)lock_.bx; dy = (int)lock_.by; first = true; }   // pay the travel it took to decide
-            } else {
-                if (int s = lock_.swipeStep(decided ? 0 : dx, kNavPx * deskMul(), inv)) fire(s > 0 ? 4 : 5, 0, {});   // right = back
-                dx = dy = 0;                                  // undecided or swiping: the pointer holds still
-                return;
-            }
-        }
-        switch (mode) {
-        case 1: case 2: {                                     // Scroll (frozen pointer) / Grab (pointer follows)
-            const double pu = kDragPanUnits * stepPx() / 150.0;
-            double uv = inv * dy * pu, uh = -inv * dx * pu;
-            if (first) {
-                dragVX_ = dragVY_ = 0.0;
-                dragWinX_ = dragWinY_ = 0.0;
-                dragWinT_ = now;
-            } else {
-                dragWinY_ += uv;
-                dragWinX_ += uh;
-                double dtm = now - dragWinT_;
-                if (dtm >= 0.5 - 1e-6) {
-                    const double alpha = 1.0 - std::exp(-dtm / 2.0);
-                    dragVY_ += alpha * (dragWinY_ / dtm - dragVY_);
-                    dragVX_ += alpha * (dragWinX_ / dtm - dragVX_);
-                    dragWinX_ = dragWinY_ = 0.0;
-                    dragWinT_ = now;
+        if (da != 0) {
+            const int zone = dragPx();
+            const int inv = s_.invertDrag ? -1 : 1;
+            const BtnMap* m = pHasMap_ ? &pMap_ : nullptr;
+            if (da == 7 && m) {                               // Gesture (flick)
+                if (!gestArmed_ && now - gestLastT_ > 140.0) { gestDx_ = gestDy_ = 0; gestArmed_ = true; }   // a pause re-arms
+                gestLastT_ = now;
+                gestDx_ += dx; gestDy_ += dy;
+                if (gestArmed_ && std::hypot((double)gestDx_, (double)gestDy_) >= gestPx()) {
+                    int sl = gestSlot(m, gestDx_, gestDy_);
+                    if (m->act[sl] > 0) fire(m->act[sl], m->key[sl], m->txt[sl]);   // act the moment the direction is clear
+                    gestFired_ = true; gestArmed_ = false;
                 }
             }
-            dragLastT_ = now;
-            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
-            const Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
-            queueScroll(axV, uv, kInertiaCap, pan);
-            queueScroll(axH, uh, kInertiaCap, pan);
-            if (mode == 1) dx = dy = 0;                       // Scroll (and Scroll & Navigate) freeze the pointer
-            return;
-        }
-        case 3: {                                             // switch desktop
-            dragAccX_ += inv * dx;
-            const int dp = (int)(kDeskPx * deskMul());
-            if (dragAccX_ >= dp) { dragAccX_ = 0; fire(23, 0, {}); }
-            else if (dragAccX_ <= -dp) { dragAccX_ = 0; fire(22, 0, {}); }
-            break;
-        }
-        case 4: if (first) fire(20, 0, {}); break;            // Task View / overview
-        case 15: {                                            // Workspaces & Overview
-            dragAccX_ += inv * dx; dragAccY_ += inv * dy;
-            const int dp = (int)(kDeskPx * deskMul());
-            if (dragAccX_ >= dp) { dragAccX_ = 0; dragAccY_ = 0; fire(22, 0, {}); }   // push right: the workspace to the left
-            else if (dragAccX_ <= -dp) { dragAccX_ = 0; dragAccY_ = 0; fire(23, 0, {}); }
-            else if (!gestFired_ && std::abs(dragAccY_) >= dp * 0.6 && std::abs(dragAccY_) > 2 * std::abs(dragAccX_)) {
-                fire(dragAccY_ < 0 ? 20 : 21, 0, {});           // up: overview · down: show desktop
-                gestFired_ = true; dragAccY_ = 0;
+            if (da == 14) {                                   // Shapes: record the path
+                trailX_ += dx; trailY_ += dy;
+                recordShapePt();
             }
-            break;
+            dragTotal_ += iabs(dx) + iabs(dy);
+            if (dragTotal_ >= zone || pDragged_) {
+                inDrag = true;
+                bool first = !pDragged_;
+                pDragged_ = true;
+                int mode = da;
+                if (da == 18) {                               // Scroll & Navigate: lock the direction first
+                    const bool decided = lock_.feed(dx, dy);
+                    if (lock_.mode == DragLock::Scroll) {
+                        mode = 1;
+                        if (decided) { dx = (int)lock_.bx; dy = (int)lock_.by; first = true; }   // pay the travel it took to decide
+                    } else {
+                        if (int s = lock_.swipeStep(decided ? 0 : dx, kNavPx * deskMul(), inv)) fire(s > 0 ? 4 : 5, 0, {});   // right = back
+                        dx = dy = 0;                          // undecided or swiping: the pointer holds still
+                        return;
+                    }
+                }
+                switch (mode) {
+                case 1: case 2: {                             // Scroll (frozen pointer) / Grab (pointer follows)
+                    const double pu = kDragPanUnits * stepPx() / 150.0;
+                    double uv = inv * dy * pu, uh = -inv * dx * pu;
+                    if (first) {
+                        dragVX_ = dragVY_ = 0.0;
+                        dragWinX_ = dragWinY_ = 0.0;
+                        dragWinT_ = now;
+                    } else {
+                        dragWinY_ += uv;
+                        dragWinX_ += uh;
+                        double dtm = now - dragWinT_;
+                        if (dtm >= 0.5 - 1e-6) {
+                            const double alpha = 1.0 - std::exp(-dtm / 2.0);
+                            dragVY_ += alpha * (dragWinY_ / dtm - dragVY_);
+                            dragVX_ += alpha * (dragWinX_ / dtm - dragVX_);
+                            dragWinX_ = dragWinY_ = 0.0;
+                            dragWinT_ = now;
+                        }
+                    }
+                    dragLastT_ = now;
+                    glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
+                    const Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
+                    queueScroll(axV, uv, kInertiaCap, pan);
+                    queueScroll(axH, uh, kInertiaCap, pan);
+                    if (mode == 1) { dx = dy = 0; return; }   // Scroll (and Scroll & Navigate) freeze the pointer
+                    break;
+                }
+                case 3: {                                     // switch desktop
+                    dragAccX_ += inv * dx;
+                    const int dp = (int)(kDeskPx * deskMul());
+                    if (dragAccX_ >= dp) { dragAccX_ = 0; fire(23, 0, {}); }
+                    else if (dragAccX_ <= -dp) { dragAccX_ = 0; fire(22, 0, {}); }
+                    break;
+                }
+                case 4: if (first) fire(20, 0, {}); break;    // Task View / overview
+                case 15: {                                    // Workspaces & Overview
+                    dragAccX_ += inv * dx; dragAccY_ += inv * dy;
+                    const int dp = (int)(kDeskPx * deskMul());
+                    if (dragAccX_ >= dp) { dragAccX_ = 0; dragAccY_ = 0; fire(22, 0, {}); }   // push right: the workspace to the left
+                    else if (dragAccX_ <= -dp) { dragAccX_ = 0; dragAccY_ = 0; fire(23, 0, {}); }
+                    else if (!gestFired_ && std::abs(dragAccY_) >= dp * 0.6 && std::abs(dragAccY_) > 2 * std::abs(dragAccX_)) {
+                        fire(dragAccY_ < 0 ? 20 : 21, 0, {}); // up: overview · down: show desktop
+                        gestFired_ = true; dragAccY_ = 0;
+                    }
+                    break;
+                }
+                case 5: {                                     // navigate back / forward
+                    dragAccX_ += inv * dx;
+                    const int np = (int)(kNavPx * deskMul());
+                    if (dragAccX_ >= np) { dragAccX_ = 0; fire(5, 0, {}); }
+                    else if (dragAccX_ <= -np) { dragAccX_ = 0; fire(4, 0, {}); }
+                    break;
+                }
+                case 8: {                                     // Autoscroll: offset from the anchor sets the speed
+                    autoX_ = std::max(-400, std::min(400, autoX_ + inv * dx));
+                    autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
+                    autoOn_ = true;
+                    glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
+                    if (autoMoving()) kick_ = true;
+                    break;
+                }
+                case 9: case 10: case 17: {                   // Zoom / Volume: travel in steps, up (or right) = more
+                    if (da == 17) dragAccY_ += inv * dx;      // Zoom sideways: right = in
+                    else          dragAccY_ -= inv * dy;
+                    const int unit = da == 10 ? kVolumePx : kZoomDragPx;
+                    int n = 0;
+                    while (dragAccY_ >= unit)  { dragAccY_ -= unit; n++; }
+                    while (dragAccY_ <= -unit) { dragAccY_ += unit; n--; }
+                    if (n && da != 10) { zoomQ_ += n * 120; kick_ = true; }
+                    else if (n) { volQ_ += n; kick_ = true; }
+                    break;
+                }
+                case 11: case 12: break;                      // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
+                // Rotate does nothing on Linux (uinput can't inject touch at a window); Gesture and
+                // Shapes are read from the hand's travel (no trail overlay here).
+                default: break;
+                }
+                // Everything here only reads the hand's travel, so the pointer moves along unless
+                // "Keep the pointer still" is on (Scroll / Autoscroll held it above already).
+                if (dragHoldsPointer(mode, s_.lockPointer)) { dx = dy = 0; return; }
+            }
         }
-        case 5: {                                             // navigate back / forward
-            dragAccX_ += inv * dx;
-            const int np = (int)(kNavPx * deskMul());
-            if (dragAccX_ >= np) { dragAccX_ = 0; fire(5, 0, {}); }
-            else if (dragAccX_ <= -np) { dragAccX_ = 0; fire(4, 0, {}); }
-            break;
-        }
-        case 8: {                                             // Autoscroll: offset from the anchor sets the speed
-            autoX_ = std::max(-400, std::min(400, autoX_ + inv * dx));
-            autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
-            autoOn_ = true;
-            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
-            if (autoMoving()) kick_ = true;
-            break;
-        }
-        case 9: case 10: case 17: {                           // Zoom / Volume: travel in steps, up (or right) = more
-            if (da == 17) dragAccY_ += inv * dx;              // Zoom sideways: right = in
-            else          dragAccY_ -= inv * dy;
-            const int unit = da == 10 ? kVolumePx : kZoomDragPx;
-            int n = 0;
-            while (dragAccY_ >= unit)  { dragAccY_ -= unit; n++; }
-            while (dragAccY_ <= -unit) { dragAccY_ += unit; n--; }
-            if (n && da != 10) { zoomQ_ += n * 120; kick_ = true; }
-            else if (n) { volQ_ += n; kick_ = true; }
-            break;
-        }
-        case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
-        // Rotate does nothing on Linux (uinput can't inject touch at a window); Gesture and
-        // Shapes are read from the hand's travel (no trail overlay here).
-        default: break;
-        }
-        // Everything here only reads the hand's travel, so the pointer moves along unless
-        // "Keep the pointer still" is on (Scroll / Autoscroll held it above already).
-        if (dragHoldsPointer(mode, s_.lockPointer)) dx = dy = 0;   // consume the move (freeze the pointer)
-        return;
     }
-    // Real hand movement with nothing held.
-    if (s_.shake && shake_.feed(dx, now, kShakeSensPx[clampIdx(s_.shakeSens, 3, 1)],
-                                kShakeSensRev[clampIdx(s_.shakeSens, 3, 1)], kShakeWindowMs))
-        h_.shake(kShakeHoldMs);
-    if (glideWheel_) {                                        // moved away (or "Moving the mouse stops the glide")
-        moveSinceNotch_ += iabs(dx) + iabs(dy);
-        if (moveSinceNotch_ > (s_.stopMove ? kGlideNudgePx : kGlideLeaveCounts)) { moveSinceNotch_ = -1e12; stopGlide(); }
+    // Normal pointer movement (nothing held, an unrelated mapped button with no drag,
+    // or a drag that does not freeze the pointer).
+    if (!inDrag) {
+        if (s_.shake && shake_.feed(dx, now, kShakeSensPx[clampIdx(s_.shakeSens, 3, 1)],
+                                    kShakeSensRev[clampIdx(s_.shakeSens, 3, 1)], kShakeWindowMs))
+            h_.shake(kShakeHoldMs);
+        if (glideWheel_) {                                    // moved away (or "Moving the mouse stops the glide")
+            moveSinceNotch_ += iabs(dx) + iabs(dy);
+            if (moveSinceNotch_ > (s_.stopMove ? kGlideNudgePx : kGlideLeaveCounts)) { moveSinceNotch_ = -1e12; stopGlide(); }
+        }
     }
     if (s_.curve) {                                           // custom acceleration curve
         if (curveLastT_ < 0 || now - curveLastT_ > 80.0) {
