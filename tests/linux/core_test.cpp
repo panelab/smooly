@@ -812,6 +812,49 @@ static void testDragInertiaExclusion() {
     }
 }
 
+// #31: Removing a mouse releases buttons held only by it and preserves buttons held by another mouse.
+static void testDeviceRemoval() {
+    auto keyCount = [](const FakeHost& h, uint16_t code, int val) {
+        int n = 0; for (const auto& e : h.keys) if (e.code == code && e.value == val) n++; return n;
+    };
+    BtnMap chord; chord.button = 4; chord.with = 1; chord.act[T_CLICK] = 14;
+    {   // Only holder unplugged -> one matching up, chord state cleared.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { chord });
+        core.onReport(button(BTN_LEFT, 1), 0, 1);
+        CHECK_EQ(keyCount(h, BTN_LEFT, 1), 1);
+        core.onDeviceRemoved(1);
+        CHECK_EQ(keyCount(h, BTN_LEFT, 0), 1);
+        core.onReport(button(BTN_SIDE, 1), 10, 2);
+        core.onReport(button(BTN_SIDE, 0), 20, 2);
+        CHECK_EQ(h.acts(14), 0);                              // no phantom Left + Back chord
+    }
+    {   // Two mice both holding BTN_LEFT: removing one keeps BTN_LEFT down and preserves chord.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { chord });
+        core.onReport(button(BTN_LEFT, 1), 0, 1);
+        core.onReport(button(BTN_LEFT, 1), 2, 2);
+        core.onDeviceRemoved(1);
+        CHECK_EQ(keyCount(h, BTN_LEFT, 0), 0);                // mouse 2 still holds it
+        core.onReport(button(BTN_SIDE, 1), 10, 2);
+        core.onReport(button(BTN_SIDE, 0), 20, 2);
+        CHECK_EQ(h.acts(14), 1);                              // real chord still works
+        core.onReport(button(BTN_LEFT, 0), 30, 2);
+        CHECK_EQ(keyCount(h, BTN_LEFT, 0), 1);                // released once mouse 2 lets go
+    }
+    {   // Pausing the engine (reset) is separate from device removal: native BTN_LEFT stays held until released.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { chord });
+        core.onReport(button(BTN_LEFT, 1), 0, 1);
+        Config off = baseCfg(); off.enabled = 0;
+        core.setSettings(off, { chord });
+        CHECK_EQ(keyCount(h, BTN_LEFT, 0), 0);                // still physically held
+        core.onReport(button(BTN_LEFT, 0), 10, 1);
+        CHECK_EQ(keyCount(h, BTN_LEFT, 0), 1);                // physical release passes through
+        core.setSettings(baseCfg(), { chord });
+        core.onReport(button(BTN_SIDE, 1), 20, 1);
+        core.onReport(button(BTN_SIDE, 0), 30, 1);
+        CHECK_EQ(h.acts(14), 0);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -828,6 +871,7 @@ int main() {
     testCurvePollingRates();
     testSmoothZoomScope();
     testDragInertiaExclusion();
+    testDeviceRemoval();
     benchHotPath();
     return finish("linux_core");
 }

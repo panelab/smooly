@@ -132,6 +132,38 @@ void Core::queueScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
     kick_ = true;
 }
 
+Core::DevState& Core::devState(uint32_t id) {
+    for (auto& d : devs_) if (d.id == id) return d;
+    DevState d;
+    d.id = id;
+    devs_.push_back(std::move(d));
+    return devs_.back();
+}
+bool Core::anyOtherFwd(uint32_t skipId, uint16_t code) const {
+    for (const auto& d : devs_) {
+        if (d.id == skipId) continue;
+        if (std::find(d.fwdBtns.begin(), d.fwdBtns.end(), code) != d.fwdBtns.end()) return true;
+    }
+    return false;
+}
+void Core::recomputeDownMask() {
+    unsigned m = 0;
+    for (const auto& d : devs_) m |= d.downMask;
+    downMask_ = m;
+}
+void Core::forwardBtn(DevState& dev, uint16_t code, int32_t value) {
+    if (value == 1) {
+        if (std::find(dev.fwdBtns.begin(), dev.fwdBtns.end(), code) == dev.fwdBtns.end()) {
+            const bool alreadyDown = anyOtherFwd(dev.id, code);
+            dev.fwdBtns.push_back(code);
+            if (!alreadyDown) push(EV_KEY, code, 1);
+        }
+    } else if (value == 0) {
+        dev.fwdBtns.erase(std::remove(dev.fwdBtns.begin(), dev.fwdBtns.end(), code), dev.fwdBtns.end());
+        if (!anyOtherFwd(dev.id, code)) push(EV_KEY, code, 0);
+    }
+}
+
 // ---- actions ------------------------------------------------------------------------
 void Core::fire(int a, int combo, const std::wstring& text) {
     if (a <= 0 || a == 6) return;                       // Default (nothing to give back) / None
@@ -158,10 +190,36 @@ void Core::dropPressEffects() {
     shapePts_.clear();
 }
 
+void Core::onDeviceRemoved(uint32_t devId) {
+    if (pBtn_ && pDev_ == devId) {
+        const bool wasPan = activePan();
+        dropPressEffects();
+        if (wasPan) { stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; }
+        if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
+        appSwQ_ = 0; appSwEnd_ = false;
+        pBtn_ = 0; pDev_ = 0; pPressFired_ = false;
+    }
+    if (capBtn_ && capDev_ == devId) {
+        capBtn_ = 0; capDev_ = 0;
+        h_.captured(capCode_ | kCapUp);
+    }
+    for (auto it = devs_.begin(); it != devs_.end(); ++it) {
+        if (it->id != devId) continue;
+        for (uint16_t code : it->fwdBtns)
+            if (!anyOtherFwd(devId, code)) push(EV_KEY, code, 0);
+        devs_.erase(it);
+        break;
+    }
+    recomputeDownMask();
+    flush();
+}
+
 void Core::reset() {
-    swallowUp_ = 0;
+    for (auto& d : devs_) d.swallowUp = 0;
     if (pBtn_) {   // its release still comes: swallow it, its press never reached the app
-        dropPressEffects(); swallowUp_ = 1u << pBtn_; pBtn_ = 0; pPressFired_ = false;
+        dropPressEffects();
+        devState(pDev_).swallowUp |= 1u << pBtn_;
+        pBtn_ = 0; pDev_ = 0; pPressFired_ = false;
     }
     if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
     appSwEnd_ = false;
@@ -200,7 +258,7 @@ bool Core::zoomReady(double now) {
 }
 
 // ---- input --------------------------------------------------------------------------
-bool Core::onReport(const Report& r, double now) {
+bool Core::onReport(const Report& r, double now, uint32_t devId) {
     kick_ = false;
     const bool off = !s_.enabled, exclAll = (excl_ & 3) == 3;
     if ((off || exclAll) && !pBtn_) {
@@ -209,16 +267,18 @@ bool Core::onReport(const Report& r, double now) {
         // able to resume.
         for (int i = 0; i < r.nbtn; i++) {
             const KeyEv& k = r.btn[i];
+            if (k.value == 2) continue;
             int b = btnOf(k.code);
+            DevState& dev = devState(devId);
             if (off && b >= 3 && k.value == 1) {
                 bool hit = false;
                 for (auto& m : maps_) if (m.button == b && !m.mods && !m.with && m.act[T_CLICK] == ACT_PAUSE) hit = true;
-                if (hit) { swallowUp_ |= 1u << b; Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); continue; }
+                if (hit) { dev.swallowUp |= 1u << b; Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); continue; }
             }
-            if (b && k.value == 0 && (swallowUp_ & (1u << b))) { swallowUp_ &= ~(1u << b); downMask_ &= ~(1u << b); continue; }
-            if (b && k.value == 1) downMask_ |= 1u << b;
-            if (b && k.value == 0) downMask_ &= ~(1u << b);
-            push(EV_KEY, k.code, k.value);
+            if (b && k.value == 0 && (dev.swallowUp & (1u << b))) { dev.swallowUp &= ~(1u << b); dev.downMask &= ~(1u << b); recomputeDownMask(); continue; }
+            if (b && k.value == 1) { dev.downMask |= 1u << b; recomputeDownMask(); }
+            if (b && k.value == 0) { dev.downMask &= ~(1u << b); recomputeDownMask(); }
+            forwardBtn(dev, k.code, k.value);
         }
         if (r.dx) push(EV_REL, REL_X, r.dx);
         if (r.dy) push(EV_REL, REL_Y, r.dy);
@@ -232,16 +292,16 @@ bool Core::onReport(const Report& r, double now) {
             const KeyEv& k = r.btn[i];
             if (k.value == 2) continue;                       // autorepeat means nothing for a button
             int b = btnOf(k.code);
-            bool swallowed = b ? (k.value ? onPress(b, now) : onRelease(b, now, evNow)) : false;
-            if (!swallowed) push(EV_KEY, k.code, k.value);
+            bool swallowed = b ? (k.value ? onPress(b, now, devId) : onRelease(b, now, devId, evNow)) : false;
+            if (!swallowed) forwardBtn(devState(devId), k.code, k.value);
         }
         int dx = r.dx, dy = r.dy;
         if (dx || dy) onMotion(dx, dy, evNow);
         if (dx) push(EV_REL, REL_X, dx);
         if (dy) push(EV_REL, REL_Y, dy);
         for (int i = 0; i < r.nother; i++) push(r.other[i].type, r.other[i].code, r.other[i].value);
-        if (r.wheel)  onWheel(false, r.wheel, now);
-        if (r.hwheel) onWheel(true, r.hwheel, now);
+        if (r.wheel)  onWheel(false, r.wheel, now, devId);
+        if (r.hwheel) onWheel(true, r.hwheel, now, devId);
         flush();
     }
     if (r.nkey) {                                             // keyboard keys on a mouse node
@@ -259,19 +319,21 @@ bool Core::onReport(const Report& r, double now) {
     return wake;
 }
 
-bool Core::onPress(int b, double now) {
+bool Core::onPress(int b, double now, uint32_t devId) {
+    DevState& dev = devState(devId);
     if (s_.debounce) {   // a press within a few ms of the same button's release is the contact bouncing
-        if (upAt_[b] > 0 && now - upAt_[b] < kDebounceMs[clampIdx(s_.debounce, 3, 0)]) { chatter_[b] = true; return true; }
+        if (dev.upAt[b] > 0 && now - dev.upAt[b] < kDebounceMs[clampIdx(s_.debounce, 3, 0)]) { dev.chatter[b] = true; return true; }
     }
-    downMask_ |= 1u << b;
+    dev.downMask |= 1u << b;
+    recomputeDownMask();
     if (b <= 2 && glideWheel_) { stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; }   // a click stops a glide dead
     const int mods = h_.mods();
     const int with = heldOther(b);
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
-        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capMoved_ = 0; capWheeled_ = false;
+        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capDev_ = devId; capMoved_ = 0; capWheeled_ = false;
         h_.captured(capCode_);
         h_.seen();
-        swallowUp_ |= 1u << b;
+        dev.swallowUp |= 1u << b;
         return true;
     }
     if (excl_ & 2) return false;                              // the app opted out of button remaps
@@ -281,8 +343,8 @@ bool Core::onPress(int b, double now) {
     if (!needs) return false;
     // A press already in progress is taken over: its effects end now and its release
     // is swallowed, since its down never reached the app either.
-    if (pBtn_) { if (pBtn_ != b) swallowUp_ |= 1u << pBtn_; dropPressEffects(); }
-    pBtn_ = b; pMap_ = mi; pDownAt_ = now;
+    if (pBtn_) { if (pBtn_ != b || pDev_ != devId) devState(pDev_).swallowUp |= 1u << pBtn_; dropPressEffects(); }
+    pBtn_ = b; pDev_ = devId; pMap_ = mi; pDownAt_ = now;
     pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
     pHoldAct_ = m->act[T_HOLD]; pHoldCombo_ = m->key[T_HOLD]; pDrag_ = m->drag;
     if (actTakesText(pHoldAct_)) pHoldText_ = m->txt[T_HOLD]; else pHoldText_.clear();
@@ -313,17 +375,19 @@ bool Core::onPress(int b, double now) {
     return true;
 }
 
-bool Core::onRelease(int b, double now, double evNow) {
+bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
+    DevState& dev = devState(devId);
     if (s_.debounce) {
-        if (chatter_[b]) { chatter_[b] = false; return true; }
-        upAt_[b] = now;
+        if (dev.chatter[b]) { dev.chatter[b] = false; return true; }
+        dev.upAt[b] = now;
     }
-    downMask_ &= ~(1u << b);
+    dev.downMask &= ~(1u << b);
+    recomputeDownMask();
     if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
-    if (b == capBtn_) { capBtn_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
-    if (swallowUp_ & (1u << b)) { swallowUp_ &= ~(1u << b); return true; }
-    if (pBtn_ != b) return false;
-    pBtn_ = 0;
+    if (b == capBtn_ && devId == capDev_) { capBtn_ = 0; capDev_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
+    if (dev.swallowUp & (1u << b)) { dev.swallowUp &= ~(1u << b); return true; }
+    if (pBtn_ != b || pDev_ != devId) return false;
+    pBtn_ = 0; pDev_ = 0;
     kick_ = true;
     const int da = pDrag_;
     if (pPressFired_) {                                       // already acted on the press
@@ -562,7 +626,8 @@ bool Core::tiltDue(int dir, double now) {
     return true;
 }
 
-void Core::onWheel(bool horiz, int delta, double now) {
+void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
+    (void)devId;
     if (!delta) return;
     moveSinceNotch_ = 0.0;
     const Config& c = s_;
