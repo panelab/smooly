@@ -973,6 +973,85 @@ static void testShapesHighRate() {
     }
 }
 
+// #35: Swapping/reordering/removing maps mid-press must never resolve against an unrelated row.
+static void testProfileSwapMidPress() {
+    auto countKey = [](const FakeHost& h, Cmd::Kind k, int code) {
+        int n = 0; for (const auto& c : h.cmds) if (c.kind == k && c.a == code) n++; return n;
+    };
+    {   // Deferred click + replacement row at index 0.
+        FakeHost h; Core core(h);
+        BtnMap back; back.button = 4; back.act[T_CLICK] = 14; back.drag = 1;
+        BtnMap fwd;  fwd.button = 5;  fwd.act[T_CLICK] = 15;
+        core.setSettings(baseCfg(), { back });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.setSettings(baseCfg(), { fwd });
+        core.onReport(button(BTN_SIDE, 0), 10);
+        CHECK_EQ(h.acts(14), 1);
+        CHECK_EQ(h.acts(15), 0);
+    }
+    {   // Reordered and removed maps during held modifier key -> released once.
+        FakeHost h; Core core(h);
+        BtnMap back; back.button = 4; back.act[T_CLICK] = ACT_HOLD_CTRL;
+        core.setSettings(baseCfg(), { back });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.setSettings(baseCfg(), {});
+        core.onReport(button(BTN_SIDE, 0), 10);
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTCTRL), 1);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTCTRL), 1);
+    }
+    {   // Gesture flick across map removal/reorder.
+        FakeHost h; Core core(h);
+        BtnMap back; back.button = 4; back.drag = 7; back.act[T_GR] = 23;
+        BtnMap other; other.button = 5; other.drag = 7; other.act[T_GR] = 22;
+        core.setSettings(baseCfg(), { back, other });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.setSettings(baseCfg(), { other });
+        for (int i = 1; i <= 5; i++) core.onReport(motion(10, 0), i * 5.0);
+        core.onReport(button(BTN_SIDE, 0), 30);
+        CHECK_EQ(h.acts(23), 1); CHECK_EQ(h.acts(22), 0);
+    }
+    {   // Button + wheel (Custom actions) with maps swapped while queued.
+        FakeHost h; Core core(h);
+        BtnMap cust; cust.button = 4; cust.scroll = 10; cust.act[T_SUP] = 14; cust.act[T_SDN] = 15;
+        BtnMap rep;  rep.button = 5;  rep.scroll = 10;  rep.act[T_SUP] = 20;  rep.act[T_SDN] = 21;
+        core.setSettings(baseCfg(), { cust });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(120), 2);
+        core.setSettings(baseCfg(), { rep });
+        frames(core, 3, 50);
+        core.onReport(button(BTN_SIDE, 0), 55);
+        CHECK_EQ(h.acts(14), 1); CHECK_EQ(h.acts(20) + h.acts(21), 0);
+    }
+    {   // Switch apps + map removal -> Alt released exactly once.
+        FakeHost h; Core core(h);
+        BtnMap sw; sw.button = 4; sw.scroll = 8;
+        core.setSettings(baseCfg(), { sw });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(-120), 1);
+        core.tick(2, 8);
+        core.setSettings(baseCfg(), {});
+        core.onReport(button(BTN_SIDE, 0), 10);
+        frames(core, 11, 100);
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTALT), 1);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 1);
+    }
+    {   // An old-profile press releasing after swap must not join the new profile's click cycle.
+        FakeHost h; Core core(h);
+        BtnMap profA; profA.button = 4; profA.act[T_CLICK] = 14; profA.act[T_DBL] = 15;
+        BtnMap profB; profB.button = 4; profB.act[T_CLICK] = 20; profB.act[T_DBL] = 21;
+        core.setSettings(baseCfg(), { profA });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.setSettings(baseCfg(), { profB });
+        core.onReport(button(BTN_SIDE, 0), 5);                // releases old profile A press -> fires 14
+        core.onReport(button(BTN_SIDE, 1), 90);
+        core.onReport(button(BTN_SIDE, 0), 95);               // first tap in profile B -> must NOT fire 21 (double click)
+        CHECK_EQ(h.acts(14), 1);
+        CHECK_EQ(h.acts(21), 0);
+        frames(core, 100, 600);
+        CHECK_EQ(h.acts(20), 1);                              // resolves as profile B's single click
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -993,6 +1072,7 @@ int main() {
     testFlickWakeBounded();
     testAutoscrollDeadZone();
     testShapesHighRate();
+    testProfileSwapMidPress();
     benchHotPath();
     return finish("linux_core");
 }

@@ -144,8 +144,11 @@ private:
 
     // buttons
     unsigned downMask_ = 0;
-    int  pBtn_ = 0, pMap_ = -1, pDrag_ = 0, pHoldAct_ = 0, pHoldCombo_ = 0;
+    int  pBtn_ = 0, pDrag_ = 0, pHoldAct_ = 0, pHoldCombo_ = 0;
     uint32_t pDev_ = 0;
+    BtnMap pMap_;
+    bool pHasMap_ = false;
+    uint64_t settingsGen_ = 0, pGen_ = 0, lastClickGen_ = 0;
     std::wstring pHoldText_;
     double pDownAt_ = 0, pHoldMs_ = 220;
     bool pHoldRep_ = false, pHoldFired_ = false, pScrolled_ = false, pDragged_ = false, pPressFired_ = false;
@@ -177,7 +180,8 @@ private:
     int lastClickBtn_ = 0, clickLevel_ = 0; double lastClickAt_ = -1e18;
     int pendAct_ = 0, pendCombo_ = 0; std::wstring pendText_; double pendDeadline_ = 0;
     // step queues, drained a step per frame
-    int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, custQ_ = 0, custMap_ = -1, appSwQ_ = 0;
+    int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, custQ_ = 0, appSwQ_ = 0;
+    int custAct_[2] = {}, custKey_[2] = {}; std::wstring custTxt_[2];
     bool appSwAlt_ = false, appSwEnd_ = false;
     // pointer
     bool precToggle_ = false;

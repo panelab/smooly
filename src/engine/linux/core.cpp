@@ -36,6 +36,8 @@ void Core::setSettings(Config cfg, std::vector<BtnMap> maps) {
     const bool wasCurve = s_.curve != 0;
     std::swap(s_, cfg);
     std::swap(maps_, maps);
+    ++settingsGen_;
+    lastClickBtn_ = 0; clickLevel_ = 0; lastClickGen_ = 0;
     if (wasCurve && !s_.curve) {
         curveVel_ = curveRX_ = curveRY_ = 0.0;
         curveWinDx_ = curveWinDy_ = 0.0;
@@ -221,7 +223,7 @@ void Core::onDeviceRemoved(uint32_t devId) {
         if (wasPan) { stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; }
         if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
         appSwQ_ = 0; appSwEnd_ = false;
-        pBtn_ = 0; pDev_ = 0; pPressFired_ = false;
+        pBtn_ = 0; pDev_ = 0; pPressFired_ = false; pHasMap_ = false;
     }
     if (capBtn_ && capDev_ == devId) {
         capBtn_ = 0; capDev_ = 0;
@@ -243,7 +245,7 @@ void Core::reset() {
     if (pBtn_) {   // its release still comes: swallow it, its press never reached the app
         dropPressEffects();
         devState(pDev_).swallowUp |= 1u << pBtn_;
-        pBtn_ = 0; pDev_ = 0; pPressFired_ = false;
+        pBtn_ = 0; pDev_ = 0; pPressFired_ = false; pHasMap_ = false;
     }
     if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
     appSwEnd_ = false;
@@ -368,23 +370,23 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     // A press already in progress is taken over: its effects end now and its release
     // is swallowed, since its down never reached the app either.
     if (pBtn_) { if (pBtn_ != b || pDev_ != devId) devState(pDev_).swallowUp |= 1u << pBtn_; dropPressEffects(); }
-    pBtn_ = b; pDev_ = devId; pMap_ = mi; pDownAt_ = now;
+    pBtn_ = b; pDev_ = devId; pMap_ = *m; pHasMap_ = true; pGen_ = settingsGen_; pDownAt_ = now;
     pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
-    pHoldAct_ = m->act[T_HOLD]; pHoldCombo_ = m->key[T_HOLD]; pDrag_ = m->drag;
-    if (actTakesText(pHoldAct_)) pHoldText_ = m->txt[T_HOLD]; else pHoldText_.clear();
-    pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0 || actRepeats(m->act[T_HOLD]);
+    pHoldAct_ = pMap_.act[T_HOLD]; pHoldCombo_ = pMap_.key[T_HOLD]; pDrag_ = pMap_.drag;
+    if (actTakesText(pHoldAct_)) pHoldText_ = pMap_.txt[T_HOLD]; else pHoldText_.clear();
+    pHoldMs_ = holdMs(&pMap_); pHoldRep_ = pMap_.rep != 0 || actRepeats(pMap_.act[T_HOLD]);
     pPrecision_ = false; holdRepNext_ = 0;
     h_.seen();
     // Fire a click as early as possible: when nothing else this
     // button could become (no double/triple, hold, release, drag or scroll), act on the press.
-    bool pressFire = m->act[T_CLICK] != 0 && !m->act[T_DBL] && !m->act[T_TRI] && !m->act[T_HOLD]
-                     && !m->act[T_REL] && !m->drag && !m->scroll;
+    bool pressFire = pMap_.act[T_CLICK] != 0 && !pMap_.act[T_DBL] && !pMap_.act[T_TRI] && !pMap_.act[T_HOLD]
+                     && !pMap_.act[T_REL] && !pMap_.drag && !pMap_.scroll;
     if (pressFire) {
         pPressFired_ = true;
-        int a = m->act[T_CLICK];
+        int a = pMap_.act[T_CLICK];
         if (actIsModifier(a)) { heldKey_ = modKey(a); Cmd c; c.kind = Cmd::KeyDown; c.a = heldKey_; h_.run(std::move(c)); }
         else if (a == ACT_AUTOCLICK) { autoClickHeld_ = true; autoClickNext_ = 0; kick_ = true; }
-        else fire(a, m->key[T_CLICK], m->txt[T_CLICK]);
+        else fire(a, pMap_.key[T_CLICK], pMap_.txt[T_CLICK]);
         return true;
     }
     dragTotal_ = dragAccX_ = dragAccY_ = 0;
@@ -412,7 +414,10 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     if (b == capBtn_ && devId == capDev_) { capBtn_ = 0; capDev_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
     if (dev.swallowUp & (1u << b)) { dev.swallowUp &= ~(1u << b); return true; }
     if (pBtn_ != b || pDev_ != devId) return false;
-    pBtn_ = 0; pDev_ = 0;
+    const BtnMap snap = pMap_;
+    const BtnMap* m = pHasMap_ ? &snap : nullptr;
+    const uint64_t gen = pGen_;
+    pBtn_ = 0; pDev_ = 0; pHasMap_ = false;
     const int da = pDrag_;
     if (pPressFired_) {                                       // already acted on the press
         pPressFired_ = false;
@@ -427,7 +432,6 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     if (wasAuto && (accV_ != 0.0 || accH_ != 0.0)) kick_ = true;
     if (da == 6) { pPrecision_ = false; return true; }        // dedicated Precision button: no click
     if (da == 7 && gestFired_) return true;                   // a flick already fired mid-drag
-    const BtnMap* m = mapAt(pMap_);
     if (da == 14 && pDragged_) {                              // Shapes: read what was drawn
         int slot = -1;
         if (m && !shapeOverflow_) {
@@ -460,10 +464,16 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     if (pScrolled_ || pHoldFired_ || pDragged_) return true;
     // Click cycle: presses within the double-click window raise the level, capped by the
     // highest level this button has mapped. At the cap act now; below it, wait it out.
+    // A press from an older settings generation cannot start or join a new profile's cycle.
+    if (gen != settingsGen_) {
+        static const std::wstring kNone;
+        fire(act[0], m ? m->key[T_CLICK] : 0, m ? m->txt[T_CLICK] : kNone);
+        return true;
+    }
     int maxLevel = act[2] ? 3 : act[1] ? 2 : 1;
-    if (b == lastClickBtn_ && now - lastClickAt_ <= dblMs(m)) { if (clickLevel_ < maxLevel) clickLevel_++; }
+    if (b == lastClickBtn_ && lastClickGen_ == gen && now - lastClickAt_ <= dblMs(m)) { if (clickLevel_ < maxLevel) clickLevel_++; }
     else clickLevel_ = 1;
-    lastClickBtn_ = b; lastClickAt_ = now;
+    lastClickBtn_ = b; lastClickGen_ = gen; lastClickAt_ = now;
     int lvl = std::min(std::max(clickLevel_, 1), 3);
     int a = act[lvl - 1];
     int k = m ? m->key[slot[lvl - 1]] : 0;
@@ -497,7 +507,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
         if (da == 0) return;
         const int zone = dragPx();
         const int inv = s_.invertDrag ? -1 : 1;
-        const BtnMap* m = mapAt(pMap_);
+        const BtnMap* m = pHasMap_ ? &pMap_ : nullptr;
         if (da == 7 && m) {                                   // Gesture (flick)
             if (!gestArmed_ && now - gestLastT_ > 140.0) { gestDx_ = gestDy_ = 0; gestArmed_ = true; }   // a pause re-arms
             gestLastT_ = now;
@@ -672,13 +682,14 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
 
     // Click + Scroll: the active managed press, or a natively held left / right button
     // that has a scroll action of its own.
-    int smi = -1, sa = 0;
-    if (pBtn_) smi = pMap_;
+    const BtnMap* sm = nullptr;
+    int sa = 0;
+    if (pBtn_) sm = pHasMap_ ? &pMap_ : nullptr;
     else if (!(excl_ & 2)) {
         int pb = (downMask_ & 2) ? 1 : (downMask_ & 4) ? 2 : 0;
-        if (pb) smi = pickMap(pb, mods, heldOther(pb));
+        if (pb) sm = mapAt(pickMap(pb, mods, heldOther(pb)));
     }
-    if (const BtnMap* m = mapAt(smi)) sa = m->scroll;
+    if (sm) sa = sm->scroll;
     if (!horiz && sa != 0) {
         pScrolled_ = true;
         if (c.reverseCS) delta = -delta;
@@ -705,7 +716,13 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
                 case 7: brightQ_ += n; kick_ = true; break;   // up = brighter
                 case 8: appSwQ_ -= n; kick_ = true; break;    // down = next app (Alt+Tab held until release)
                 case 9: undoQ_ += n; kick_ = true; break;     // up = undo, down = redo
-                case 10: custMap_ = smi; custQ_ -= n; kick_ = true; break;
+                case 10:
+                    if (sm) {
+                        custAct_[0] = sm->act[T_SUP]; custKey_[0] = sm->key[T_SUP]; custTxt_[0] = sm->txt[T_SUP];
+                        custAct_[1] = sm->act[T_SDN]; custKey_[1] = sm->key[T_SDN]; custTxt_[1] = sm->txt[T_SDN];
+                    }
+                    custQ_ -= n; kick_ = true;
+                    break;
                 case 11: break;                               // Rotate (touch): no touch injection on Linux
                 }
             }
@@ -840,7 +857,8 @@ double Core::tick(double now, double dtMs) {
     if (brightQ_) runAct(one(brightQ_) > 0 ? ACT_BRIGHTUP : ACT_BRIGHTDN);
     if (custQ_) {
         int o = one(custQ_);
-        if (const BtnMap* m = mapAt(custMap_)) { int sl = o > 0 ? T_SDN : T_SUP; fire(m->act[sl], m->key[sl], m->txt[sl]); }
+        int idx = o > 0 ? 1 : 0;                              // 0 = T_SUP, 1 = T_SDN
+        fire(custAct_[idx], custKey_[idx], custTxt_[idx]);
     }
     if (appSwQ_) {                                            // Alt held, Tab per notch
         int o = one(appSwQ_);
