@@ -177,8 +177,9 @@ private:
     void recordShapePt(bool forceEndpoint = false);
     bool autoOn_ = false; int autoX_ = 0, autoY_ = 0;
     bool autoClickHeld_ = false, autoClickLatch_ = false; double autoClickNext_ = 0;
-    int lastClickBtn_ = 0, clickLevel_ = 0; double lastClickAt_ = -1e18;
+    int lastClickBtn_ = 0, lastClickMods_ = 0, lastClickWith_ = 0, clickLevel_ = 0; double lastClickAt_ = -1e18;
     int pendAct_ = 0, pendCombo_ = 0; std::wstring pendText_; double pendDeadline_ = 0;
+    void flushPendingClick();
     // step queues, drained a step per frame
     int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, custQ_ = 0, appSwQ_ = 0;
     int custAct_[2] = {}, custKey_[2] = {}; std::wstring custTxt_[2];

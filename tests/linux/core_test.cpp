@@ -1052,6 +1052,42 @@ static void testProfileSwapMidPress() {
     }
 }
 
+// #36: A second mapped button must flush (not overwrite) a pending single click.
+static void testPendingClickMultiButton() {
+    {   // Two distinct taps produce both single actions once, in order.
+        FakeHost h; Core core(h);
+        BtnMap b; b.button = 4; b.act[T_CLICK] = 14; b.act[T_DBL] = 15;
+        BtnMap f; f.button = 5; f.act[T_CLICK] = 20; f.act[T_DBL] = 21;
+        core.setSettings(baseCfg(), { b, f });
+        core.onReport(button(BTN_SIDE, 1), 0);  core.onReport(button(BTN_SIDE, 0), 10);
+        core.onReport(button(BTN_EXTRA, 1), 50); core.onReport(button(BTN_EXTRA, 0), 60);
+        frames(core, 61, 900);
+        CHECK_EQ(h.acts(14), 1);
+        CHECK_EQ(h.acts(20), 1);
+        CHECK_EQ(h.acts(15) + h.acts(21), 0);
+        std::vector<int> order;
+        for (const auto& c : h.cmds) if (c.kind == Cmd::Act) order.push_back(c.a);
+        CHECK(order.size() == 2 && order[0] == 14 && order[1] == 20);
+    }
+    {   // Pending text/shortcut arguments survive flush; double/triple click on same binding suppresses lower level.
+        FakeHost h; Core core(h);
+        BtnMap b; b.button = 4; b.act[T_CLICK] = ACT_TEXT; b.txt[T_CLICK] = L"hello"; b.act[T_DBL] = 3;
+        BtnMap f; f.button = 5; f.act[T_CLICK] = ACT_SHORTCUT; f.key[T_CLICK] = (1 << 8) | 0x43;
+        f.act[T_DBL] = 20; f.act[T_TRI] = 21;
+        core.setSettings(baseCfg(), { b, f });
+        core.onReport(button(BTN_SIDE, 1), 0);  core.onReport(button(BTN_SIDE, 0), 10);
+        core.onReport(button(BTN_EXTRA, 1), 40);  core.onReport(button(BTN_EXTRA, 0), 50);
+        core.onReport(button(BTN_EXTRA, 1), 80);  core.onReport(button(BTN_EXTRA, 0), 90);
+        core.onReport(button(BTN_EXTRA, 1), 120); core.onReport(button(BTN_EXTRA, 0), 130);
+        frames(core, 131, 900);
+        CHECK_EQ(h.acts(ACT_TEXT), 1);
+        CHECK_EQ(h.acts(ACT_SHORTCUT), 0);
+        CHECK_EQ(h.acts(20), 0);
+        CHECK_EQ(h.acts(21), 1);
+        CHECK(h.cmds.size() == 2 && h.cmds[0].a == ACT_TEXT && h.cmds[0].text == L"hello" && h.cmds[1].a == 21);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -1073,6 +1109,7 @@ int main() {
     testAutoscrollDeadZone();
     testShapesHighRate();
     testProfileSwapMidPress();
+    testPendingClickMultiButton();
     benchHotPath();
     return finish("linux_core");
 }
