@@ -916,6 +916,63 @@ static void testAutoscrollDeadZone() {
     core.onReport(button(BTN_SIDE, 0), 210);
 }
 
+// #34: Shapes must recognize long high-rate gestures identically across rates and never fire a prefix on overflow.
+static void testShapesHighRate() {
+    auto runPath = [](int rateKhz, int rightDownAct) {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 14; m.act[T_GR] = 14;   // Right = Volume up
+        m.act[T_SH0 + 4] = rightDownAct;                         // kShapes[4] = Right, down
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        const int step = 8 / rateKhz;                            // 1 at 8 kHz, 4 at 2 kHz
+        const double dt = 1.0 / rateKhz;
+        double t = 0;
+        for (int moved = 0; moved < 4000; moved += step) { t += dt; core.onReport(motion(step, 0), t); }
+        for (int moved = 0; moved < 2000; moved += step) { t += dt; core.onReport(motion(0, step), t); }
+        core.onReport(button(BTN_SIDE, 0), t + 1.0);
+        return std::pair<int, int>{ h.acts(14), rightDownAct ? h.acts(rightDownAct) : 0 };
+    };
+    for (int rate : { 2, 8 }) {
+        auto [r, rd] = runPath(rate, 0);
+        CHECK_EQ(r, 0);
+    }
+    for (int rate : { 2, 8 }) {
+        auto [r, rd] = runPath(rate, 2);
+        CHECK_EQ(r, 0);
+        CHECK_EQ(rd, 1);
+    }
+    {   // Overflow path (> 4,000 direction turns): bounded and must never silently execute a prefix.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 14; m.act[T_GR] = 14; m.act[T_SH0 + 4] = 2;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        double t = 0;
+        for (int i = 0; i < 4500; i++) {
+            t += 0.25;
+            core.onReport(i % 2 == 0 ? motion(5, 0) : motion(0, 5), t);
+        }
+        core.onReport(button(BTN_SIDE, 0), t + 1.0);
+        CHECK_EQ(h.acts(14), 0);
+        CHECK_EQ(h.acts(2), 0);
+    }
+    {   // Overflow triggered specifically by the final forced endpoint on release (3,999 turns + final sub-threshold turn).
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 14; m.act[T_GR] = 14; m.act[T_GDR] = 15; m.act[T_SH0 + 4] = 2;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        double t = 0;
+        for (int i = 0; i < 3999; i++) {
+            t += 0.25;
+            core.onReport(i % 2 == 0 ? motion(5, 0) : motion(0, 5), t);
+        }
+        core.onReport(motion(0, 1), t + 0.25);                // below 4-count threshold until release forces it
+        core.onReport(button(BTN_SIDE, 0), t + 1.0);          // recordShapePt(true) overflows at 4,000 -> must not fire
+        CHECK_EQ(h.acts(14), 0);
+        CHECK_EQ(h.acts(15), 0);
+        CHECK_EQ(h.acts(2), 0);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -935,6 +992,7 @@ int main() {
     testDeviceRemoval();
     testFlickWakeBounded();
     testAutoscrollDeadZone();
+    testShapesHighRate();
     benchHotPath();
     return finish("linux_core");
 }

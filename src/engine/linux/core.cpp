@@ -167,6 +167,27 @@ void Core::forwardBtn(DevState& dev, uint16_t code, int32_t value) {
     }
 }
 
+void Core::recordShapePt(bool forceEndpoint) {
+    static const size_t kMaxShapePts = 4000;
+    static const long long kShapeMinStepSq = 16;   // 4 counts: filters high-rate micro-steps without losing corners
+    if (shapeOverflow_) return;
+    if (shapePts_.empty()) shapePts_.push_back({ 0, 0 });
+    const ShapePt cur{ trailX_, trailY_ };
+    const ShapePt& last = shapePts_.back();
+    const long long dx = cur.x - last.x, dy = cur.y - last.y;
+    if (dx == 0 && dy == 0) return;
+    if (!forceEndpoint && dx * dx + dy * dy < kShapeMinStepSq) return;
+    if (shapePts_.size() >= 2) {
+        const ShapePt& prev = shapePts_[shapePts_.size() - 2];
+        const int o1 = shapeOctant((double)(last.x - prev.x), (double)(last.y - prev.y));
+        const int o2 = shapeOctant((double)dx, (double)dy);
+        const int oAll = shapeOctant((double)(cur.x - prev.x), (double)(cur.y - prev.y));
+        if (o1 == o2 && o1 == oAll) { shapePts_.back() = cur; return; }
+    }
+    if (shapePts_.size() >= kMaxShapePts) { shapeOverflow_ = true; return; }
+    shapePts_.push_back(cur);
+}
+
 // ---- actions ------------------------------------------------------------------------
 void Core::fire(int a, int combo, const std::wstring& text) {
     if (a <= 0 || a == 6) return;                       // Default (nothing to give back) / None
@@ -190,7 +211,7 @@ void Core::dropPressEffects() {
     if (heldBtn_) { Cmd c; c.kind = Cmd::BtnUp; c.a = heldBtn_; h_.run(std::move(c)); heldBtn_ = 0; }
     if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
     autoClickHeld_ = false; autoOn_ = false; pPrecision_ = false; holdRepNext_ = 0;
-    shapePts_.clear();
+    shapePts_.clear(); shapeOverflow_ = false;
 }
 
 void Core::onDeviceRemoved(uint32_t devId) {
@@ -371,7 +392,8 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
     trailX_ = trailY_ = 0;
     autoX_ = autoY_ = 0; wheelAcc_ = 0;
-    shapePts_.clear();
+    shapePts_.clear(); shapeOverflow_ = false;
+    if (pDrag_ == 14) shapePts_.push_back({ 0, 0 });
     if (pDrag_ == 6 || pDrag_ == 7 || pDrag_ == 13 || pDrag_ == 14) pHoldAct_ = 0;   // these own the button: no Hold
     if (pDrag_ == 6) { pPrecision_ = true; precRX_ = precRY_ = 0; }
     if (pHoldAct_) kick_ = true;
@@ -408,13 +430,16 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     const BtnMap* m = mapAt(pMap_);
     if (da == 14 && pDragged_) {                              // Shapes: read what was drawn
         int slot = -1;
-        if (m) {
-            ShapeHit hit = readShape(shapePts_, gestPx());
-            if (hit.n == 1) slot = gestSlot(m, hit.dx, hit.dy);
-            else if (hit.shape >= 0 && m->act[T_SH0 + hit.shape]) slot = T_SH0 + hit.shape;
-            if (slot >= 0) fire(m->act[slot], m->key[slot], m->txt[slot]);
+        if (m && !shapeOverflow_) {
+            recordShapePt(true);
+            if (!shapeOverflow_) {
+                ShapeHit hit = readShape(shapePts_, gestPx());
+                if (hit.n == 1) slot = gestSlot(m, hit.dx, hit.dy);
+                else if (hit.shape >= 0 && m->act[T_SH0 + hit.shape]) slot = T_SH0 + hit.shape;
+                if (slot >= 0) fire(m->act[slot], m->key[slot], m->txt[slot]);
+            }
         }
-        shapePts_.clear();
+        shapePts_.clear(); shapeOverflow_ = false;
         return true;
     }
     // Coast only if the hand was still moving at release.
@@ -485,7 +510,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
         }
         if (da == 14) {                                       // Shapes: record the path
             trailX_ += dx; trailY_ += dy;
-            if (shapePts_.size() < 4000) shapePts_.push_back({ trailX_, trailY_ });
+            recordShapePt();
         }
         dragTotal_ += iabs(dx) + iabs(dy);
         if (dragTotal_ < zone && !pDragged_) return;          // not a drag yet: the pointer moves
