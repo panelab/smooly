@@ -142,6 +142,52 @@ int main() {
         CHECK(curveGain(1000.0, 2.5, 0.08, 1.5, 2.0) == 2.5, "a cap below sensitivity slowed the pointer");
         CHECK(curveGain(50.0, 1.0, 0.0, 3.0, 2.0) == 1.0, "acceleration 0 still boosted");
     }
+    {   // RateVel2D: consistent release velocity across 1–8 kHz polling rates, and pause drops coast
+        double v1k = 0.0;
+        for (double hz : { 1000.0, 2000.0, 4000.0, 8000.0 }) {
+            RateVel2D rv;
+            const double dt = 1000.0 / hz;
+            const double targetVx = 1.5, targetVy = -4.0;   // units/ms
+            rv.begin(0.0);
+            double t = 0.0;
+            for (int i = 1; i <= (int)(80.0 / dt); i++) {
+                t = i * dt;
+                rv.feed(targetVx * dt, targetVy * dt, t);
+            }
+            if (hz == 1000.0) v1k = rv.vy;
+            CHECK(std::fabs(rv.vy - targetVy) < 0.05, "RateVel2D @%.0f Hz vy=%.3f, want %.3f", hz, rv.vy, targetVy);
+            CHECK(std::fabs(rv.vx - targetVx) < 0.05, "RateVel2D @%.0f Hz vx=%.3f, want %.3f", hz, rv.vx, targetVx);
+            CHECK(std::fabs(rv.vy - v1k) < 0.05, "RateVel2D @%.0f Hz diverges from 1 kHz (%.3f vs %.3f)", hz, rv.vy, v1k);
+            CHECK(rv.movingAt(t + 10.0, 40.0), "RateVel2D @%.0f Hz: moving right after flick", hz);
+            CHECK(!rv.movingAt(t + 50.0, 40.0), "RateVel2D @%.0f Hz: still moving after 50 ms pause", hz);
+        }
+    }
+    {   // RateSpeed: polling-rate-independent pointer speed across 1–8 kHz + bursts + idle gap reset
+        double s1k = 0.0;
+        for (double hz : { 1000.0, 2000.0, 4000.0, 8000.0 }) {
+            RateSpeed rs;
+            const double dt = 1000.0 / hz;
+            const double target = 8.0;   // counts/ms
+            double t = 0.0, last = 0.0;
+            for (int i = 0; i <= (int)(80.0 / dt); i++) {
+                t = i * dt;
+                last = rs.feed(target * dt, 0.0, t);
+            }
+            if (hz == 1000.0) s1k = last;
+            CHECK(std::fabs(last - target) < 0.05, "RateSpeed @%.0f Hz=%.3f, want %.3f", hz, last, target);
+            CHECK(std::fabs(last - s1k) < 0.05, "RateSpeed @%.0f Hz diverges from 1 kHz (%.3f vs %.3f)", hz, last, s1k);
+            // After an idle gap (>80 ms), previous high speed does not bleed into a slow move.
+            double afterGap = rs.feed(0.5, 0.0, t + 120.0);
+            CHECK(afterGap < 0.2, "RateSpeed @%.0f Hz: high speed bled across idle gap (%.3f)", hz, afterGap);
+        }
+        // Bursting sub-0.5ms packets (e.g. 0.125 ms USB burst) does not spike speed.
+        RateSpeed rs;
+        double s = 0.0;
+        for (int i = 0; i <= 160; i++) s = rs.feed(0.25, 0.0, i * 0.125);   // 2.0 counts/ms
+        CHECK(std::fabs(s - 2.0) < 0.05, "RateSpeed burst=%.3f, want 2.0", s);
+        rs.reset();
+        CHECK(rs.lastT < 0.0 && rs.vel == 0.0, "RateSpeed reset clears state");
+    }
 
     if (g_fail) { std::printf("\n%d check(s) failed\n", g_fail); return 1; }
     std::printf("\nall checks passed\n");

@@ -233,3 +233,49 @@ inline double curveGain(double vel, double sens, double accel, double cap, doubl
     double top = cap > sens ? cap : sens;
     return g > top ? top : g;
 }
+
+// Rate-independent 2D velocity estimator (units/ms) for drag-scroll release momentum:
+// accumulates deltas across >= 0.5 ms windows and applies time-constant EMA (tau = 2 ms),
+// so 1..8 kHz polling rates produce consistent release speed instead of dropping sub-0.5 ms moves.
+struct RateVel2D {
+    double vx = 0.0, vy = 0.0, lastT = 0.0;
+    double winT = 0.0, winX = 0.0, winY = 0.0;
+    void begin(double nowMs) { vx = vy = winX = winY = 0.0; winT = lastT = nowMs; }
+    void feed(double dx, double dy, double nowMs) {
+        winX += dx; winY += dy;
+        const double dt = nowMs - winT;
+        if (dt >= 0.5 - 1e-6) {
+            const double alpha = 1.0 - std::exp(-dt / 2.0);
+            vx += alpha * (winX / dt - vx);
+            vy += alpha * (winY / dt - vy);
+            winX = winY = 0.0;
+            winT = nowMs;
+        }
+        lastT = nowMs;
+    }
+    bool movingAt(double nowMs, double maxPauseMs = 40.0) const { return nowMs - lastT < maxPauseMs; }
+};
+
+// Rate-independent scalar pointer speed estimator (counts/ms) for the custom acceleration curve.
+struct RateSpeed {
+    double vel = 0.0, remX = 0.0, remY = 0.0;
+    double lastT = -1.0, winT = -1.0, winDx = 0.0, winDy = 0.0;
+    void reset() { vel = remX = remY = winDx = winDy = 0.0; lastT = winT = -1.0; }
+    double feed(double dx, double dy, double nowMs) {
+        if (lastT < 0.0 || nowMs - lastT > 80.0) {
+            vel = 0.0; winDx = winDy = 0.0; winT = nowMs;
+        } else {
+            winDx += dx; winDy += dy;
+            const double dt = nowMs - winT;
+            if (dt >= 0.5 - 1e-6) {
+                const double v = std::hypot(winDx, winDy) / dt;
+                const double alpha = 1.0 - std::exp(-dt / 2.0);
+                vel += alpha * (v - vel);
+                winDx = winDy = 0.0;
+                winT = nowMs;
+            }
+        }
+        lastT = nowMs;
+        return vel;
+    }
+};

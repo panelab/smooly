@@ -433,4 +433,29 @@ inline long rulePid(long hover, long target, long own) {
     return target == own ? 0 : target;
 }
 
+// Autoscroll is only actively moving once the pointer leaves the dead zone around the anchor.
+inline bool autoMoving(bool on, int x, int y) {
+    return on && (std::fabs((double)x) > kAutoDeadPx || std::fabs((double)y) > kAutoDeadPx);
+}
+
+// Bounded coalescing counter for media step bursts (volume / brightness drags and fast wheel spins):
+// opposing steps cancel immediately and total backlog stays bounded so rapid drags never flood the OS.
+struct CoalescedSteps {
+    int pending = 0;
+    int cap = 16;
+    void add(int delta) {
+        if (!delta) return;
+        pending += delta;
+        if (pending > cap) pending = cap;
+        else if (pending < -cap) pending = -cap;
+    }
+    int takeOne() {
+        if (!pending) return 0;
+        const int s = pending > 0 ? 1 : -1;
+        pending -= s;
+        return s;
+    }
+    void clear() { pending = 0; }
+};
+
 }} // namespace smooly::mac
