@@ -50,7 +50,8 @@ void Core::setExcl(int flags) {
 }
 void Core::stopGlide() {
     if (!glideWheel_) return;
-    stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+    stopAxis(axV); stopAxis(axH);
+    glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
 }
 
 // ---- output -----------------------------------------------------------------------
@@ -138,7 +139,7 @@ void Core::fire(int a, int combo, const std::wstring& text) {
     case ACT_AUTOCLICK: autoClickLatch_ = !autoClickLatch_; autoClickNext_ = 0; kick_ = true; return;
     case ACT_FIND: h_.shake(kShakeHoldMs * 1.5); return;
     case ACT_PAUSE: { Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); return; }
-    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); glideWheel_ = false; kick_ = true; return;   // a finger on the trackpad
+    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; kick_ = true; return;   // a finger on the trackpad
     }
     Cmd c; c.kind = Cmd::Act; c.a = a; c.b = combo;
     if (actTakesText(a)) c.text = text;
@@ -163,7 +164,7 @@ void Core::reset() {
     autoClickLatch_ = false; precToggle_ = false;
     pendAct_ = 0; pendText_.clear();
     volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
-    stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+    stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
     accV_ = accH_ = 0;
     zoomQ_ = 0;
     if (zoomCtrl_) zoomKey(false);
@@ -259,7 +260,7 @@ bool Core::onPress(int b, double now) {
         if (upAt_[b] > 0 && now - upAt_[b] < kDebounceMs[clampIdx(s_.debounce, 3, 0)]) { chatter_[b] = true; return true; }
     }
     downMask_ |= 1u << b;
-    if (b <= 2 && glideWheel_) { stopAxis(axV); stopAxis(axH); glideWheel_ = false; }   // a click stops a glide dead
+    if (b <= 2 && glideWheel_) { stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; }   // a click stops a glide dead
     const int mods = h_.mods();
     const int with = heldOther(b);
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
@@ -450,7 +451,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
                 }
             }
             dragLastT_ = now;
-            glideWheel_ = false;
+            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
             const Curve pan{ kDragGlideMs, kDragPanA, kDragPanB, kDragPanVs };
             queueScroll(axV, uv, kInertiaCap, pan);
             queueScroll(axH, uh, kInertiaCap, pan);
@@ -487,6 +488,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             autoX_ = std::max(-400, std::min(400, autoX_ + inv * dx));
             autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
             autoOn_ = true;
+            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
             break;
         }
         case 9: case 10: case 17: {                           // Zoom / Volume: travel in steps, up (or right) = more
@@ -584,14 +586,14 @@ void Core::onWheel(bool horiz, int delta, double now) {
         const Curve cv = curveFor(c.smoothness, c.glide / 100.0);
         if (sa == 1) {                                        // horizontal: wheel up scrolls left
             double st = stepPx() * hMul();
-            glideWheel_ = false;
+            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
             queueScroll(axH, (delta > 0 ? -st : st) * notch, st * kMaxNotchStack, cv);
         } else if (sa == 2) {                                 // zoom: Ctrl + the same wheel
             zoomQ_ += delta; kick_ = true;
         } else if (sa == 3 || sa == 14) {                     // fast scroll / precise scroll
             int dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir;
             double st = stepPx() * (sa == 3 ? (double)kSwiftMul : c.precise / 100.0);
-            glideWheel_ = false;
+            glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
             queueScroll(axV, dir * st * notch, st * kMaxNotchStack, sa == 3 ? cv : curveFor(1, 1.0));
         } else {                                              // step actions: one per full notch
             wheelAcc_ += delta;
@@ -683,7 +685,7 @@ void Core::onWheel(bool horiz, int delta, double now) {
         if (c.stopRev) {
             const ScrollAxis& ax = toHoriz ? axH : axV;
             if (glideWheel_ && std::fabs(ax.rem) > unit * 0.25 && ((ax.rem > 0.0) != (dir > 0))) {
-                stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+                stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
                 stopDir_ = sd; stopAt_ = now; stopAcc_ = delta > 0 ? delta : -delta;
                 return;
             }
@@ -760,15 +762,16 @@ double Core::tick(double now, double dtMs) {
 
     // Glide guards: a newly pressed modifier (or letting go of the Shift a Shift-scroll
     // needs) stops the glide, or its tail would turn into a zoom / sideways jump.
-    if (glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0)) {
+    if (glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0 || accV_ != 0.0 || accH_ != 0.0)) {
         int m = h_.mods();
         if ((m & ~glideMods_) != 0 || (glideKeep_ && (m & glideKeep_) != glideKeep_)) {
-            stopAxis(axV); stopAxis(axH); glideWheel_ = false;
+            stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
         }
     }
     double emitV = stepAxis(axV, dtMs), emitH = stepAxis(axH, dtMs);
     const bool scrollBusy = axV.rem != 0.0 || axH.rem != 0.0;
     const bool whole = glideWheel_ && glideWhole_;
+    const bool zoomGlide = glideWheel_ && glideZoom_;
     if (autoOn_) {                                            // Autoscroll: speed from the offset past a dead zone
         auto speed = [&](int off) -> double {
             double a = std::fabs((double)off) - kAutoDeadPx;
@@ -788,7 +791,7 @@ double Core::tick(double now, double dtMs) {
     if (emitV != 0.0) {
         accV_ += emitV;
         int w = whole ? (int)(accV_ / 120.0) * 120 : (int)accV_;
-        if (w && glideZoom_) {
+        if (w && zoomGlide) {
             // Smooth zoom (bound to Alt, the app needs Ctrl to read the wheel as zoom): hold
             // the glide back until Ctrl has been down a moment.
             if (zoomReady(now)) zoomCtrlUntil_ = now + kZoomHoldMs;
@@ -803,24 +806,35 @@ double Core::tick(double now, double dtMs) {
         accH_ -= w;
         wheelOut(true, w);
     }
+    bool zoomTailWait = false;
     if (!scrollBusy && !autoOn_ && (accV_ != 0.0 || accH_ != 0.0)) {
         // The glide ended: pay out what rounding held back (whole-notch apps get the
         // nearest notch), so N notches always add up to exactly N steps. Half a notch counts even when float dust leaves it at 59.99999.
+        int outV = 0, outH = 0;
         if (whole) {
-            if (std::fabs(accV_) >= 60.0 - 1e-6) wheelOut(false, accV_ > 0 ? 120 : -120);
-            if (std::fabs(accH_) >= 60.0 - 1e-6) wheelOut(true,  accH_ > 0 ? 120 : -120);
+            if (std::fabs(accV_) >= 60.0 - 1e-6) outV = accV_ > 0 ? 120 : -120;
+            if (std::fabs(accH_) >= 60.0 - 1e-6) outH = accH_ > 0 ? 120 : -120;
         } else {
-            wheelOut(false, (int)std::lround(accV_));
-            wheelOut(true,  (int)std::lround(accH_));
+            outV = (int)std::lround(accV_);
+            outH = (int)std::lround(accH_);
         }
-        accV_ = accH_ = 0.0;
+        if (outV && zoomGlide && !zoomReady(now)) {
+            zoomTailWait = true;
+        } else {
+            if (outV && zoomGlide) zoomCtrlUntil_ = now + kZoomHoldMs;
+            wheelOut(false, outV);
+            wheelOut(true, outH);
+            accV_ = accH_ = 0.0;
+        }
     }
     flush();
-    if (zoomCtrl_ && !zoomQ_ && !(glideZoom_ && scrollBusy) && now >= zoomCtrlUntil_) zoomKey(false);
-    if (!scrollBusy && glideWheel_) glideWheel_ = false;
+    if (zoomCtrl_ && !zoomQ_ && !(zoomGlide && (scrollBusy || zoomTailWait)) && now >= zoomCtrlUntil_) zoomKey(false);
+    if (!scrollBusy && !zoomTailWait && glideWheel_) {
+        glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
+    }
 
     // How long until something needs this thread again.
-    if (scrollBusy || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
+    if (scrollBusy || zoomTailWait || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
         return 0.0;
     double wait = kIdle;
     if (zoomCtrl_) wait = std::min(wait, zoomCtrlUntil_ - now);
