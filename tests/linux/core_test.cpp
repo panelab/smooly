@@ -679,6 +679,58 @@ static void testDragInertiaPollingRates() {
     }
 }
 
+// #28: Custom pointer acceleration must be rate-independent across 1..8 kHz, bursts, idle gaps, and low speeds.
+static void testCurvePollingRates() {
+    auto curveCfg = [] {
+        Config c = baseCfg();
+        c.curve = 1; c.curveSens = 10; c.curveAccel = 8; c.curveCap = 30; c.curveOffset = 2;
+        return c;
+    };
+    long totals[4] = {}, steady[4] = {};
+    const int rates[4] = { 1, 2, 4, 8 };
+    for (int ri = 0; ri < 4; ri++) {
+        const int n = rates[ri];
+        FakeHost h; Core core(h); core.setSettings(curveCfg(), {});
+        const int dx = 8 / n;
+        const double dt = 1.0 / n;
+        for (int i = 0; i < 100 * n; i++) {
+            const double t = i * dt;
+            long before = h.relX;
+            core.onReport(motion(dx, 0), t);
+            if (t >= 20.0) steady[ri] += h.relX - before;
+        }
+        totals[ri] = h.relX;
+    }
+    for (int ri = 1; ri < 4; ri++) {
+        CHECK(std::abs(totals[ri] - totals[0]) <= 15);
+        CHECK(std::abs(steady[ri] - steady[0]) <= 5);
+    }
+    CHECK(totals[3] > 1100);                                  // 8 kHz accelerates just like 1 kHz
+
+    {   // Burst delivery (4 reports at identical timestamp every 1 ms) matches steady 1 kHz speed.
+        FakeHost h; Core core(h); core.setSettings(curveCfg(), {});
+        for (int ms = 0; ms < 100; ms++)
+            for (int b = 0; b < 4; b++) core.onReport(motion(2, 0), (double)ms);
+        CHECK(std::abs(h.relX - totals[0]) <= 25);
+    }
+    {   // First sample after > 80 ms idle gap must not inherit stale high velocity.
+        FakeHost h; Core core(h); core.setSettings(curveCfg(), {});
+        for (int i = 0; i < 30; i++) core.onReport(motion(16, 0), (double)i);
+        h.relX = 0;
+        core.onReport(motion(4, 0), 200.0);                   // > 80 ms idle gap: base sens = 1.0
+        CHECK_EQ(h.relX, 4L);
+    }
+    {   // Fractional movement preserved at low speeds (both < 80 ms and > 80 ms intervals).
+        for (double gap : { 10.0, 100.0 }) {
+            FakeHost h; Core core(h);
+            Config c = curveCfg(); c.curveSens = 5;           // 0.5x sensitivity
+            core.setSettings(c, {});
+            for (int i = 0; i < 20; i++) core.onReport(motion(1, 0), i * gap);
+            CHECK_EQ(h.relX, 10L);
+        }
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -692,6 +744,7 @@ int main() {
     testRules();
     testMigration();
     testDragInertiaPollingRates();
+    testCurvePollingRates();
     benchHotPath();
     return finish("linux_core");
 }

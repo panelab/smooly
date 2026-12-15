@@ -33,8 +33,14 @@ const int kDblFallbackMs = 400;   // "Windows setting": GTK's and KDE's default 
 Core::Core(Host& h) : h_(h) { shapePts_.reserve(4000); }
 
 void Core::setSettings(Config cfg, std::vector<BtnMap> maps) {
+    const bool wasCurve = s_.curve != 0;
     std::swap(s_, cfg);
     std::swap(maps_, maps);
+    if (wasCurve && !s_.curve) {
+        curveVel_ = curveRX_ = curveRY_ = 0.0;
+        curveWinDx_ = curveWinDy_ = 0.0;
+        curveLastT_ = curveWinT_ = -1.0;
+    }
     if (!s_.enabled) reset();
 }
 void Core::setExcl(int flags) {
@@ -161,6 +167,9 @@ void Core::reset() {
     accV_ = accH_ = 0;
     zoomQ_ = 0;
     if (zoomCtrl_) zoomKey(false);
+    curveVel_ = curveRX_ = curveRY_ = 0.0;
+    curveWinDx_ = curveWinDy_ = 0.0;
+    curveLastT_ = curveWinT_ = -1.0;
 }
 
 bool Core::busy() const {
@@ -510,11 +519,23 @@ void Core::onMotion(int& dx, int& dy, double now) {
         if (moveSinceNotch_ > (s_.stopMove ? kGlideNudgePx : kGlideLeaveCounts)) { moveSinceNotch_ = -1e12; stopGlide(); }
     }
     if (s_.curve) {                                           // custom acceleration curve
-        double dt = curveLastT_ >= 0 ? now - curveLastT_ : 8.0;
+        if (curveLastT_ < 0 || now - curveLastT_ > 80.0) {
+            curveVel_ = 0.0;
+            curveWinDx_ = curveWinDy_ = 0.0;
+            curveWinT_ = now;
+        } else {
+            curveWinDx_ += dx;
+            curveWinDy_ += dy;
+            double dt = now - curveWinT_;
+            if (dt >= 0.5 - 1e-6) {
+                const double v = std::hypot(curveWinDx_, curveWinDy_) / dt;
+                const double alpha = 1.0 - std::exp(-dt / 2.0);
+                curveVel_ += alpha * (v - curveVel_);
+                curveWinDx_ = curveWinDy_ = 0.0;
+                curveWinT_ = now;
+            }
+        }
         curveLastT_ = now;
-        if (dt > 80.0) { curveVel_ = curveRX_ = curveRY_ = 0; dt = 8.0; }
-        if (dt < 0.5) dt = 0.5;
-        curveVel_ = curveVel_ * 0.6 + std::hypot((double)dx, (double)dy) / dt * 0.4;
         double g = curveGain(curveVel_, s_.curveSens / 10.0, s_.curveAccel / 100.0, s_.curveCap / 10.0, s_.curveOffset);
         double fx = dx * g + curveRX_, fy = dy * g + curveRY_;
         dx = (int)fx; dy = (int)fy; curveRX_ = fx - dx; curveRY_ = fy - dy;
