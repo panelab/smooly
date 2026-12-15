@@ -1295,6 +1295,49 @@ static void testSwitchAppsRelease() {
     }
 }
 
+// #40: Cancelling a whole-notch glide must not leak retained partial wheel units on either axis.
+static void testWholeNotchCancel() {
+    auto countAfter = [](int mode, bool horiz) {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.setExcl(4);
+        core.onReport(horiz ? hwheel(120) : wheel(120), 0);
+        core.tick(0, 16);                                     // partial amount accumulated (< 120)
+        long beforeV = h.hi, beforeH = h.hiH;
+        if (mode == 0) core.setExcl(3);                       // focus change to Ignore everything
+        else if (mode == 1) core.onReport(button(BTN_LEFT, 1), 16);   // click-to-stop
+        else if (mode == 2) h.modState = 1;                   // modifier cancellation
+        else core.stopGlide();                                // direct focus change
+        core.tick(17, 16);
+        frames(core, 33, 500);
+        return std::abs(h.hi - beforeV) + std::abs(h.hiH - beforeH);
+    };
+    for (int mode : { 0, 1, 2, 3 })
+        for (bool horiz : { false, true })
+            CHECK_EQ(countAfter(mode, horiz), 0L);
+
+    // Control: natural completion keeps whole-notch rounding and hi-res distance conservation.
+    for (bool horiz : { false, true }) {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.hspeed = 0;
+        core.setSettings(c, {});
+        core.setExcl(4);
+        core.onReport(horiz ? hwheel(120) : wheel(120), 0);
+        core.onReport(horiz ? hwheel(120) : wheel(120), 1);
+        frames(core, 1, 3000);
+        long tot = horiz ? h.hiH : h.hi;
+        CHECK_EQ(tot % 120, 0L);
+        CHECK_EQ(tot, 360L);
+    }
+    for (bool horiz : { false, true }) {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.hspeed = 0;
+        core.setSettings(c, {});
+        core.onReport(horiz ? hwheel(120) : wheel(120), 0);
+        frames(core, 0, 3000);
+        CHECK_EQ(horiz ? h.hiH : h.hi, 150L);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -1320,6 +1363,7 @@ int main() {
     testPrecisionDuringHold();
     testWheelAccIsolation();
     testSwitchAppsRelease();
+    testWholeNotchCancel();
     benchHotPath();
     return finish("linux_core");
 }
