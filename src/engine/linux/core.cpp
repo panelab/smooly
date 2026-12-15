@@ -221,6 +221,10 @@ void Core::fire(int a, int combo, const std::wstring& text) {
 void Core::dropPressEffects() {
     if (heldBtn_) { Cmd c; c.kind = Cmd::BtnUp; c.a = heldBtn_; h_.run(std::move(c)); heldBtn_ = 0; }
     if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
+    if (appSwBtn_ && pBtn_ && appSwBtn_ == pBtn_ && appSwDev_ == pDev_) {
+        if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
+        appSwQ_ = 0; appSwEnd_ = false; appSwBtn_ = 0; appSwDev_ = 0;
+    }
     autoClickHeld_ = false; autoOn_ = false; pPrecision_ = false; holdRepNext_ = 0;
     shapePts_.clear(); shapeOverflow_ = false;
 }
@@ -230,9 +234,11 @@ void Core::onDeviceRemoved(uint32_t devId) {
         const bool wasPan = activePan();
         dropPressEffects();
         if (wasPan) { stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; }
-        if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
-        appSwQ_ = 0; appSwEnd_ = false;
         pBtn_ = 0; pDev_ = 0; pPressFired_ = false; pHasMap_ = false;
+    }
+    if (appSwBtn_ && appSwDev_ == devId) {
+        if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
+        appSwQ_ = 0; appSwEnd_ = false; appSwBtn_ = 0; appSwDev_ = 0;
     }
     if (btnWheelBtn_ && btnWheelDev_ == devId) {
         btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
@@ -260,7 +266,7 @@ void Core::reset() {
         pBtn_ = 0; pDev_ = 0; pPressFired_ = false; pHasMap_ = false;
     }
     if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
-    appSwEnd_ = false;
+    appSwEnd_ = false; appSwBtn_ = 0; appSwDev_ = 0;
     autoClickLatch_ = false; precToggle_ = false;
     pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;
     lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
@@ -432,7 +438,7 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     if (b == btnWheelBtn_ && devId == btnWheelDev_) {
         btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
     }
-    if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
+    if (b == appSwBtn_ && devId == appSwDev_ && (appSwAlt_ || appSwQ_)) { appSwEnd_ = true; appSwBtn_ = 0; appSwDev_ = 0; kick_ = true; }   // letting go picks the app
     if (b == capBtn_ && devId == capDev_) { capBtn_ = 0; capDev_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
     if (dev.swallowUp & (1u << b)) { dev.swallowUp &= ~(1u << b); return true; }
     if (pBtn_ != b || pDev_ != devId) return false;
@@ -762,7 +768,19 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
                 case 5: tabQ_ -= n; kick_ = true; break;      // up = previous tab
                 case 6: deskQ_ -= n; kick_ = true; break;     // up = desktop to the left
                 case 7: brightQ_ += n; kick_ = true; break;   // up = brighter
-                case 8: appSwQ_ -= n; kick_ = true; break;    // down = next app (Alt+Tab held until release)
+                case 8:
+                    if (appSwEnd_) {                          // finish an already-released gesture before starting a new one
+                        while (appSwQ_) {
+                            int o = appSwQ_ > 0 ? 1 : -1; appSwQ_ -= o;
+                            if (!appSwAlt_) { Cmd k; k.kind = Cmd::KeyDown; k.a = KEY_LEFTALT; h_.run(std::move(k)); appSwAlt_ = true; }
+                            Cmd k; k.kind = Cmd::Act; k.a = ACT_SHORTCUT; k.b = ((o > 0 ? 0 : 2) << 8) | 0x09;
+                            h_.run(std::move(k));
+                        }
+                        if (appSwAlt_) { Cmd k; k.kind = Cmd::KeyUp; k.a = KEY_LEFTALT; h_.run(std::move(k)); appSwAlt_ = false; }
+                        appSwEnd_ = false;
+                    }
+                    appSwQ_ -= n; appSwBtn_ = sbtn; appSwDev_ = sdev; kick_ = true;
+                    break;                                    // down = next app (Alt+Tab held until release)
                 case 9: undoQ_ += n; kick_ = true; break;     // up = undo, down = redo
                 case 10:
                     if (sm) {
@@ -922,7 +940,7 @@ double Core::tick(double now, double dtMs) {
         h_.run(std::move(k));
     } else if (appSwEnd_) {
         if (appSwAlt_) { Cmd k; k.kind = Cmd::KeyUp; k.a = KEY_LEFTALT; h_.run(std::move(k)); appSwAlt_ = false; }
-        appSwEnd_ = false;
+        appSwEnd_ = false; appSwBtn_ = 0; appSwDev_ = 0;
     }
     // Auto-click: left clicks at the chosen rate while held or latched.
     if (autoClickHeld_ || autoClickLatch_) {
