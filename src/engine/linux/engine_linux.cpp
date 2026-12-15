@@ -776,7 +776,7 @@ static std::vector<int> monitorScales() {
     return out;
 }
 
-static void currentCursor(std::string* theme, int* size) {
+static void currentCursor(std::string* theme, int* size, bool* explicitTheme) {
     std::string t; int pct = 100;
     { std::lock_guard<std::mutex> lk(g_mutex); t = toUtf8(g_cfg.theme); pct = g_cfg.cursorScale; }
     if (!t.empty() && t != "System default" && t != "Windows Default") {
@@ -784,17 +784,13 @@ static void currentCursor(std::string* theme, int* size) {
         for (unsigned char c : t) id += (std::isalnum(c) || c == '-' || c == '_' || c >= 0x80) ? (char)c : '-';
         *theme = id;
         *size = std::clamp((int)std::lround(24.0 * pct / 100.0), 12, 96);
+        *explicitTheme = true;
         return;
     }
-    auto env = [](const char* a, const char* b) -> std::string {
-        const char* v = std::getenv(a);
-        if (!v || !*v) v = std::getenv(b);
-        return v && *v ? v : "";
-    };
-    *theme = env("HYPRCURSOR_THEME", "XCURSOR_THEME");
-    if (theme->empty()) *theme = "default";
-    const std::string sz = env("HYPRCURSOR_SIZE", "XCURSOR_SIZE");
-    *size = sz.empty() ? 24 : std::clamp(std::atoi(sz.c_str()), 8, 256);
+    shakecursor::CursorInfo ci = shakecursor::detectDesktopCursor();
+    *theme = ci.theme;
+    *size = ci.size;
+    *explicitTheme = ci.explicitTheme;
 }
 
 void LinuxEngine::effectLoop() {
@@ -802,8 +798,39 @@ void LinuxEngine::effectLoop() {
     double lastSendMs = 0.0;
     int lastPx = 0;                 // size last sent; 0 = the user's own, untouched
     std::string theme, anim; int base = 24;
-    std::vector<int> sizes;         // what smooly-shake holds; empty = stepping the real theme
-    std::string builtFor;           // arrow file + base + factor the shake theme was built for
+    bool smoothAnim = false;        // true when smooly-shake (1-shape hyprcursor + xcursor) is built
+    auto prepare = [&](double f) {
+        bool explicitTheme = false;
+        currentCursor(&theme, &base, &explicitTheme);
+        if (!explicitTheme && theme == "default") {
+            // Nothing configured a cursor theme: keep Hyprland's native default instead of
+            // pulling Adwaita from /usr/share/icons/default.
+            smoothAnim = false;
+            anim = theme;
+            return;
+        }
+        const std::string hyprArrow = shakecursor::findHyprArrow(theme);
+        if (!hyprArrow.empty()) {
+            smoothAnim = shakecursor::buildHypr(shakecursor::userIconsDir(), kShakeTheme, hyprArrow);
+            anim = smoothAnim ? kShakeTheme : theme;
+            return;
+        }
+        const std::string arrow = shakecursor::findArrow(theme);
+        if (arrow.empty()) {
+            smoothAnim = false;
+            anim = theme;
+            return;
+        }
+        const auto want = shakecursor::sizesFor(base, f, monitorScales());
+        smoothAnim = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, want);
+        anim = smoothAnim ? kShakeTheme : theme;
+    };
+    // Pre-build smooly-shake once in the background so the first shake has zero build stall.
+    {
+        bool shakeOn = false;
+        { std::lock_guard<std::mutex> lk(g_mutex); shakeOn = g_cfg.shake != 0; }
+        if (shakeOn) prepare(std::max(1.0, fxFactor_.load()));
+    }
     std::unique_lock<std::mutex> lk(fxMx_);
     auto send = [&](const std::string& t, int px) {
         lk.unlock();
@@ -816,16 +843,7 @@ void LinuxEngine::effectLoop() {
         const double f = std::max(1.0, fxFactor_.load());
         if (lastPx == 0) {                                   // a new shake: what's on screen, once
             lk.unlock();
-            currentCursor(&theme, &base);
-            const std::string arrow = shakecursor::findArrow(theme);
-            const std::string key = arrow + "|" + std::to_string(base) + "|" + std::to_string(f);
-            if (arrow.empty()) sizes.clear();
-            else if (key != builtFor || sizes.empty()) {
-                const auto want = shakecursor::sizesFor(base, f, monitorScales());
-                sizes = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, want) ? want : std::vector<int>{};
-                builtFor = sizes.empty() ? std::string() : key;
-            }
-            anim = sizes.empty() ? theme : kShakeTheme;
+            prepare(f);
             lk.lock();
             zoom.reset(1.0);
             lastPx = base;
@@ -835,22 +853,24 @@ void LinuxEngine::effectLoop() {
         if (big) zoom.retarget(f, now, kShakeGrowMs, kShakeGrowCurve, f - 1.0);
         else     zoom.retarget(1.0, now, kShakeShrinkMs, kShakeShrinkCurve, f - 1.0);
         const double scale = zoom.at(now);
+        const int want = (int)std::lround(base * scale);
 
-        if (!big && zoom.done(now)) {                        // back to the user's own, exactly
+        if (!big && (zoom.done(now) || want <= base)) {      // back to the user's own as soon as it reaches base size
             fxUntil_ = 0;
             if (lastPx != base || anim != theme) send(theme, base);
             lastPx = 0;
             continue;
         }
-        const int want = (int)std::lround(base * scale);
-        if (!sizes.empty()) {
-            if (want != lastPx) { send(anim, want); lastPx = want; }   // every frame it changes
+        if (smoothAnim) {
+            if (want != lastPx) { send(anim, want); lastPx = want; }   // 1-shape hyprcursor scales smoothly every frame
         } else {
-            // A full theme: whole steps of a quarter of the base size, spaced out.
-            const int quantum = std::max(4, base / 4);
+            // Fallback without smooly-shake: finer steps for built-in default, modest cadence for full themes.
+            const bool builtin = (theme == "default");
+            const int quantum = builtin ? 2 : std::max(2, base / 8);
+            const double stepMs = builtin ? 16.0 : 25.0;
             int px = std::max(base, (int)std::lround((double)want / quantum) * quantum);
             if (zoom.done(now)) px = want;
-            if (px != lastPx && now - lastSendMs >= kShakeStepMs) { send(anim, px); lastPx = px; }
+            if (px != lastPx && now - lastSendMs >= stepMs) { send(anim, px); lastPx = px; }
         }
         // Next step one refresh after this one started (not 16 ms after the IPC returned),
         // so a 120 / 144 Hz screen gets a step every frame.

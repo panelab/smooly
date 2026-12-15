@@ -644,7 +644,7 @@ void prune(const QString& keep) {
         if (testMode() && base != iconsDir()) continue;
         QDir d(base);
         for (auto& e : d.entryInfoList({ QString::fromLatin1(kPrefix) + u'*' }, QDir::Dirs | QDir::System | QDir::NoDotAndDotDot)) {
-            if (e.fileName() == keep) continue;
+            if (e.fileName() == keep || e.fileName() == QLatin1String("smooly-shake")) continue;
             if (e.isSymLink()) QFile::remove(e.absoluteFilePath());
             else QDir(e.absoluteFilePath()).removeRecursively();
         }
