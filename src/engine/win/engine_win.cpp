@@ -173,6 +173,7 @@ static std::atomic<bool> g_clearAcc{false};           // clear anim-thread g_acc
 static LONG     g_gestDx = 0, g_gestDy = 0;         // gesture net displacement while a Gesture button is held (hook only)
 static bool     g_gestFired = false;                // flick already fired during this press (hook only)
 static int      g_precSaved = 0;                    // OS pointer speed saved while a Precision button is held (0 = not engaged)
+static std::atomic<int> g_precToggleSaved{0};       // OS pointer speed saved while sticky Precision mode is toggled on
 static std::atomic<int>  g_modWant{0};              // modifier VK a "Hold Ctrl/Shift/Alt/Win" action wants held (anim applies it)
 static int               g_modApplied = 0;          // modifier VK the anim thread currently holds down (anim only)
 static std::atomic<int>  g_volSteps{0};             // queued volume steps (+up / -down)
@@ -2551,7 +2552,6 @@ static void QueueBrightness(int steps) {
 
 // Sticky precision ("Precision mode on / off"): the slow pointer of the Precision drag,
 // without holding a button. Animation thread; restored on exit and by the crash handler.
-static std::atomic<int> g_precToggleSaved{0};
 static void TogglePrecision() {
     if (int sp = g_precToggleSaved.exchange(0)) {
         SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)sp, 0);
