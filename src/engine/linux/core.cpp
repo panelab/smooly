@@ -213,15 +213,16 @@ bool Core::onReport(const Report& r, double now) {
         wheelOut(true, r.hwheel);
         flush();
     } else {
+        const double evNow = r.evMs >= 0.0 ? r.evMs : now;
         for (int i = 0; i < r.nbtn; i++) {
             const KeyEv& k = r.btn[i];
             if (k.value == 2) continue;                       // autorepeat means nothing for a button
             int b = btnOf(k.code);
-            bool swallowed = b ? (k.value ? onPress(b, now) : onRelease(b, now)) : false;
+            bool swallowed = b ? (k.value ? onPress(b, now) : onRelease(b, now, evNow)) : false;
             if (!swallowed) push(EV_KEY, k.code, k.value);
         }
         int dx = r.dx, dy = r.dy;
-        if (dx || dy) onMotion(dx, dy, now);
+        if (dx || dy) onMotion(dx, dy, evNow);
         if (dx) push(EV_REL, REL_X, dx);
         if (dy) push(EV_REL, REL_Y, dy);
         for (int i = 0; i < r.nother; i++) push(r.other[i].type, r.other[i].code, r.other[i].value);
@@ -298,7 +299,7 @@ bool Core::onPress(int b, double now) {
     return true;
 }
 
-bool Core::onRelease(int b, double now) {
+bool Core::onRelease(int b, double now, double evNow) {
     if (s_.debounce) {
         if (chatter_[b]) { chatter_[b] = false; return true; }
         upAt_[b] = now;
@@ -335,7 +336,7 @@ bool Core::onRelease(int b, double now) {
         return true;
     }
     // Coast only if the hand was still moving at release.
-    if (pDragged_ && (da == 1 || da == 2 || (da == 18 && lock_.mode == DragLock::Scroll)) && now - dragLastT_ < 40.0) {
+    if (pDragged_ && (da == 1 || da == 2 || (da == 18 && lock_.mode == DragLock::Scroll)) && evNow - dragLastT_ < 40.0) {
         planInertia(axV, dragVY_, kInertiaCap, kInertiaMinVel);
         planInertia(axH, dragVX_, kInertiaCap, kInertiaMinVel);
     }
@@ -423,10 +424,21 @@ void Core::onMotion(int& dx, int& dy, double now) {
         case 1: case 2: {                                     // Scroll (frozen pointer) / Grab (pointer follows)
             const double pu = kDragPanUnits * stepPx() / 150.0;
             double uv = inv * dy * pu, uh = -inv * dx * pu;
-            if (first) dragVX_ = dragVY_ = 0;
-            else {
-                double dtm = now - dragLastT_;
-                if (dtm > 0.5) { dragVY_ = dragVY_ * 0.6 + (uv / dtm) * 0.4; dragVX_ = dragVX_ * 0.6 + (uh / dtm) * 0.4; }
+            if (first) {
+                dragVX_ = dragVY_ = 0.0;
+                dragWinX_ = dragWinY_ = 0.0;
+                dragWinT_ = now;
+            } else {
+                dragWinY_ += uv;
+                dragWinX_ += uh;
+                double dtm = now - dragWinT_;
+                if (dtm >= 0.5 - 1e-6) {
+                    const double alpha = 1.0 - std::exp(-dtm / 2.0);
+                    dragVY_ += alpha * (dragWinY_ / dtm - dragVY_);
+                    dragVX_ += alpha * (dragWinX_ / dtm - dragVX_);
+                    dragWinX_ = dragWinY_ = 0.0;
+                    dragWinT_ = now;
+                }
             }
             dragLastT_ = now;
             glideWheel_ = false;

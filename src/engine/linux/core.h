@@ -32,7 +32,8 @@ struct Report {
     int nbtn = 0;   KeyEv btn[16];      // EV_KEY codes in the BTN_* range (pointer buttons)
     int nkey = 0;   KeyEv key[16];      // EV_KEY keyboard keys (some mice have them)
     int nother = 0; input_event other[16];   // anything else, forwarded verbatim
-    void clear() { dx = dy = wheel = hwheel = nbtn = nkey = nother = 0; }
+    double evMs = -1.0;                 // monotonic kernel event time when available (<0 = use processing now)
+    void clear() { dx = dy = wheel = hwheel = nbtn = nkey = nother = 0; evMs = -1.0; }
     bool empty() const { return !dx && !dy && !wheel && !hwheel && !nbtn && !nkey && !nother; }
 };
 
@@ -149,6 +150,7 @@ private:
     bool   zoomReady(double now);                  // Ctrl is down (ours, long enough, or the user's)
     int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
+    double dragWinT_ = 0, dragWinX_ = 0, dragWinY_ = 0;
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;
     long trailX_ = 0, trailY_ = 0;
     std::vector<ShapePt> shapePts_;
@@ -176,7 +178,7 @@ private:
     double deskMul() const;
 
     bool onPress(int b, double now);
-    bool onRelease(int b, double now);
+    bool onRelease(int b, double now, double evNow);
     void onMotion(int& dx, int& dy, double now);
     void onWheel(bool horiz, int delta, double now);
     void dropPressEffects();

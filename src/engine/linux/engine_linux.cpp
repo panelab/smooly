@@ -67,6 +67,7 @@ struct Dev {
     DevCaps caps;
     int fd = -1;
     bool grabbed = false;
+    bool monoClock = false;
     ReportReader rd;
     std::atomic<int> prof{-1};     // profile its device: rule asks for (-1 none)
 };
@@ -149,6 +150,7 @@ private:
     std::mutex devMx_;                          // devs_ / kbds_ structure (the input thread is the only writer)
     std::vector<std::unique_ptr<Dev>> devs_;
     std::vector<int> kbds_;                     // nodes asked for modifier state
+    double lastReportMs_ = 0.0;                 // input thread: monotonic floor for kernel event timestamps
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
 
     // Why mice aren't driven (access.h): nodes we may not open, mice another program holds,
@@ -300,6 +302,7 @@ void LinuxEngine::stop() {
     out_->close();
     for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
+    lastReportMs_ = 0.0;
 }
 
 static bool gnomeDesktop() {
@@ -373,6 +376,8 @@ bool LinuxEngine::addDevice(const std::string& path) {
     const bool want = d->caps.mouse && wantMouse(d->caps);
     if (want && ioctl(fd, EVIOCGRAB, 1) == 0) {
         d->grabbed = true;
+        int clk = CLOCK_MONOTONIC;
+        d->monoClock = (ioctl(fd, EVIOCSCLOCKID, &clk) == 0);
         e.events = EPOLLIN;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
     } else if (d->caps.keyboard) {
@@ -522,17 +527,31 @@ bool LinuxEngine::readDevice(Dev* d) {
             if (errno == EINTR) continue;
             return errno == EAGAIN;              // ENODEV: unplugged
         }
+        const double readNow = monoMs();
         int n = (int)(r / (ssize_t)sizeof(input_event));
-        for (int i = 0; i < n; i++) {
-            if (!d->rd.feed(buf[i])) continue;
-            // The mouse in use decides the device profile.
-            int prof = d->prof.load(std::memory_order_relaxed);
-            if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; run(std::move(c)); }
-            bool wake;
-            { std::lock_guard<std::mutex> lk(coreMx_); wake = core_.onReport(d->rd.rep, monoMs()); }
-            d->rd.rep.clear();
-            if (wake) signalFd(framefd_);
+        bool anyWake = false;
+        {
+            // Process one read() batch atomically against frameLoop(), keeping button timers on
+            // readNow (same clock as tick) while passing kernel monotonic evMs for motion velocity.
+            std::lock_guard<std::mutex> lk(coreMx_);
+            for (int i = 0; i < n; i++) {
+                if (!d->rd.feed(buf[i])) continue;
+                // The mouse in use decides the device profile.
+                int prof = d->prof.load(std::memory_order_relaxed);
+                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; run(std::move(c)); }
+                double ts = readNow;
+                if (d->monoClock && (buf[i].time.tv_sec != 0 || buf[i].time.tv_usec != 0)) {
+                    const double evMs = buf[i].time.tv_sec * 1e3 + buf[i].time.tv_usec / 1e3;
+                    if (evMs <= readNow + 1.0 && readNow - evMs < 500.0) ts = evMs;
+                }
+                if (ts < lastReportMs_) ts = lastReportMs_;
+                lastReportMs_ = ts;
+                d->rd.rep.evMs = ts;
+                if (core_.onReport(d->rd.rep, readNow)) anyWake = true;
+                d->rd.rep.clear();
+            }
         }
+        if (anyWake) signalFd(framefd_);
         if (r < (ssize_t)sizeof buf) return true;  // drained: epoll will say when there is more
     }
 }

@@ -608,6 +608,77 @@ static void benchHotPath() {
     std::printf("hot path: %.1f ns per wheel report + one frame\n", std::chrono::duration<double, std::nano>(t1 - t0).count() / N);
 }
 
+// #27: Drag scrolling must preserve release momentum across 1..8 kHz and stay stopped after a 40 ms pause.
+static void testDragInertiaPollingRates() {
+    for (int da : { 1, 2, 18 }) {                             // Scroll, Grab, Scroll & Navigate
+        double remFast[4] = {}, remMed[4] = {};
+        const int rates[4] = { 1, 2, 4, 8 };
+        for (int ri = 0; ri < 4; ri++) {
+            const int n = rates[ri];
+            const double dt = 1.0 / n;
+            {
+                FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+                core.onReport(button(BTN_SIDE, 1), 0);
+                double nextTick = 8.0;
+                for (int i = 1; i <= 40 * n; i++) {
+                    double t = i * dt;
+                    core.onReport(motion(0, 8 / n), t);
+                    if (t >= nextTick - 1e-9) { core.tick(t, 8); nextTick += 8.0; }
+                }
+                core.onReport(button(BTN_SIDE, 0), 40.1);
+                remFast[ri] = core.axV.rem;
+            }
+            {
+                FakeHost h; Core core(h);
+                Config c = baseCfg(); c.speedPx = 45;         // lower pu so 8 counts/ms stays below 4,000 cap
+                core.setSettings(c, dragMap(da));
+                core.onReport(button(BTN_SIDE, 1), 0);
+                double nextTick = 8.0;
+                for (int i = 1; i <= 40 * n; i++) {
+                    double t = i * dt;
+                    core.onReport(motion(0, 8 / n), t);
+                    if (t >= nextTick - 1e-9) { core.tick(t, 8); nextTick += 8.0; }
+                }
+                core.onReport(button(BTN_SIDE, 0), 40.1);
+                remMed[ri] = core.axV.rem;
+            }
+        }
+        for (int ri = 0; ri < 4; ri++) CHECK(remFast[ri] > 3500.0);
+        for (int ri = 1; ri < 4; ri++) CHECK(std::fabs(remMed[ri] - remMed[0]) < 150.0);
+        CHECK(remMed[0] > 1000.0 && remMed[0] < 3500.0);
+
+        // Stopping the hand for >= 40 ms before release must not plan inertia.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 1; i <= 40; i++) { core.onReport(motion(0, 8), (double)i); if (i % 8 == 0) core.tick((double)i, 8); }
+        frames(core, 41.0, 90.0);
+        double beforeRel = core.axV.rem;
+        core.onReport(button(BTN_SIDE, 0), 90.0);
+        CHECK_EQ(core.axV.rem, beforeRel);
+    }
+
+    // Delayed evdev timestamps must not prematurely trigger Hold or expire pending clicks
+    // when tick() runs on processing time, while drag release coast still checks evMs.
+    {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+        Report down = button(BTN_SIDE, 1); down.evMs = 1000.0;
+        Report up   = button(BTN_SIDE, 0); up.evMs   = 1010.0;
+        core.onReport(down, 1250.0);
+        core.tick(1250.0, 8.0);                               // must NOT fire Hold (25)
+        CHECK_EQ((int)h.cmds.size(), 0);
+        core.onReport(up, 1250.0);
+        core.tick(1250.0, 8.0);                               // pending Click must NOT expire immediately
+        CHECK_EQ((int)h.cmds.size(), 0);
+        Report down2 = button(BTN_SIDE, 1); down2.evMs = 1050.0;
+        Report up2   = button(BTN_SIDE, 0); up2.evMs   = 1060.0;
+        core.onReport(down2, 1260.0);
+        core.onReport(up2, 1260.0);
+        CHECK_EQ(h.acts(2), 0);
+        CHECK_EQ(h.acts(25), 0);
+        CHECK_EQ(h.acts(3), 1);                               // Double Click only, not Click + Double Click
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -620,6 +691,7 @@ int main() {
     testShake();
     testRules();
     testMigration();
+    testDragInertiaPollingRates();
     benchHotPath();
     return finish("linux_core");
 }
