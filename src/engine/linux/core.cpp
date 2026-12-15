@@ -234,6 +234,9 @@ void Core::onDeviceRemoved(uint32_t devId) {
         appSwQ_ = 0; appSwEnd_ = false;
         pBtn_ = 0; pDev_ = 0; pPressFired_ = false; pHasMap_ = false;
     }
+    if (btnWheelBtn_ && btnWheelDev_ == devId) {
+        btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
+    }
     if (capBtn_ && capDev_ == devId) {
         capBtn_ = 0; capDev_ = 0;
         h_.captured(capCode_ | kCapUp);
@@ -262,6 +265,8 @@ void Core::reset() {
     pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;
     lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
     volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
+    btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
+    pageWheelAcc_ = 0; pageWheelMod_ = 0;
     stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
     accV_ = accH_ = 0;
     zoomQ_ = 0;
@@ -406,7 +411,8 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     lock_.reset();
     gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
     trailX_ = trailY_ = 0;
-    autoX_ = autoY_ = 0; wheelAcc_ = 0;
+    autoX_ = autoY_ = 0;
+    btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
     shapePts_.clear(); shapeOverflow_ = false;
     if (pDrag_ == 14) shapePts_.push_back({ 0, 0 });
     if (pDrag_ == 6 || pDrag_ == 7 || pDrag_ == 13 || pDrag_ == 14) pHoldAct_ = 0;   // these own the button: no Hold
@@ -423,6 +429,9 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     }
     dev.downMask &= ~(1u << b);
     recomputeDownMask();
+    if (b == btnWheelBtn_ && devId == btnWheelDev_) {
+        btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
+    }
     if (appSwAlt_ || appSwQ_) { appSwEnd_ = true; kick_ = true; }   // letting go picks the app
     if (b == capBtn_ && devId == capDev_) { capBtn_ = 0; capDev_ = 0; h_.captured(capCode_ | kCapUp); }   // a captured press ends
     if (dev.swallowUp & (1u << b)) { dev.swallowUp &= ~(1u << b); return true; }
@@ -695,12 +704,12 @@ bool Core::tiltDue(int dir, double now) {
 }
 
 void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
-    (void)devId;
     if (!delta) return;
     moveSinceNotch_ = 0.0;
     const Config& c = s_;
-    if (capBtn_) { if (!capWheeled_) { capWheeled_ = true; h_.captured(capCode_ | kCapScroll); } return; }   // Click and Scroll
-    if (capture_ && horiz) { h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
+    auto clearPageWheel = [&]() { pageWheelAcc_ = 0; pageWheelMod_ = 0; };
+    if (capBtn_) { clearPageWheel(); if (!capWheeled_) { capWheeled_ = true; h_.captured(capCode_ | kCapScroll); } return; }   // Click and Scroll
+    if (capture_ && horiz) { clearPageWheel(); h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
     const int mods = h_.mods();
     const bool ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
     const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : 0;
@@ -710,15 +719,24 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     // Click + Scroll: the active managed press, or a natively held left / right button
     // that has a scroll action of its own.
     const BtnMap* sm = nullptr;
-    int sa = 0;
-    if (pBtn_) sm = pHasMap_ ? &pMap_ : nullptr;
+    int sa = 0, sbtn = 0;
+    uint32_t sdev = devId;
+    if (pBtn_) { sm = pHasMap_ ? &pMap_ : nullptr; sbtn = pBtn_; sdev = pDev_; }
     else if (!(excl_ & 2)) {
-        int pb = (downMask_ & 2) ? 1 : (downMask_ & 4) ? 2 : 0;
-        if (pb) sm = mapAt(pickMap(pb, mods, heldOther(pb)));
+        const DevState& dev = devState(devId);
+        int pb = (dev.downMask & 2) ? 1 : (dev.downMask & 4) ? 2 : (downMask_ & 2) ? 1 : (downMask_ & 4) ? 2 : 0;
+        if (pb) {
+            sm = mapAt(pickMap(pb, mods, heldOther(pb)));
+            sbtn = pb;
+            if (!(dev.downMask & (1u << pb))) {
+                for (const auto& d : devs_) if (d.downMask & (1u << pb)) { sdev = d.id; break; }
+            }
+        }
     }
     if (sm) sa = sm->scroll;
     if (!horiz && sa != 0) {
         pScrolled_ = true;
+        pageWheelAcc_ = 0; pageWheelMod_ = 0;
         if (c.reverseCS) delta = -delta;
         const Curve cv = curveFor(c.smoothness, c.glide / 100.0);
         if (sa == 1) {                                        // horizontal: wheel up scrolls left
@@ -733,8 +751,11 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
             glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
             queueScroll(axV, dir * st * notch, st * kMaxNotchStack, sa == 3 ? cv : curveFor(1, 1.0));
         } else {                                              // step actions: one per full notch
-            wheelAcc_ += delta;
-            int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
+            if (sbtn != btnWheelBtn_ || sa != btnWheelAct_ || sdev != btnWheelDev_) {
+                btnWheelAcc_ = 0; btnWheelBtn_ = sbtn; btnWheelAct_ = sa; btnWheelDev_ = sdev;
+            }
+            btnWheelAcc_ += delta;
+            int n = btnWheelAcc_ / 120; btnWheelAcc_ -= n * 120;
             if (n) {
                 switch (sa) {
                 case 4: volQ_ += n; kick_ = true; break;      // up = louder
@@ -760,10 +781,15 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     if (horiz && !(excl_ & 2)) {                              // tilt registered on the Buttons page
         int tb = delta > 0 ? 7 : 6;
         if (const BtnMap* m = mapAt(pickMap(tb, mods, 0))) {
-            if (m->act[T_CLICK]) { if (tiltDue(tb == 7 ? 1 : -1, now)) fire(m->act[T_CLICK], m->key[T_CLICK], m->txt[T_CLICK]); return; }
+            if (m->act[T_CLICK]) {
+                clearPageWheel();
+                if (tiltDue(tb == 7 ? 1 : -1, now)) fire(m->act[T_CLICK], m->key[T_CLICK], m->txt[T_CLICK]);
+                return;
+            }
         }
     }
     if (horiz && c.tilt >= 1) {                               // tilt wheel not used for scrolling
+        clearPageWheel();
         if (c.tilt == 1 || (excl_ & 3)) { wheelOut(true, delta); return; }
         int dir = delta > 0 ? 1 : -1; if (c.reverseH) dir = -dir;
         if (tiltDue(dir, now)) {
@@ -779,8 +805,9 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
         return;
     }
 
-    if (excl_ & 1) { wheelOut(horiz, delta); return; }        // the app opted out of smooth scrolling
+    if (excl_ & 1) { pageWheelAcc_ = 0; pageWheelMod_ = 0; wheelOut(horiz, delta); return; }   // the app opted out of smooth scrolling
     if (!c.scrollOn || c.smoothness == 0) {
+        pageWheelAcc_ = 0; pageWheelMod_ = 0;
         // Smoothing off still honours the direction settings.
         bool flip = horiz ? c.reverseH != 0 : (c.reverse != 0 && !(ctrl || alt));
         wheelOut(horiz, flip ? -delta : delta);
@@ -788,15 +815,18 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     }
     // A modifier left on Native passes through UNSMOOTHED: Ctrl+wheel is zoom almost
     // everywhere, and a smoothed notch would be a dozen zoom steps.
-    if (modAct == 0 && (ctrl || alt)) { wheelOut(horiz, delta); return; }
+    if (modAct == 0 && (ctrl || alt)) { pageWheelAcc_ = 0; pageWheelMod_ = 0; wheelOut(horiz, delta); return; }
 
     if (modAct == 4 && !horiz) {                              // Page by page
-        wheelAcc_ += delta;
-        int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
+        const int pm = ctrl ? 1 : 4;
+        if (pm != pageWheelMod_) { pageWheelAcc_ = 0; pageWheelMod_ = pm; }
+        pageWheelAcc_ += delta;
+        int n = pageWheelAcc_ / 120; pageWheelAcc_ -= n * 120;
         if (c.reverse) n = -n;
         if (n) { pageQ_ -= n; kick_ = true; }                 // wheel down (negative) = Page Down
         return;
     }
+    pageWheelAcc_ = 0; pageWheelMod_ = 0;
 
     const bool shiftScroll = shift && c.shiftHoriz == 1 && !horiz && modAct == 0;
     const bool shiftForce  = shift && c.shiftHoriz == 2 && !horiz && modAct == 0;

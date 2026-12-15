@@ -125,7 +125,8 @@ private:
     int  glideMods_ = 0, glideKeep_ = 0;
     double moveSinceNotch_ = 0;
     double stopAt_ = 0; int stopDir_ = 0, stopAcc_ = 0;
-    int wheelAcc_ = 0;
+    int btnWheelAcc_ = 0, btnWheelBtn_ = 0, btnWheelAct_ = 0; uint32_t btnWheelDev_ = 0;
+    int pageWheelAcc_ = 0, pageWheelMod_ = 0;
     int tiltDir_ = 0; double tiltLast_ = -1e18, tiltNext_ = 0;
 
     // per-device physical button ownership
