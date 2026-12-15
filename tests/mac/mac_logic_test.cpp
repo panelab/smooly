@@ -485,6 +485,25 @@ int main() {
         PxRect low = winStepRect(r, -60, 1512, 982);
         CHECK(low.w == kWinMinW && low.h == kWinMinH, "no smaller than the minimum");
     }
+    // ---- Autoscroll dead-zone parking (#33) & coalesced media steps (macOS volume fix)
+    {
+        CHECK(!autoMoving(false, 50, 50), "autoscroll off is never moving");
+        CHECK(!autoMoving(true, 0, 0) && !autoMoving(true, kAutoDeadPx, -kAutoDeadPx), "autoscroll inside dead zone stays parked");
+        CHECK(autoMoving(true, kAutoDeadPx + 1, 0) && autoMoving(true, 0, -kAutoDeadPx - 1), "autoscroll outside dead zone moves");
+
+        CoalescedSteps q;
+        q.add(5); q.add(-2);
+        CHECK(q.pending == 3, "opposing steps cancel (got %d)", q.pending);
+        q.add(100);
+        CHECK(q.pending == q.cap, "positive burst clamped to %d (got %d)", q.cap, q.pending);
+        q.add(-100);
+        CHECK(q.pending == -q.cap, "negative burst clamped to %d (got %d)", -q.cap, q.pending);
+        int taken = 0;
+        while (int s = q.takeOne()) { CHECK(s == -1, "step sign"); taken++; }
+        CHECK(taken == q.cap && q.pending == 0, "drains cleanly (%d)", taken);
+        q.add(4); q.clear();
+        CHECK(q.pending == 0 && q.takeOne() == 0, "clear drops pending steps");
+    }
 
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_checks, g_fail);
     return g_fail ? 1 : 0;

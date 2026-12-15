@@ -66,3 +66,33 @@ inline ShapeHit readShape(const std::vector<ShapePt>& pts, double minLen) {
     }
     return hit;
 }
+
+// High-rate Shapes path recorder: filters micro-steps (< 4 counts), compacts collinear
+// same-octant moves in O(1), and sets `overflow` past 4,000 turning points so release
+// suppresses execution rather than silently running a truncated prefix.
+struct ShapeRecorder {
+    static const size_t kMaxPts = 4000;
+    static const long long kMinStepSq = 16;
+    std::vector<ShapePt> pts;
+    bool overflow = false;
+    void begin() { pts.clear(); overflow = false; pts.push_back({ 0, 0 }); }
+    void clear() { pts.clear(); overflow = false; }
+    void record(long x, long y, bool forceEndpoint = false) {
+        if (overflow) return;
+        if (pts.empty()) pts.push_back({ 0, 0 });
+        const ShapePt cur{ x, y };
+        const ShapePt& last = pts.back();
+        const long long dx = cur.x - last.x, dy = cur.y - last.y;
+        if (dx == 0 && dy == 0) return;
+        if (!forceEndpoint && dx * dx + dy * dy < kMinStepSq) return;
+        if (pts.size() >= 2) {
+            const ShapePt& prev = pts[pts.size() - 2];
+            const int o1 = shapeOctant((double)(last.x - prev.x), (double)(last.y - prev.y));
+            const int o2 = shapeOctant((double)dx, (double)dy);
+            const int oAll = shapeOctant((double)(cur.x - prev.x), (double)(cur.y - prev.y));
+            if (o1 == o2 && o1 == oAll) { pts.back() = cur; return; }
+        }
+        if (pts.size() >= kMaxPts) { overflow = true; return; }
+        pts.push_back(cur);
+    }
+};

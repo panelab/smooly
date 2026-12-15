@@ -78,6 +78,45 @@ int main() {
         ShapeHit h = readShape(draw(c, 4.0, 1.0, 9), 24.0);
         check(h.shape < 0, "zig-zag scribble matches nothing"); tried++;
     }
+    // ShapeRecorder: high-rate 8 kHz L-shape compacts well under the cap and still recognizes.
+    {
+        ShapeRecorder rec;
+        rec.begin();
+        long x = 0, y = 0;
+        for (int i = 0; i < 4000; i++) { y += 1; rec.record(x, y); }
+        for (int i = 0; i < 4000; i++) { x += 1; rec.record(x, y); }
+        rec.record(x, y, true);
+        check(!rec.overflow, "ShapeRecorder: 8k-sample L-shape must not overflow"); tried++;
+        check(rec.pts.size() < 20, "ShapeRecorder: 8k-sample L-shape compacts to few points"); tried++;
+        ShapeHit h = readShape(rec.pts, 24.0);
+        check(h.shape == 0, "ShapeRecorder: compacted L-shape still matches L"); tried++;
+    }
+    // ShapeRecorder: exceeding kMaxPts sets overflow and refuses prefix truncation.
+    {
+        ShapeRecorder rec;
+        rec.begin();
+        long x = 0, y = 0;
+        for (int i = 0; i < ShapeRecorder::kMaxPts + 10; i++) {
+            if (i % 2 == 0) x += 10; else y += 10;
+            rec.record(x, y);
+        }
+        check(rec.overflow, "ShapeRecorder: >4000 turning points sets overflow"); tried++;
+    }
+    // ShapeRecorder: reaching exact cap on a final sub-threshold forced endpoint sets overflow.
+    {
+        ShapeRecorder rec;
+        rec.begin();
+        long x = 0, y = 0;
+        for (int i = 0; i < ShapeRecorder::kMaxPts - 1; i++) {
+            if (i % 2 == 0) x += 10; else y += 10;
+            rec.record(x, y);
+        }
+        check(!rec.overflow && rec.pts.size() == ShapeRecorder::kMaxPts, "ShapeRecorder: right at cap is not overflow"); tried++;
+        rec.record(x + 1, y, true);   // same octant extends last segment without overflowing
+        check(!rec.overflow && rec.pts.size() == ShapeRecorder::kMaxPts, "ShapeRecorder: collinear forced endpoint stays at cap"); tried++;
+        rec.record(x + 1, y + 1, true);   // perpendicular sub-threshold final endpoint forces a point past kMaxPts
+        check(rec.overflow, "ShapeRecorder: forced turning endpoint past cap sets overflow"); tried++;
+    }
     std::printf("%d checks, %d failed\n", tried, g_fail);
     if (!g_fail) std::printf("all checks passed\n");
     return g_fail ? 1 : 0;
