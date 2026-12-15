@@ -51,6 +51,9 @@ void Core::setExcl(int flags) {
 bool Core::activePan() const {
     return pBtn_ && pDragged_ && (pDrag_ == 1 || pDrag_ == 2 || (pDrag_ == 18 && lock_.mode == DragLock::Scroll));
 }
+bool Core::autoMoving() const {
+    return autoOn_ && (std::fabs((double)autoX_) > kAutoDeadPx || std::fabs((double)autoY_) > kAutoDeadPx);
+}
 void Core::stopGlide() {
     if (!glideWheel_ && (activePan() || autoOn_)) return;
     stopAxis(axV); stopAxis(axH);
@@ -236,7 +239,7 @@ void Core::reset() {
 }
 
 bool Core::busy() const {
-    return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoOn_ || autoClickHeld_ || autoClickLatch_
+    return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoMoving() || autoClickHeld_ || autoClickLatch_
         || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_
         || zoomQ_ || zoomCtrl_;
 }
@@ -559,7 +562,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
             autoOn_ = true;
             glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
-            kick_ = true;
+            if (autoMoving()) kick_ = true;
             break;
         }
         case 9: case 10: case 17: {                           // Zoom / Volume: travel in steps, up (or right) = more
@@ -906,7 +909,7 @@ double Core::tick(double now, double dtMs) {
     }
 
     // How long until something needs this thread again.
-    if (scrollBusy || zoomTailWait || autoOn_ || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
+    if (scrollBusy || zoomTailWait || autoMoving() || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
         return 0.0;
     double wait = kIdle;
     if (zoomCtrl_) wait = std::min(wait, zoomCtrlUntil_ - now);
