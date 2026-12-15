@@ -184,7 +184,7 @@ private:
     // step queues, drained a step per frame
     int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, custQ_ = 0, appSwQ_ = 0;
     int custAct_[2] = {}, custKey_[2] = {}; std::wstring custTxt_[2];
-    bool appSwAlt_ = false, appSwEnd_ = false;
+    bool appSwAlt_ = false, appSwEnd_ = false; int appSwBtn_ = 0; uint32_t appSwDev_ = 0;
     // pointer
     bool precToggle_ = false;
     double precRX_ = 0, precRY_ = 0, curveVel_ = 0, curveRX_ = 0, curveRY_ = 0, curveLastT_ = -1;

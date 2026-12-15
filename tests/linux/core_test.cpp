@@ -1217,6 +1217,84 @@ static void testWheelAccIsolation() {
     }
 }
 
+// #39: Unrelated mouse button releases must not commit Switch apps while the initiating button is held.
+static void testSwitchAppsRelease() {
+    auto countKey = [](const FakeHost& h, Cmd::Kind k, int code) {
+        int n = 0;
+        for (const auto& c : h.cmds) if (c.kind == k && c.a == code) n++;
+        return n;
+    };
+    {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.scroll = 8;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(-120), 1);
+        core.tick(2, 8);
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTALT), 1);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 0);
+        CHECK_EQ(h.acts(ACT_SHORTCUT), 1);
+        // Unrelated Left press & release must keep Alt held.
+        core.onReport(button(BTN_LEFT, 1), 3);
+        core.onReport(button(BTN_LEFT, 0), 4);
+        core.tick(10, 8);
+        CHECK_EQ(core.pressedButton(), 4);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 0);
+        // Subsequent notches continue the same selection, and releasing Back drains pending steps then releases Alt once.
+        core.onReport(wheel(-120), 12);
+        core.onReport(wheel(-120), 13);
+        core.onReport(button(BTN_SIDE, 0), 14);
+        frames(core, 15, 100);
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTALT), 1);
+        CHECK_EQ(h.acts(ACT_SHORTCUT), 3);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 1);
+    }
+    {   // Cancellation via reset() releases Alt exactly once.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.scroll = 8;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(-120), 1);
+        core.tick(2, 8);
+        core.reset();
+        core.onReport(button(BTN_SIDE, 0), 10);
+        frames(core, 11, 100);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 1);
+    }
+    {   // Disconnect AFTER button release lets the already-released selection finish draining cleanly.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.scroll = 8;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0, 1);
+        core.onReport(wheel(-120), 1, 1);
+        core.onReport(wheel(-120), 2, 1);
+        core.onReport(button(BTN_SIDE, 0), 3, 1);             // released before tick drains queue
+        core.onDeviceRemoved(1);                              // mouse unplugged post-release
+        frames(core, 4, 100);
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTALT), 1);
+        CHECK_EQ(h.acts(ACT_SHORTCUT), 2);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 1);
+    }
+    {   // A successor Switch apps gesture on device 2 finishes device 1's released gesture first.
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.scroll = 8;
+        core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0, 1);
+        core.onReport(wheel(-120), 1, 1);
+        core.tick(2, 8);
+        core.onReport(button(BTN_SIDE, 0), 3, 1);             // device 1 released -> pending Alt up
+        core.onReport(button(BTN_SIDE, 1), 4, 2);             // device 2 starts new Switch apps before tick
+        core.onReport(wheel(-120), 5, 2);
+        core.tick(6, 8);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 1);    // device 1's gesture completed its Alt release
+        CHECK_EQ(countKey(h, Cmd::KeyDown, KEY_LEFTALT), 2);  // device 2 started a fresh Alt hold
+        core.onReport(button(BTN_SIDE, 0), 10, 2);
+        frames(core, 11, 100);
+        CHECK_EQ(countKey(h, Cmd::KeyUp, KEY_LEFTALT), 2);
+        CHECK_EQ(h.acts(ACT_SHORTCUT), 2);
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -1241,6 +1319,7 @@ int main() {
     testPendingClickMultiButton();
     testPrecisionDuringHold();
     testWheelAccIsolation();
+    testSwitchAppsRelease();
     benchHotPath();
     return finish("linux_core");
 }
