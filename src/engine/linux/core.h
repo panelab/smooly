@@ -170,6 +170,8 @@ private:
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;
     long trailX_ = 0, trailY_ = 0;
     std::vector<ShapePt> shapePts_;
+    bool shapeOverflow_ = false;
+    void recordShapePt(bool forceEndpoint = false);
     bool autoOn_ = false; int autoX_ = 0, autoY_ = 0;
     bool autoClickHeld_ = false, autoClickLatch_ = false; double autoClickNext_ = 0;
     int lastClickBtn_ = 0, clickLevel_ = 0; double lastClickAt_ = -1e18;
