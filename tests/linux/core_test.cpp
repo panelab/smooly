@@ -855,6 +855,40 @@ static void testDeviceRemoval() {
     }
 }
 
+// #32: Flick gestures must not request a frame wake on every motion report; timed/scroll drags still wake.
+static void testFlickWakeBounded() {
+    {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 7; m.act[T_GR] = 23;
+        core.setSettings(baseCfg(), { m });
+        core.parked = std::isinf(core.tick(0, 8));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        int wakes = 0;
+        for (int i = 1; i <= 1000; i++) {
+            core.parked = std::isinf(core.tick(i, 8));
+            if (core.onReport(motion(1, 0), i)) wakes++;
+        }
+        CHECK(wakes <= 2);                                    // independent of the 1,000 report count
+        CHECK_EQ(h.acts(23), 1);
+    }
+    // Scroll, volume, zoom and timed hold/double-click actions still wake promptly from idle.
+    for (int da : { 1, 9, 10 }) {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), dragMap(da));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.parked = true;
+        bool woke = false;
+        for (int i = 1; i <= 10 && !woke; i++) woke = core.onReport(motion(0, -10), i * 2.0);
+        CHECK(woke);
+    }
+    {
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
+        core.parked = true;
+        CHECK(core.onReport(button(BTN_SIDE, 1), 0));         // hold timer wakes
+        core.parked = true;
+        CHECK(core.onReport(button(BTN_SIDE, 0), 10));        // pending click timer wakes
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -872,6 +906,7 @@ int main() {
     testSmoothZoomScope();
     testDragInertiaExclusion();
     testDeviceRemoval();
+    testFlickWakeBounded();
     benchHotPath();
     return finish("linux_core");
 }
