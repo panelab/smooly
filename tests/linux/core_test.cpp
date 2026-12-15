@@ -1160,6 +1160,63 @@ static void testPrecisionDuringHold() {
     }
 }
 
+// #38: High-resolution wheel remainders must not leak between button-scroll and modifier paging.
+static void testWheelAccIsolation() {
+    auto setup = [](Core& core) {
+        Config c = baseCfg(); c.modAlt = 4;                  // Alt + wheel = Page by page
+        BtnMap m; m.button = 4; m.scroll = 4;                // Back + wheel = Volume
+        core.setSettings(c, { m });
+    };
+    {   // Half a volume notch followed by half a page notch triggers neither.
+        FakeHost h; Core core(h); setup(core);
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(60), 1);
+        core.onReport(button(BTN_SIDE, 0), 2);
+        h.modState = 4;
+        core.onReport(wheel(60), 10);
+        frames(core, 11, 100);
+        CHECK_EQ(h.acts(14) + h.acts(15), 0);
+        CHECK_EQ(h.acts(47) + h.acts(48), 0);
+    }
+    {   // Two half-notches in one continuous page gesture trigger one page (both directions), opposite cancels.
+        FakeHost h; Core core(h); setup(core);
+        h.modState = 4;
+        core.onReport(wheel(60), 0); core.onReport(wheel(60), 5);
+        frames(core, 6, 50);
+        CHECK_EQ(h.acts(47), 1); CHECK_EQ(h.acts(48), 0);
+        core.onReport(wheel(-60), 60); core.onReport(wheel(-60), 65);
+        frames(core, 66, 120);
+        CHECK_EQ(h.acts(48), 1);
+        core.onReport(wheel(60), 130); core.onReport(wheel(-60), 135);
+        frames(core, 136, 200);
+        CHECK_EQ(h.acts(47), 1); CHECK_EQ(h.acts(48), 1);
+    }
+    {   // Button release between two half-notches clears the button-scroll remainder.
+        FakeHost h; Core core(h); setup(core);
+        core.onReport(button(BTN_SIDE, 1), 0); core.onReport(wheel(60), 1); core.onReport(button(BTN_SIDE, 0), 2);
+        core.onReport(button(BTN_SIDE, 1), 10); core.onReport(wheel(60), 11); core.onReport(button(BTN_SIDE, 0), 12);
+        frames(core, 13, 100);
+        CHECK_EQ(h.acts(14) + h.acts(15), 0);
+    }
+    {   // An intervening non-paging wheel event (e.g. tilt) clears any pending page remainder.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.modAlt = 4; c.tilt = 2;      // Alt+wheel = Page, tilt = Back/Forward
+        BtnMap m; m.button = 4; m.scroll = 4;
+        core.setSettings(c, { m });
+        h.modState = 4;
+        core.onReport(wheel(60), 0);                          // half a page notch
+        h.modState = 0;
+        core.onReport(button(BTN_SIDE, 1), 10);
+        core.onReport(hwheel(120), 15);                       // tilt action must clear page remainder
+        core.onReport(button(BTN_SIDE, 0), 20);
+        h.modState = 4;
+        core.onReport(wheel(60), 30);                         // only half a notch again -> no page emitted
+        frames(core, 31, 100);
+        CHECK_EQ(h.acts(47) + h.acts(48), 0);
+        CHECK_EQ(h.acts(5), 1);                               // tilt right -> Forward
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -1183,6 +1240,7 @@ int main() {
     testProfileSwapMidPress();
     testPendingClickMultiButton();
     testPrecisionDuringHold();
+    testWheelAccIsolation();
     benchHotPath();
     return finish("linux_core");
 }
