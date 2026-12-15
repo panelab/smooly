@@ -92,7 +92,9 @@ public:
 
     // One report from a grabbed mouse. True when the frame thread is parked and has to be
     // woken for what this report started.
-    bool onReport(const Report& r, double now);
+    bool onReport(const Report& r, double now, uint32_t devId = 0);
+    // A grabbed mouse disappeared: release any buttons held only by it and drop its state.
+    void onDeviceRemoved(uint32_t devId);
     // One frame (or a timed wake-up). Returns how long until it wants the next tick:
     // 0 = at the next frame, kIdle = nothing pending.
     double tick(double now, double dtMs);
@@ -126,10 +128,24 @@ private:
     int wheelAcc_ = 0;
     int tiltDir_ = 0; double tiltLast_ = -1e18, tiltNext_ = 0;
 
+    // per-device physical button ownership
+    struct DevState {
+        uint32_t id = 0;
+        unsigned downMask = 0, swallowUp = 0;
+        double upAt[10] = {};
+        bool chatter[10] = {};
+        std::vector<uint16_t> fwdBtns;
+    };
+    std::vector<DevState> devs_;
+    DevState& devState(uint32_t id);
+    bool anyOtherFwd(uint32_t skipId, uint16_t code) const;
+    void recomputeDownMask();
+    void forwardBtn(DevState& dev, uint16_t code, int32_t value);
+
     // buttons
-    unsigned downMask_ = 0, swallowUp_ = 0;
-    double upAt_[10] = {}; bool chatter_[10] = {};
+    unsigned downMask_ = 0;
     int  pBtn_ = 0, pMap_ = -1, pDrag_ = 0, pHoldAct_ = 0, pHoldCombo_ = 0;
+    uint32_t pDev_ = 0;
     std::wstring pHoldText_;
     double pDownAt_ = 0, pHoldMs_ = 220;
     bool pHoldRep_ = false, pHoldFired_ = false, pScrolled_ = false, pDragged_ = false, pPressFired_ = false;
@@ -148,7 +164,7 @@ private:
     double zoomCtrlAt_ = 0, zoomCtrlUntil_ = 0;
     void   zoomKey(bool down);
     bool   zoomReady(double now);                  // Ctrl is down (ours, long enough, or the user's)
-    int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
+    int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; uint32_t capDev_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
     double dragWinT_ = 0, dragWinX_ = 0, dragWinY_ = 0;
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;
@@ -179,10 +195,10 @@ private:
     double hMul() const;
     double deskMul() const;
 
-    bool onPress(int b, double now);
-    bool onRelease(int b, double now, double evNow);
+    bool onPress(int b, double now, uint32_t devId);
+    bool onRelease(int b, double now, uint32_t devId, double evNow);
     void onMotion(int& dx, int& dy, double now);
-    void onWheel(bool horiz, int delta, double now);
+    void onWheel(bool horiz, int delta, double now, uint32_t devId);
     void dropPressEffects();
     void fire(int a, int combo, const std::wstring& text);
     void queueScroll(ScrollAxis& ax, double dist, double cap, const Curve& c);

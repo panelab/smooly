@@ -63,6 +63,7 @@ static void signalFd(int fd) { if (fd >= 0) { uint64_t one = 1; ssize_t r = ::wr
 static void drainFd(int fd) { uint64_t v; ssize_t r = ::read(fd, &v, sizeof v); (void)r; }
 
 struct Dev {
+    uint32_t id = 0;
     std::string path;
     DevCaps caps;
     int fd = -1;
@@ -150,6 +151,7 @@ private:
     std::mutex devMx_;                          // devs_ / kbds_ structure (the input thread is the only writer)
     std::vector<std::unique_ptr<Dev>> devs_;
     std::vector<int> kbds_;                     // nodes asked for modifier state
+    uint32_t nextDevId_ = 1;                    // monotonic id per opened device (start / input thread)
     double lastReportMs_ = 0.0;                 // input thread: monotonic floor for kernel event timestamps
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
 
@@ -368,6 +370,7 @@ bool LinuxEngine::addDevice(const std::string& path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { noteDenied(path, errno); return false; }
     auto d = std::make_unique<Dev>();
+    d->id = nextDevId_++;
     d->path = path;
     if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return true; }
     d->fd = fd;
@@ -461,6 +464,7 @@ void LinuxEngine::updateProblem() {
 
 void LinuxEngine::removeDevice(Dev* d) {
     bool mouse = d->caps.mouse, grabbed = d->grabbed;
+    uint32_t devId = d->id;
     int fd = d->fd;
     const std::string path = d->path;              // d is freed below
     {
@@ -469,7 +473,7 @@ void LinuxEngine::removeDevice(Dev* d) {
         devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
     }
     if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); ::close(fd); }
-    if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }   // its release will never come
+    if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.onDeviceRemoved(devId); }   // its release will never come
     forgetAccess(path);
     if (mouse) updateProblem();
     if (mouse && ev_.devicesChanged) ev_.devicesChanged();
@@ -547,7 +551,7 @@ bool LinuxEngine::readDevice(Dev* d) {
                 if (ts < lastReportMs_) ts = lastReportMs_;
                 lastReportMs_ = ts;
                 d->rd.rep.evMs = ts;
-                if (core_.onReport(d->rd.rep, readNow)) anyWake = true;
+                if (core_.onReport(d->rd.rep, readNow, d->id)) anyWake = true;
                 d->rd.rep.clear();
             }
         }
