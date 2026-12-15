@@ -164,6 +164,7 @@ private:
     // pointer
     bool precToggle_ = false;
     double precRX_ = 0, precRY_ = 0, curveVel_ = 0, curveRX_ = 0, curveRY_ = 0, curveLastT_ = -1;
+    double curveWinT_ = -1, curveWinDx_ = 0, curveWinDy_ = 0;
     ShakeDetector shake_;
 
     const BtnMap* mapAt(int i) const { return (i >= 0 && i < (int)maps_.size()) ? &maps_[i] : nullptr; }
