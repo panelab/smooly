@@ -731,6 +731,61 @@ static void testCurvePollingRates() {
     }
 }
 
+// #29: Smooth zoom must not leak synthetic Ctrl into later plain pans or autoscroll.
+static void testSmoothZoomScope() {
+    auto runAfterZoom = [](bool cancelZoom, int followDrag) {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.modAlt = 5;                   // Alt + wheel = Smooth zoom
+        core.setSettings(c, dragMap(followDrag));
+        h.modState = 4;
+        g_t = 0; core.onReport(wheel(120), 0);
+        if (cancelZoom) {
+            framesT(core, 0, 25);
+            core.stopGlide();
+            framesT(core, 25, 1000);
+        } else {
+            framesT(core, 0, 1000);
+            double down = -1, up = -1, firstW = -1, lastW = -1;
+            for (const auto& e : h.log) {
+                if (e.kind == 'c' && e.v == 1 && down < 0) down = e.t;
+                if (e.kind == 'c' && e.v == 0) up = e.t;
+                if (e.kind == 'w') { if (firstW < 0) firstW = e.t; lastW = e.t; }
+            }
+            CHECK(down >= 0 && firstW >= down + 8.0 - 1e-9);
+            CHECK(up >= lastW + 120.0 - 1e-9);
+        }
+        h.modState = 0;
+        h.log.clear();
+        g_t = 1100; core.onReport(button(BTN_SIDE, 1), 1100);
+        g_t = 1110; core.onReport(motion(0, 20), 1110);
+        framesT(core, 1110, 1500);
+        g_t = 1510; core.onReport(button(BTN_SIDE, 0), 1510);
+        framesT(core, 1510, 1800);
+        int ctrls = 0; long w = 0;
+        for (const auto& e : h.log) { if (e.kind == 'c') ctrls++; if (e.kind == 'w') w += std::abs(e.v); }
+        CHECK(w > 0);
+        CHECK_EQ(ctrls, 0);
+    };
+    for (bool cancel : { false, true })
+        for (int da : { 1, 8 })                               // plain pan, autoscroll
+            runAfterZoom(cancel, da);
+
+    // Releasing Alt while a smooth zoom tail is waiting for Ctrl lead must cancel the tail.
+    {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.modAlt = 5; c.smoothness = 1; c.glide = 50;
+        core.setSettings(c, {});
+        h.modState = 4;                                       // Alt held
+        core.onReport(wheel(120), 0);
+        // Step past the whole glide in one big tick so axV.rem reaches 0 while Ctrl lead defers accV_.
+        core.tick(0, 500.0);
+        CHECK_EQ(h.hi, 0);
+        h.modState = 0;                                       // release Alt before Ctrl lead completes
+        frames(core, 8.0, 200.0);
+        CHECK_EQ(h.hi, 0);                                    // deferred tail discarded, not emitted unzoomed
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -745,6 +800,7 @@ int main() {
     testMigration();
     testDragInertiaPollingRates();
     testCurvePollingRates();
+    testSmoothZoomScope();
     benchHotPath();
     return finish("linux_core");
 }
