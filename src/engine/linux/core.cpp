@@ -210,7 +210,7 @@ void Core::fire(int a, int combo, const std::wstring& text) {
     case ACT_AUTOCLICK: autoClickLatch_ = !autoClickLatch_; autoClickNext_ = 0; kick_ = true; return;
     case ACT_FIND: h_.shake(kShakeHoldMs * 1.5); return;
     case ACT_PAUSE: { Cmd c; c.kind = Cmd::Pause; h_.run(std::move(c)); return; }
-    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; kick_ = true; return;   // a finger on the trackpad
+    case ACT_STOPSCROLL: stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; kick_ = true; return;   // a finger on the trackpad
     }
     Cmd c; c.kind = Cmd::Act; c.a = a; c.b = combo;
     if (actTakesText(a)) c.text = text;
@@ -373,7 +373,7 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     }
     dev.downMask |= 1u << b;
     recomputeDownMask();
-    if (b <= 2 && glideWheel_) { stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0; }   // a click stops a glide dead
+    if (b <= 2 && glideWheel_) stopGlide();                   // a click stops a glide dead
     const int mods = h_.mods();
     const int with = heldOther(b);
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
@@ -877,7 +877,7 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
         if (c.stopRev) {
             const ScrollAxis& ax = toHoriz ? axH : axV;
             if (glideWheel_ && std::fabs(ax.rem) > unit * 0.25 && ((ax.rem > 0.0) != (dir > 0))) {
-                stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
+                stopGlide();
                 stopDir_ = sd; stopAt_ = now; stopAcc_ = delta > 0 ? delta : -delta;
                 return;
             }
@@ -956,7 +956,7 @@ double Core::tick(double now, double dtMs) {
     if (glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0 || accV_ != 0.0 || accH_ != 0.0)) {
         int m = h_.mods();
         if ((m & ~glideMods_) != 0 || (glideKeep_ && (m & glideKeep_) != glideKeep_)) {
-            stopAxis(axV); stopAxis(axH); accV_ = accH_ = 0.0; glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
+            stopGlide();
         }
     }
     double emitV = stepAxis(axV, dtMs), emitH = stepAxis(axH, dtMs);
