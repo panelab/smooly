@@ -889,6 +889,33 @@ static void testFlickWakeBounded() {
     }
 }
 
+// #33: Autoscroll must park while inside the dead zone and resume when moving outside.
+static void testAutoscrollDeadZone() {
+    FakeHost h; Core core(h);
+    core.setSettings(baseCfg(), dragMap(8));
+    core.onReport(button(BTN_SIDE, 1), 0);
+    core.onReport(motion(0, 8), 1);                           // past drag zone (6), inside dead zone (10)
+    CHECK(std::isinf(core.tick(2, 8)));                       // parks
+    core.parked = true;
+    CHECK_EQ(h.writes, 0L);
+    // Moving outside the dead zone wakes and scrolls.
+    CHECK(core.onReport(motion(0, 20), 10));                  // autoY_ = 28 > 10
+    CHECK_EQ(core.tick(11, 8), 0.0);
+    frames(core, 19, 100);
+    long scrolled = h.hi;
+    CHECK(scrolled != 0L);
+    // Returning into the dead zone parks again.
+    core.onReport(motion(0, -24), 105);                       // autoY_ = 4 <= 10
+    CHECK(std::isinf(core.tick(106, 8)));
+    core.parked = true;
+    // Moving outside again resumes without a new press.
+    CHECK(core.onReport(motion(0, 20), 120));                 // autoY_ = 24 > 10
+    CHECK_EQ(core.tick(121, 8), 0.0);
+    frames(core, 129, 200);
+    CHECK(h.hi != scrolled);
+    core.onReport(button(BTN_SIDE, 0), 210);
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -907,6 +934,7 @@ int main() {
     testDragInertiaExclusion();
     testDeviceRemoval();
     testFlickWakeBounded();
+    testAutoscrollDeadZone();
     benchHotPath();
     return finish("linux_core");
 }

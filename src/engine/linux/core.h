@@ -185,6 +185,7 @@ private:
 
     const BtnMap* mapAt(int i) const { return (i >= 0 && i < (int)maps_.size()) ? &maps_[i] : nullptr; }
     bool activePan() const;
+    bool autoMoving() const;
     int  pickMap(int btn, int mods, int with) const;
     int  heldOther(int btn) const;
     int  holdMs(const BtnMap* m) const;
