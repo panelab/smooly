@@ -786,6 +786,32 @@ static void testSmoothZoomScope() {
     }
 }
 
+// #30: Released drag inertia must stop on app change and scrolling exclusions, on both axes.
+static void testDragInertiaExclusion() {
+    auto fling = [](int action, bool horiz) {
+        FakeHost h; Core core(h);
+        core.setSettings(baseCfg(), dragMap(1));
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 1; i <= 40; i++) {
+            core.onReport(horiz ? motion(8, 0) : motion(0, 8), (double)i);
+            if (i % 8 == 0) core.tick((double)i, 8);
+        }
+        core.onReport(button(BTN_SIDE, 0), 40.1);
+        long before = horiz ? h.hiH : h.hi;
+        if (action == 1) core.setExcl(3);                     // Ignore everything
+        else if (action == 2) core.setExcl(1);                // Ignore scrolling
+        else if (action == 3) core.stopGlide();               // App change
+        frames(core, 41.0, 3000.0);
+        return std::abs((horiz ? h.hiH : h.hi) - before);
+    };
+    for (bool horiz : { false, true }) {
+        CHECK(fling(0, horiz) > 2000L);                       // control: coasts in original app
+        CHECK_EQ(fling(1, horiz), 0L);                        // Ignore everything
+        CHECK_EQ(fling(2, horiz), 0L);                        // Ignore scrolling
+        CHECK_EQ(fling(3, horiz), 0L);                        // App change
+    }
+}
+
 int main() {
     testWheelEmission();
     testGlideLeave();
@@ -801,6 +827,7 @@ int main() {
     testDragInertiaPollingRates();
     testCurvePollingRates();
     testSmoothZoomScope();
+    testDragInertiaExclusion();
     benchHotPath();
     return finish("linux_core");
 }

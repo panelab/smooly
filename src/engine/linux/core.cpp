@@ -48,9 +48,13 @@ void Core::setExcl(int flags) {
     excl_ = flags;
     stopGlide();   // momentum never carries into another app
 }
+bool Core::activePan() const {
+    return pBtn_ && pDragged_ && (pDrag_ == 1 || pDrag_ == 2 || (pDrag_ == 18 && lock_.mode == DragLock::Scroll));
+}
 void Core::stopGlide() {
-    if (!glideWheel_) return;
+    if (!glideWheel_ && (activePan() || autoOn_)) return;
     stopAxis(axV); stopAxis(axH);
+    accV_ = accH_ = 0.0;
     glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
 }
 
