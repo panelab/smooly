@@ -351,7 +351,6 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     pHoldMs_ = holdMs(m); pHoldRep_ = m->rep != 0 || actRepeats(m->act[T_HOLD]);
     pPrecision_ = false; holdRepNext_ = 0;
     h_.seen();
-    kick_ = true;
     // Fire a click as early as possible: when nothing else this
     // button could become (no double/triple, hold, release, drag or scroll), act on the press.
     bool pressFire = m->act[T_CLICK] != 0 && !m->act[T_DBL] && !m->act[T_TRI] && !m->act[T_HOLD]
@@ -360,7 +359,7 @@ bool Core::onPress(int b, double now, uint32_t devId) {
         pPressFired_ = true;
         int a = m->act[T_CLICK];
         if (actIsModifier(a)) { heldKey_ = modKey(a); Cmd c; c.kind = Cmd::KeyDown; c.a = heldKey_; h_.run(std::move(c)); }
-        else if (a == ACT_AUTOCLICK) { autoClickHeld_ = true; autoClickNext_ = 0; }
+        else if (a == ACT_AUTOCLICK) { autoClickHeld_ = true; autoClickNext_ = 0; kick_ = true; }
         else fire(a, m->key[T_CLICK], m->txt[T_CLICK]);
         return true;
     }
@@ -372,6 +371,7 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     shapePts_.clear();
     if (pDrag_ == 6 || pDrag_ == 7 || pDrag_ == 13 || pDrag_ == 14) pHoldAct_ = 0;   // these own the button: no Hold
     if (pDrag_ == 6) { pPrecision_ = true; precRX_ = precRY_ = 0; }
+    if (pHoldAct_) kick_ = true;
     return true;
 }
 
@@ -388,7 +388,6 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     if (dev.swallowUp & (1u << b)) { dev.swallowUp &= ~(1u << b); return true; }
     if (pBtn_ != b || pDev_ != devId) return false;
     pBtn_ = 0; pDev_ = 0;
-    kick_ = true;
     const int da = pDrag_;
     if (pPressFired_) {                                       // already acted on the press
         pPressFired_ = false;
@@ -398,7 +397,9 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     }
     if (heldBtn_) { Cmd c; c.kind = Cmd::BtnUp; c.a = heldBtn_; h_.run(std::move(c)); heldBtn_ = 0; }
     if (heldKey_) { Cmd c; c.kind = Cmd::KeyUp; c.a = heldKey_; h_.run(std::move(c)); heldKey_ = 0; }
+    const bool wasAuto = autoOn_;
     autoClickHeld_ = false; autoOn_ = false; holdRepNext_ = 0;
+    if (wasAuto && (accV_ != 0.0 || accH_ != 0.0)) kick_ = true;
     if (da == 6) { pPrecision_ = false; return true; }        // dedicated Precision button: no click
     if (da == 7 && gestFired_) return true;                   // a flick already fired mid-drag
     const BtnMap* m = mapAt(pMap_);
@@ -415,8 +416,9 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     }
     // Coast only if the hand was still moving at release.
     if (pDragged_ && (da == 1 || da == 2 || (da == 18 && lock_.mode == DragLock::Scroll)) && evNow - dragLastT_ < 40.0) {
-        planInertia(axV, dragVY_, kInertiaCap, kInertiaMinVel);
-        planInertia(axH, dragVX_, kInertiaCap, kInertiaMinVel);
+        bool cV = planInertia(axV, dragVY_, kInertiaCap, kInertiaMinVel);
+        bool cH = planInertia(axH, dragVX_, kInertiaCap, kInertiaMinVel);
+        if (cV || cH) kick_ = true;
     }
     static const int slot[4] = { T_CLICK, T_DBL, T_TRI, T_REL };
     int act[4] = { 0, 0, 0, 0 };
@@ -447,6 +449,7 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
         pendAct_ = a; pendCombo_ = k;
         if (actTakesText(a)) pendText_ = t; else pendText_.clear();
         pendDeadline_ = now + dblMs(m);
+        kick_ = true;
     }
     return true;
 }
@@ -485,7 +488,6 @@ void Core::onMotion(int& dx, int& dy, double now) {
         if (dragTotal_ < zone && !pDragged_) return;          // not a drag yet: the pointer moves
         bool first = !pDragged_;
         pDragged_ = true;
-        kick_ = true;
         int mode = da;
         if (da == 18) {                                       // Scroll & Navigate: lock the direction first
             const bool decided = lock_.feed(dx, dy);
@@ -557,6 +559,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             autoY_ = std::max(-400, std::min(400, autoY_ + inv * dy));
             autoOn_ = true;
             glideWheel_ = false; glideZoom_ = false; glideWhole_ = false; glideKeep_ = 0;
+            kick_ = true;
             break;
         }
         case 9: case 10: case 17: {                           // Zoom / Volume: travel in steps, up (or right) = more
@@ -567,7 +570,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             while (dragAccY_ >= unit)  { dragAccY_ -= unit; n++; }
             while (dragAccY_ <= -unit) { dragAccY_ += unit; n--; }
             if (n && da != 10) { zoomQ_ += n * 120; kick_ = true; }
-            else if (n) volQ_ += n;
+            else if (n) { volQ_ += n; kick_ = true; }
             break;
         }
         case 11: case 12: return;   // Move / Resize window: the compositor's job on Linux (Super + drag); the pointer moves
@@ -650,7 +653,6 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     if (const BtnMap* m = mapAt(smi)) sa = m->scroll;
     if (!horiz && sa != 0) {
         pScrolled_ = true;
-        kick_ = true;
         if (c.reverseCS) delta = -delta;
         const Curve cv = curveFor(c.smoothness, c.glide / 100.0);
         if (sa == 1) {                                        // horizontal: wheel up scrolls left
@@ -667,15 +669,17 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
         } else {                                              // step actions: one per full notch
             wheelAcc_ += delta;
             int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
-            switch (sa) {
-            case 4: volQ_ += n; break;                        // up = louder
-            case 5: tabQ_ -= n; break;                        // up = previous tab
-            case 6: deskQ_ -= n; break;                       // up = desktop to the left
-            case 7: brightQ_ += n; break;                     // up = brighter
-            case 8: if (n) { appSwQ_ -= n; } break;           // down = next app (Alt+Tab held until release)
-            case 9: undoQ_ += n; break;                       // up = undo, down = redo
-            case 10: if (n) { custMap_ = smi; custQ_ -= n; } break;
-            case 11: break;                                   // Rotate (touch): no touch injection on Linux
+            if (n) {
+                switch (sa) {
+                case 4: volQ_ += n; kick_ = true; break;      // up = louder
+                case 5: tabQ_ -= n; kick_ = true; break;      // up = previous tab
+                case 6: deskQ_ -= n; kick_ = true; break;     // up = desktop to the left
+                case 7: brightQ_ += n; kick_ = true; break;   // up = brighter
+                case 8: appSwQ_ -= n; kick_ = true; break;    // down = next app (Alt+Tab held until release)
+                case 9: undoQ_ += n; kick_ = true; break;     // up = undo, down = redo
+                case 10: custMap_ = smi; custQ_ -= n; kick_ = true; break;
+                case 11: break;                               // Rotate (touch): no touch injection on Linux
+                }
             }
         }
         return;
@@ -715,11 +719,10 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     if (modAct == 0 && (ctrl || alt)) { wheelOut(horiz, delta); return; }
 
     if (modAct == 4 && !horiz) {                              // Page by page
-        kick_ = true;
         wheelAcc_ += delta;
         int n = wheelAcc_ / 120; wheelAcc_ -= n * 120;
         if (c.reverse) n = -n;
-        pageQ_ -= n;                                          // wheel down (negative) = Page Down
+        if (n) { pageQ_ -= n; kick_ = true; }                 // wheel down (negative) = Page Down
         return;
     }
 
