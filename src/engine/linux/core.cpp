@@ -37,7 +37,7 @@ void Core::setSettings(Config cfg, std::vector<BtnMap> maps) {
     std::swap(s_, cfg);
     std::swap(maps_, maps);
     ++settingsGen_;
-    lastClickBtn_ = 0; clickLevel_ = 0; lastClickGen_ = 0;
+    lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0; lastClickGen_ = 0;
     if (wasCurve && !s_.curve) {
         curveVel_ = curveRX_ = curveRY_ = 0.0;
         curveWinDx_ = curveWinDy_ = 0.0;
@@ -190,6 +190,15 @@ void Core::recordShapePt(bool forceEndpoint) {
     shapePts_.push_back(cur);
 }
 
+void Core::flushPendingClick() {
+    if (!pendAct_) return;
+    const int a = pendAct_, c = pendCombo_;
+    std::wstring t = std::move(pendText_);
+    pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;
+    lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
+    fire(a, c, t);
+}
+
 // ---- actions ------------------------------------------------------------------------
 void Core::fire(int a, int combo, const std::wstring& text) {
     if (a <= 0 || a == 6) return;                       // Default (nothing to give back) / None
@@ -250,7 +259,8 @@ void Core::reset() {
     if (appSwAlt_) { Cmd c; c.kind = Cmd::KeyUp; c.a = KEY_LEFTALT; h_.run(std::move(c)); appSwAlt_ = false; }
     appSwEnd_ = false;
     autoClickLatch_ = false; precToggle_ = false;
-    pendAct_ = 0; pendText_.clear();
+    pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;
+    lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
     volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
     stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
     accV_ = accH_ = 0;
@@ -367,6 +377,9 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     const BtnMap* m = mapAt(mi);
     bool needs = m && (m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD] || m->act[T_REL] || m->drag || m->scroll);
     if (!needs) return false;
+    // A pending single click on a different binding can no longer become a multi-click: resolve it in order.
+    if (pendAct_ && (b != lastClickBtn_ || m->mods != lastClickMods_ || m->with != lastClickWith_))
+        flushPendingClick();
     // A press already in progress is taken over: its effects end now and its release
     // is swallowed, since its down never reached the app either.
     if (pBtn_) { if (pBtn_ != b || pDev_ != devId) devState(pDev_).swallowUp |= 1u << pBtn_; dropPressEffects(); }
@@ -466,22 +479,30 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     // highest level this button has mapped. At the cap act now; below it, wait it out.
     // A press from an older settings generation cannot start or join a new profile's cycle.
     if (gen != settingsGen_) {
+        if (pendAct_) flushPendingClick();
         static const std::wstring kNone;
         fire(act[0], m ? m->key[T_CLICK] : 0, m ? m->txt[T_CLICK] : kNone);
         return true;
     }
-    int maxLevel = act[2] ? 3 : act[1] ? 2 : 1;
-    if (b == lastClickBtn_ && lastClickGen_ == gen && now - lastClickAt_ <= dblMs(m)) { if (clickLevel_ < maxLevel) clickLevel_++; }
-    else clickLevel_ = 1;
-    lastClickBtn_ = b; lastClickGen_ = gen; lastClickAt_ = now;
+    const int curMods = m ? m->mods : 0;
+    const int curWith = m ? m->with : 0;
+    const int maxLevel = act[2] ? 3 : act[1] ? 2 : 1;
+    const bool sameSeq = (b == lastClickBtn_ && curMods == lastClickMods_ && curWith == lastClickWith_ && lastClickGen_ == gen && now - lastClickAt_ <= dblMs(m));
+    if (sameSeq) {
+        if (clickLevel_ < maxLevel) clickLevel_++;
+    } else {
+        if (pendAct_) flushPendingClick();
+        clickLevel_ = 1;
+    }
+    lastClickBtn_ = b; lastClickMods_ = curMods; lastClickWith_ = curWith; lastClickGen_ = gen; lastClickAt_ = now;
     int lvl = std::min(std::max(clickLevel_, 1), 3);
     int a = act[lvl - 1];
     int k = m ? m->key[slot[lvl - 1]] : 0;
     static const std::wstring kNone;
     const std::wstring& t = m ? m->txt[slot[lvl - 1]] : kNone;
     if (lvl >= maxLevel) {
-        lastClickBtn_ = 0; clickLevel_ = 0;
-        pendAct_ = 0;                                         // drop the lower level
+        lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
+        pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;   // drop the lower level
         fire(a, k, t);
     } else {
         pendAct_ = a; pendCombo_ = k;
@@ -843,9 +864,7 @@ double Core::tick(double now, double dtMs) {
         else if (now >= holdRepNext_) { fire(pHoldAct_, pHoldCombo_, pHoldText_); holdRepNext_ = now + kHoldRepeatMs; }
     }
     if (pendAct_ && now >= pendDeadline_) {                   // deferred click whose window has closed
-        int a = pendAct_; pendAct_ = 0;
-        fire(a, pendCombo_, pendText_);
-        pendText_.clear();
+        flushPendingClick();
     }
     // Step queues: a few per frame, so a fast spin can't fire a burst of desktop switches.
     if (volQ_) { int n = std::min(iabs(volQ_), 10); for (int i = 0; i < n; i++) runAct(volQ_ > 0 ? 14 : 15); volQ_ = 0; }
