@@ -36,7 +36,6 @@ export function useSmoolySeo(o: { title: string; description: string; path: stri
     releaseNotes: REPO + '/releases',
     codeRepository: REPO,
     image,
-    screenshot: chapters.filter((c) => c.shot).map((c) => ({ '@type': 'ImageObject', url: siteUrl + c.shot!.src, caption: c.shot!.alt })),
     featureList: chapters.flatMap((c) => c.points.map((p) => p.t)),
     publisher: { '@id': siteUrl + '/#org' },
     offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
@@ -54,7 +53,6 @@ export function useSmoolySeo(o: { title: string; description: string; path: stri
   ] })
   useHead({
     link: [{ rel: 'canonical', href: url }],
-    noscript: [{ innerHTML: '<style>.reveal{opacity:1!important;translate:none!important;filter:none!important}</style>' }],
     script: [{ type: 'application/ld+json', innerHTML: JSON.stringify({ '@context': 'https://schema.org', '@graph': graph }) }],
   })
 }

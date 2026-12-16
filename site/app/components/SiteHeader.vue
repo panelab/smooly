@@ -1,60 +1,48 @@
 <script setup lang="ts">
-// Sticky header: transparent over the hero, a hairline and blurred black once the page
-// scrolls. A sentinel + IntersectionObserver flips it, so no scroll listener runs.
+import { REPO } from '#shared/content'
+// The bar is clear over the hero and gains a backdrop once the page moves. A sentinel at
+// the top drives it, so nothing runs per scroll event.
 const scrolled = ref(false)
-let io: IntersectionObserver | null = null
 onMounted(() => {
-  const s = document.getElementById('top-sentinel')
-  if (!s) return
-  io = new IntersectionObserver(([e]) => { scrolled.value = !e?.isIntersecting })
-  io.observe(s)
+  const el = document.getElementById('top-sentinel')
+  if (!el) return
+  const io = new IntersectionObserver(([e]) => { scrolled.value = !e?.isIntersecting })
+  io.observe(el)
+  onBeforeUnmount(() => io.disconnect())
 })
-onBeforeUnmount(() => io?.disconnect())
+const route = useRoute()
+const home = computed(() => route.path === '/')
 </script>
 
 <template>
-  <header class="header material" :class="{ scrolled }">
-    <div class="wrap row">
-      <NuxtLink to="/" class="brand" aria-label="smooly home">
-        <img src="/favicon.svg" alt="" width="24" height="24">
-        <span>smooly</span>
-      </NuxtLink>
-      <nav aria-label="Sections" class="nav">
-        <NuxtLink to="/#scrolling">Features</NuxtLink>
-        <NuxtLink to="/mac">Mac</NuxtLink>
-        <NuxtLink to="/windows">Windows</NuxtLink>
-        <NuxtLink to="/linux">Linux</NuxtLink>
-        <NuxtLink to="/#faq">FAQ</NuxtLink>
+  <header class="bar" :class="{ scrolled }">
+    <div class="inner">
+      <NuxtLink to="/" class="brand" aria-label="smooly home"><LogoMark class="mark" /><span>smooly</span></NuxtLink>
+      <nav class="nav" aria-label="Main">
+        <NuxtLink :to="home ? '#scrolling' : '/#scrolling'" class="hide-sm">Features</NuxtLink>
+        <NuxtLink :to="home ? '#platforms' : '/#platforms'" class="hide-sm">Platforms</NuxtLink>
+        <NuxtLink :to="home ? '#faq' : '/#faq'" class="hide-sm">FAQ</NuxtLink>
+        <a :href="REPO" class="gh" aria-label="smooly on GitHub">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.67.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0Z" /></svg>
+        </a>
+        <ThemeToggle />
+        <NuxtLink :to="home ? '#install' : '/#install'" class="btn btn-primary get">Download</NuxtLink>
       </nav>
-      <a class="btn btn-quiet gh" href="https://github.com/panelab/smooly" rel="noopener" aria-label="smooly on GitHub">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
-        <span>GitHub</span>
-      </a>
-      <NuxtLink class="btn btn-primary dl" to="/#install">Download</NuxtLink>
     </div>
   </header>
 </template>
 
 <style scoped>
-.header {
-  position: sticky; inset-block-start: 0; z-index: 50; height: var(--header-h);
-  /* A translucent material the page scrolls under, like Apple's global nav. Once
-     content is beneath it, a soft edge fades in instead of a hard divider. */
-  background: oklch(0.1 0 0 / 0.8);
-  backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%);
-}
-.header::after { content: ""; position: absolute; inset-inline: 0; inset-block-start: 100%; height: 16px; pointer-events: none;
-  background: linear-gradient(oklch(0 0 0 / 0.5), transparent); opacity: 0; transition: opacity 250ms ease-out; }
-.header.scrolled::after { opacity: 1; }
-.row { height: 100%; display: flex; align-items: center; gap: 12px; }
-.nav { margin-inline-end: 12px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.02em; font-size: 1.1875rem; }
-.brand img { border-radius: 6px; }
-.nav { display: flex; gap: 4px; margin-inline-start: auto; }
-.nav a { padding: 8px 12px; border-radius: 999px; color: var(--text-2); font-size: 0.875rem; letter-spacing: -0.01em; transition: color 150ms ease-out, background-color 150ms ease-out; }
-.gh, .dl { min-height: 36px; padding-inline: 14px; font-size: 14px; }
-.nav a.router-link-exact-active { color: var(--text); }
-@media (hover: hover) { .nav a:hover { color: var(--text); background: var(--bg-2); } }
-@media (max-width: 820px) { .nav { display: none; } .gh { margin-inline-start: auto; } }
-@media (max-width: 420px) { .gh span { display: none; } }
+.bar { position: sticky; top: 0; z-index: 50; height: var(--header-h); transition: background-color 200ms ease, box-shadow 200ms ease; }
+.bar.scrolled { background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(12px) saturate(1.4); -webkit-backdrop-filter: blur(12px) saturate(1.4); box-shadow: 0 1px 0 var(--line); }
+.inner { width: min(100% - 2 * var(--pad), 960px); height: 100%; margin-inline: auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 16px; letter-spacing: -0.02em; }
+.mark { width: 24px; height: 24px; color: var(--text); }
+.nav { display: flex; align-items: center; gap: 4px; font-size: 14px; color: var(--text-3); }
+.nav > a:not(.btn) { padding: 6px 10px; border-radius: 8px; transition: color 150ms ease, background-color 150ms ease; }
+.gh { display: grid; place-items: center; width: 32px; height: 32px; padding: 0 !important; }
+.gh svg { width: 17px; height: 17px; }
+.get { height: 32px; padding-inline: 13px; font-size: 14px; margin-inline-start: 6px; }
+@media (hover: hover) { .nav > a:not(.btn):hover { color: var(--text); background: var(--bg-2); } }
+@media (max-width: 560px) { .hide-sm { display: none; } }
 </style>

@@ -1,69 +1,40 @@
 <script setup lang="ts">
-import { stats } from '#shared/content'
-const os = useOs()
+import { REPO } from '#shared/content'
+const { public: { version } } = useRuntimeConfig()
 </script>
 
 <template>
   <section class="hero" aria-labelledby="hero-title">
-    <div class="glow" aria-hidden="true" />
-    <div class="wrap stage inner">
-      <p class="eyebrow" style="--i: 0">smooly {{ $config.public.version }}</p>
-      <h1 id="hero-title" style="--i: 1">Any mouse.<br><em class="accent">Trackpad smooth.</em></h1>
-      <p class="sub" style="--i: 2">
-        smooly is a small native app that gives any mouse momentum scrolling, a dozen jobs for every button and
-        trackpad-style swipes between Spaces and desktops. For macOS, Windows and Linux.
+    <div class="col center">
+      <LogoMark class="icon enter" />
+      <h1 id="hero-title" class="title enter" style="--i: 1">Any mouse,<br>trackpad smooth.</h1>
+      <p class="p sub enter" style="--i: 2">
+        smooly turns the notches of any mouse wheel into a glide, gives every button a dozen jobs,
+        and lets a click and drag swipe between Spaces like three fingers would.
+        One small native app for macOS, Windows and Linux.
       </p>
-      <div class="ctas" style="--i: 3">
-        <a class="btn btn-primary" :href="`/download/${os ?? 'macos'}`">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          <span>{{ os ? `Download for ${osName[os]}` : 'Download for macOS' }}</span>
+      <div class="ctas enter" style="--i: 3">
+        <DownloadButton />
+        <a class="btn btn-ghost" :href="REPO">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.2l1.9 4.1 4.5.5-3.3 3 .9 4.4L8 11l-4 2.2.9-4.4-3.3-3 4.5-.5Z" /></svg>
+          Star on GitHub
         </a>
-        <NuxtLink class="more" to="#tour">See how it works</NuxtLink>
       </div>
-      <p class="meta" style="--i: 4">
-        Free and open source for
-        <NuxtLink class="link" to="/mac">Mac</NuxtLink>,
-        <NuxtLink class="link" to="/windows">Windows</NuxtLink> and
-        <NuxtLink class="link" to="/linux">Linux</NuxtLink>. No account, no telemetry.
-      </p>
+      <p class="meta small enter" style="--i: 4">Free and open source<span aria-hidden="true">·</span>No account<span aria-hidden="true">·</span><span v-if="version" class="tnum">v{{ version }}</span><template v-else>MIT</template></p>
     </div>
-
-    <div class="wrap shot-wrap">
-      <figure class="window tilt hero-shot">
-        <img src="/shots/buttons.webp" width="1160" height="1280" alt="The smooly settings window, Buttons page: the middle button set to Click and Drag with flick gestures for Task View, Show desktop and switching desktops" fetchpriority="high" decoding="async">
-      </figure>
-      <div class="fade" aria-hidden="true" />
-    </div>
-
-    <div class="wrap">
-      <dl class="stats">
-        <div v-for="(s, n) in stats" :key="s.d" v-reveal="n * 80" class="stat">
-          <dt class="sr-only">{{ s.d }}</dt>
-          <dd><span class="num tnum">{{ s.n }}<small>{{ s.u }}</small></span><span class="d">{{ s.d }}</span></dd>
-        </div>
-      </dl>
+    <div class="wide demo enter" style="--i: 5">
+      <ScrollDemo />
     </div>
   </section>
 </template>
 
 <style scoped>
-.hero { position: relative; isolation: isolate; padding-block-start: clamp(64px, 10vw, 128px); overflow: clip; }
-.glow { position: absolute; z-index: -1; inset-inline: 0; inset-block-start: 30%; height: 70%;
-  background: radial-gradient(50% 45% at 50% 50%, oklch(1 0 0 / 0.1), transparent 70%); }
-.inner { text-align: center; display: flex; flex-direction: column; align-items: center; }
-.eyebrow { margin: 0; font-size: clamp(1.0625rem, 1.6vw, 1.5rem); font-weight: 600; letter-spacing: -0.02em; color: var(--text-2); }
-h1 { margin-block-start: 12px; font-size: clamp(3.5rem, 10vw, 8rem); line-height: 1.0; letter-spacing: -0.045em; font-weight: 700; }
-.sub { margin: 28px 0 0; max-width: 40ch; color: var(--text-2); font-size: clamp(1.1875rem, 1.9vw, 1.5rem); line-height: 1.4; letter-spacing: -0.015em; font-weight: 450; }
-.ctas { margin-block-start: 36px; display: flex; flex-wrap: wrap; gap: 28px; align-items: center; justify-content: center; }
-.meta { margin: 24px 0 0; color: var(--text-3); font-size: 0.875rem; }
-.shot-wrap { position: relative; margin-block-start: clamp(56px, 8vw, 104px); max-width: 860px; }
-.hero-shot { margin: 0; max-height: 640px; }
-.fade { position: absolute; inset-inline: 0; inset-block-end: -1px; height: 40%; background: linear-gradient(transparent, var(--bg) 92%); pointer-events: none; }
-.stats { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; margin: -24px 0 0; padding-block: 8px 0; }
-.stat { padding: 0; text-align: center; }
-dd { margin: 0; display: flex; flex-direction: column; gap: 8px; align-items: center; }
-.num { font-family: var(--display); font-size: clamp(2.5rem, 5vw, 4rem); line-height: 1; letter-spacing: -0.04em; font-weight: 700; }
-.num small { font-size: 0.45em; color: var(--text-3); margin-inline-start: 4px; letter-spacing: -0.01em; font-weight: 600; }
-.d { color: var(--text-3); font-size: 0.9375rem; font-weight: 500; }
-@media (max-width: 760px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 40px; } }
+.hero { padding-block-start: clamp(64px, 12vw, 128px); }
+.center { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.icon { width: 56px; height: 56px; color: var(--text); border-radius: 14px; box-shadow: 0 8px 24px -8px #00000040; }
+.title { margin-block-start: 28px; font-size: clamp(34px, 7vw, 44px); line-height: 1.08; letter-spacing: -0.038em; font-weight: 580; text-wrap: balance; }
+.sub { margin-block-start: 18px; max-width: 520px; }
+.ctas { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-block-start: 28px; }
+.meta { margin-block-start: 16px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.demo { margin-block-start: 64px; }
 </style>

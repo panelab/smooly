@@ -19,7 +19,7 @@ export const stats = [
 export type Point = { t: string; d: string }
 export type Chapter = {
   id: string; n: string; kicker: string; title: string; em: string; lede: string
-  points: Point[]; shot?: { src: string; alt: string }
+  points: Point[]
 }
 
 export const chapters: Chapter[] = [
@@ -37,7 +37,6 @@ export const chapters: Chapter[] = [
       { t: 'Direction and tilt', d: 'Reverse vertical and horizontal separately. Tilt and thumb wheels scroll sideways smoothly, or act as buttons.' },
       { t: 'Apps that misread the wheel', d: 'Old Java, VB6 and some Win32 controls are detected and scrolled in whole notches, still with momentum.' },
     ],
-    shot: { src: '/shots/scrolling.webp', alt: 'smooly Scrolling settings: smooth scrolling on, smoothness High, glide, speed, precision and acceleration sliders' },
   },
   {
     id: 'buttons', n: '02', kicker: 'Buttons and gestures',
@@ -53,7 +52,6 @@ export const chapters: Chapter[] = [
       { t: 'Logitech without Logitech software', d: 'Thumb (gesture) button, wheel-mode button and SmartShift over HID++ on Windows, and smooly steps aside when Options+ or G HUB is running.' },
       { t: 'Debounce worn switches', d: 'A filter for old mice that double-click on their own.' },
     ],
-    shot: { src: '/shots/buttons.webp', alt: 'smooly Buttons settings: the middle button mapped to Click and Drag flick gestures for Task View, Show desktop and switching desktops' },
   },
   {
     id: 'pointer', n: '03', kicker: 'Pointer and cursors',
@@ -66,7 +64,6 @@ export const chapters: Chapter[] = [
       { t: '14 vector cursor themes', d: 'Onyx, Pearl, Graphite, Ocean, Rose, Mint, Sunset, Violet, Neon, Contrast, HugeIcons and Phosphor, sharp from 32 to 256 px.' },
       { t: 'Pointer size', d: 'From 50 to 400 percent, and any Windows .cur or .ani cursor pack you add.' },
     ],
-    shot: { src: '/shots/pointer.webp', alt: 'smooly Pointer settings: pointer speed, linear movement, custom acceleration curve, shake to find the pointer and cursor theme' },
   },
   {
     id: 'profiles', n: '04', kicker: 'Per-app profiles',
@@ -79,7 +76,6 @@ export const chapters: Chapter[] = [
       { t: 'Only in listed apps', d: 'Turn smooly off everywhere except the apps you choose.' },
       { t: 'Conflict warnings', d: 'Blender, CAD tools and games get a one-time suggestion to add a rule, and smooly warns when another tool is also smoothing the wheel.' },
     ],
-    shot: { src: '/shots/apps.webp', alt: 'smooly Apps settings: rules for running apps, wildcard rules and per-mouse profiles' },
   },
 ]
 
@@ -198,14 +194,15 @@ export const platforms: Record<OS, {
 }
 
 export const faq = [
-  { q: 'What is smooly?', a: summary },
-  { q: 'Is smooly free?', a: 'Yes. smooly is free and open source under the MIT License, with no account, trial, ads or telemetry.' },
-  { q: 'Which mice does it work with?', a: 'Any mouse with a wheel, from a basic office mouse to Logitech MX, Razer and other gaming mice. Free-spinning and high-resolution wheels scroll the right distance.' },
-  { q: 'Is smooly an alternative to Mac Mouse Fix, Mos, SmoothScroll or Logitech Options+?', a: 'It covers the same ground: smooth scrolling like Mos and SmoothScroll, button remapping and trackpad-style gestures like Mac Mouse Fix, and Logitech thumb buttons like Options+. smooly is free and open source and runs on macOS, Windows and Linux with the same settings.' },
-  { q: 'Will it change how my trackpad scrolls?', a: 'No. Trackpad scrolling is left as your system does it. Only the keyboard modifiers you choose apply to the trackpad.' },
-  { q: 'Can I turn it off for one app or game?', a: 'Yes. Rules match an app, window or mouse and can turn off scrolling, buttons or both, or switch to another profile. The menu bar or tray has quick switches too.' },
-  { q: 'Does it slow my computer down?', a: 'No. smooly is a small native C++ engine. When the mouse is still it does no work and draws no frames, and the settings window frees its memory a minute after you close it.' },
-  { q: 'How do updates work?', a: 'smooly checks once a day and asks before installing. Every update is verified against an Ed25519 signature. Installed with Homebrew, Scoop, the AUR or Nix, it leaves updates to that package manager.' },
+  { g: 'About', q: 'What is smooly?', a: summary },
+  { g: 'About', q: 'Is smooly free?', a: 'Yes. smooly is free and open source under the MIT License, with no account, trial, ads or telemetry.' },
+  { g: 'About', q: 'Which mice does it work with?', a: 'Any mouse with a wheel, from a basic office mouse to Logitech MX, Razer and other gaming mice. Free-spinning and high-resolution wheels scroll the right distance.' },
+  { g: 'About', q: 'Is smooly an alternative to Mac Mouse Fix, Mos, SmoothScroll or Logitech Options+?', a: 'It covers the same ground: smooth scrolling like Mos and SmoothScroll, button remapping and trackpad-style gestures like Mac Mouse Fix, and Logitech thumb buttons like Options+. smooly is free and open source and runs on macOS, Windows and Linux with the same settings.' },
+  { g: 'Using it', q: 'Will it change how my trackpad scrolls?', a: 'No. Trackpad scrolling is left as your system does it. Only the keyboard modifiers you choose apply to the trackpad.' },
+  { g: 'Using it', q: 'Can I turn it off for one app or game?', a: 'Yes. Rules match an app, window or mouse and can turn off scrolling, buttons or both, or switch to another profile. The menu bar or tray has quick switches too.' },
+  { g: 'Using it', q: 'Does it slow my computer down?', a: 'No. smooly is a small native C++ engine. When the mouse is still it does no work and draws no frames, and the settings window frees its memory a minute after you close it.' },
+  { g: 'Updates and privacy', q: 'Does smooly collect any data?', a: 'No. There is no account, no ads and no telemetry. The only request smooly makes on its own is the daily update check, and Check automatically on the General page turns that off.' },
+  { g: 'Updates and privacy', q: 'How do updates work?', a: 'smooly checks once a day and asks before installing. Every update is verified against an Ed25519 signature. Installed with Homebrew, Scoop, the AUR or Nix, it leaves updates to that package manager.' },
 ] as const
 
 export const install = [
@@ -213,3 +210,25 @@ export const install = [
   { os: 'windows' as OS, label: 'Windows' },
   { os: 'linux' as OS, label: 'Linux' },
 ]
+
+export const faqGroups = ['About', 'Using it', 'Updates and privacy'] as const
+
+// The ways a button can fire, and a sample of what it can do: shown as chips.
+export const triggers = ['click', 'double click', 'triple click', 'hold', 'repeat while held', 'release after hold', 'click + scroll', 'click + drag', 'flick', 'draw L V Z N', 'modifier + button', 'chord'] as const
+export const actions = ['Mission Control', 'Launchpad', 'switch Space', 'Task View', 'show desktop', 'back', 'forward', 'new tab', 'close tab', 'zoom', 'volume', 'brightness', 'play / pause', 'mute mic', 'next audio output', 'snap window', 'snip', 'lock', 'open URL', 'run command', 'type text', 'macro'] as const
+export const macro = 'ctrl+c, wait 100ms, alt+tab, "typed text", click'
+export const rules = ['Figma', 'com.apple.Safari', 'C:\\Games\\*', 'class:SunAwtFrame', 'title:*Figma*'] as const
+
+// A flick of the held button in eight directions: an example map for the demo (every
+// direction is yours to assign).
+export const flicks = [
+  { dir: 'up', a: 'Mission Control' },
+  { dir: 'up-right', a: 'Next tab' },
+  { dir: 'right', a: 'Next Space' },
+  { dir: 'down-right', a: 'Show desktop' },
+  { dir: 'down', a: 'Minimize window' },
+  { dir: 'down-left', a: 'Close tab' },
+  { dir: 'left', a: 'Previous Space' },
+  { dir: 'up-left', a: 'Previous tab' },
+] as const
+
