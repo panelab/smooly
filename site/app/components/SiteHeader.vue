@@ -1,21 +1,11 @@
 <script setup lang="ts">
 import { REPO } from '#shared/content'
-// The bar is clear over the hero and gains a backdrop once the page moves. A sentinel at
-// the top drives it, so nothing runs per scroll event.
-const scrolled = ref(false)
-onMounted(() => {
-  const el = document.getElementById('top-sentinel')
-  if (!el) return
-  const io = new IntersectionObserver(([e]) => { scrolled.value = !e?.isIntersecting })
-  io.observe(el)
-  onBeforeUnmount(() => io.disconnect())
-})
 const route = useRoute()
 const home = computed(() => route.path === '/')
 </script>
 
 <template>
-  <header class="bar" :class="{ scrolled }">
+  <header class="bar">
     <div class="inner">
       <NuxtLink to="/" class="brand" aria-label="smooly home"><LogoMark class="mark" /><span>smooly</span></NuxtLink>
       <nav class="nav" aria-label="Main">
@@ -33,8 +23,7 @@ const home = computed(() => route.path === '/')
 </template>
 
 <style scoped>
-.bar { position: sticky; top: 0; z-index: 50; height: var(--header-h); transition: background-color 200ms ease, box-shadow 200ms ease; }
-.bar.scrolled { background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(12px) saturate(1.4); -webkit-backdrop-filter: blur(12px) saturate(1.4); box-shadow: 0 1px 0 var(--line); }
+.bar { height: var(--header-h); }
 .inner { width: min(100% - 2 * var(--pad), 960px); height: 100%; margin-inline: auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 16px; letter-spacing: -0.02em; }
 .mark { width: 24px; height: 24px; color: var(--text); }
