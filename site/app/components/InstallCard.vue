@@ -63,7 +63,7 @@ const perks = ['Smooth scrolling for any wheel', 'Every button, 65+ actions, ges
 .cmds { display: grid; gap: 8px; }
 .cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 8px; padding: 10px 6px 10px 12px; border-radius: 10px; background: var(--bg-1); box-shadow: inset 0 0 0 1px var(--line); }
 .k { grid-column: 1; font-size: 12px; }
-.c { grid-column: 1; font-size: 13px; color: var(--text); overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+.c { grid-column: 1; font-size: 13px; line-height: 1.55; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .copy { grid-column: 2; grid-row: 1 / 3; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; color: var(--text-3);
   transition-property: color, background-color, scale; transition-duration: 150ms; transition-timing-function: ease-out; }
 .copy:active { scale: 0.96; }
