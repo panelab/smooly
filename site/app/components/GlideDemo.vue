@@ -43,9 +43,9 @@ const endX = computed(() => (lv.value.glide / T) * W)
       <div class="legend small"><span><i class="sw plain-sw" />Plain wheel: jumps at once</span><span><i class="sw curve-sw" />smooly: glides to rest</span></div>
       <dl class="stats">
         <div><dt>Glide at 120 Hz</dt><dd class="tnum">{{ lv.glide }} ms</dd></div>
-        <div><dt>Messages per notch, 60 Hz</dt><dd class="tnum">{{ lv.hz60 }}</dd></div>
-        <div><dt>120 Hz</dt><dd class="tnum">{{ lv.hz120 }}</dd></div>
-        <div><dt>144 Hz</dt><dd class="tnum">{{ lv.hz144 }}</dd></div>
+        <div><dt><span class="lg">Messages per notch </span>at 60 Hz</dt><dd class="tnum">{{ lv.hz60 }}</dd></div>
+        <div><dt>at 120 Hz</dt><dd class="tnum">{{ lv.hz120 }}</dd></div>
+        <div><dt>at 144 Hz</dt><dd class="tnum">{{ lv.hz144 }}</dd></div>
       </dl>
     </div>
   </div>
@@ -53,7 +53,14 @@ const endX = computed(() => (lv.value.glide / T) * W)
 
 <style scoped>
 .body { padding: 16px; }
-.top { display: flex; justify-content: center; overflow-x: auto; scrollbar-width: none; }
+.top { display: flex; justify-content: center; }
+@media (max-width: 520px) {
+  .top .seg { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); width: 100%; }
+  .top .seg button { padding-inline: 2px; font-size: 11.5px; white-space: nowrap; }
+  .plot .t { font-size: 26px; }
+  .curve, .plain, .axis, .grid, .mark { vector-effect: non-scaling-stroke; }
+  .plot .dot { r: 7px; }
+}
 .plot { width: 100%; height: auto; margin-block: 24px 8px; padding-inline: 8px; overflow: visible; }
 .axis { stroke: var(--line-2); stroke-width: 1; }
 .grid { stroke: var(--line-2); stroke-width: 1; stroke-dasharray: 3 4; }
@@ -70,6 +77,7 @@ const endX = computed(() => (lv.value.glide / T) * W)
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 16px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }
 .stats div { text-align: center; }
 dt { font-size: 12px; color: var(--text-3); }
+@media (max-width: 520px) { .lg { display: none; } .stats { position: relative; padding-bottom: 22px; } .stats::after { content: "Messages per notch"; position: absolute; inset-inline: 0; bottom: 0; text-align: center; font-size: 11px; color: var(--text-3); } }
 dd { margin: 2px 0 0; font-size: 17px; font-weight: 560; letter-spacing: -0.01em; }
-@media (max-width: 520px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 12px; } }
+@media (max-width: 520px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 12px; } .stats div:nth-child(2) dt { white-space: nowrap; } }
 </style>

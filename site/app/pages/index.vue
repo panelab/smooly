@@ -154,7 +154,7 @@ const scrollPoints = ['Physical deceleration', 'Paced to the screen', 'Glides st
 .demo { margin-block-start: 32px; }
 .after { margin-block-start: 32px; }
 .after > * + * { margin-block-start: 20px; }
-.code { display: block; padding: 14px 16px; font-size: 13px; color: var(--text); overflow-x: auto; white-space: nowrap; }
+.code { display: block; padding: 14px 16px; font-size: 13px; line-height: 1.55; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .stat { padding: 18px; border-radius: 14px; display: grid; gap: 4px; }
 .n { font-size: 28px; font-weight: 580; letter-spacing: -0.03em; }
