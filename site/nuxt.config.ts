@@ -13,8 +13,7 @@ export default defineNuxtConfig({
   compatibilityDate: '2026-11-01',
   devtools: { enabled: false },
   css: [
-    // SF Pro on Apple devices (the system font, never downloaded); Inter with optical
-    // sizing everywhere else; SF Mono or Geist Mono for code.
+    // Inter with optical sizing for text, Geist Mono for commands, keys and rules.
     '@fontsource-variable/inter/opsz.css',
     '@fontsource-variable/geist-mono/index.css',
     '~/assets/main.css',
@@ -25,8 +24,9 @@ export default defineNuxtConfig({
       htmlAttrs: { lang: 'en' },
       meta: [
         { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
-        { name: 'theme-color', content: '#000000' },
-        { name: 'color-scheme', content: 'dark' },
+        { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#fdfdfc' },
+        { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#111110' },
+        { name: 'color-scheme', content: 'light dark' },
         { name: 'author', content: 'panelab' },
       ],
       link: [
@@ -34,6 +34,8 @@ export default defineNuxtConfig({
         { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },
         { rel: 'alternate', type: 'text/markdown', href: '/llms.txt', title: 'smooly for AI assistants' },
       ],
+      // The chosen theme, applied before first paint so a returning visitor never sees a flash.
+      script: [{ innerHTML: "try{var t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}" }],
     },
   },
   nitro: {
@@ -48,7 +50,6 @@ export default defineNuxtConfig({
   },
   routeRules: {
     '/_nuxt/**': { headers: { 'cache-control': 'public, max-age=31536000, immutable' } },
-    '/shots/**': { headers: { 'cache-control': 'public, max-age=86400' } },
   },
   experimental: { payloadExtraction: true },
 })

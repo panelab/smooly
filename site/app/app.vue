@@ -9,7 +9,7 @@
 </template>
 
 <style>
-#top-sentinel { position: absolute; inset-block-start: 0; height: 8px; width: 1px; }
-.skip { position: absolute; inset-inline-start: 16px; inset-block-start: -60px; z-index: 60; padding: 10px 16px; background: var(--text); color: var(--bg); border-radius: 8px; font-weight: 600; }
+#top-sentinel { position: absolute; inset-block-start: 0; height: 16px; width: 1px; }
+.skip { position: absolute; inset-inline-start: 16px; inset-block-start: -60px; z-index: 60; padding: 10px 16px; background: var(--invert); color: var(--invert-text); border-radius: 8px; font-weight: 520; }
 .skip:focus { inset-block-start: 12px; }
 </style>

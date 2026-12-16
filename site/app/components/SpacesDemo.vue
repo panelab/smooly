@@ -32,7 +32,7 @@ function settle(i: number, velocity = 0, bounce = false) {
   index.value = Math.max(0, Math.min(last, i))
   target = -index.value * width
   if (reduced.value) { x.value = target; v = 0; return }
-  v = velocity; damping = bounce ? 0.8 : 1
+  v = velocity; damping = 1        // critically damped: no bounce
   if (!raf) { prevT = 0; raf = requestAnimationFrame(step) }
 }
 const rubber = (over: number) => (over * width * 0.55) / (width + 0.55 * Math.abs(over))
@@ -80,9 +80,9 @@ const tx = computed(() => ready.value ? `translate3d(${x.value}px, 0, 0)` : `tra
 </script>
 
 <template>
-  <div class="spaces">
-    <div class="screen window">
-      <div class="menubar"><span class="apple" /><span class="mb" /><span class="mb short" /><span class="mb-right mono tnum">9:41</span></div>
+  <div class="frame">
+    <div class="card screen">
+      <div class="menubar"><span class="apple" /><span class="mb" /><span class="mb short" /><span class="mb-right tnum">9:41</span></div>
       <div
         ref="strip"
         class="strip"
@@ -96,24 +96,20 @@ const tx = computed(() => ready.value ? `translate3d(${x.value}px, 0, 0)` : `tra
         @pointercancel="up"
       >
         <div class="track" :style="{ transform: tx }">
-          <div v-for="(s, i) in spaces" :key="s.name" class="space" :aria-hidden="i !== index">
+          <div v-for="(s, i) in spaces" :key="s.name" class="space" :class="`s${i}`" :aria-hidden="i !== index">
             <div v-for="(w, j) in s.wins" :key="j" class="win" :style="{ left: w[0] + '%', top: w[1] + '%', width: w[2] + '%', height: w[3] + '%' }">
               <div class="win-bar"><i /><i /><i /></div>
             </div>
-            <span class="space-name">{{ s.name }}</span>
           </div>
         </div>
-        <div class="hint" :class="{ gone: dragging }">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          Hold and drag sideways
-        </div>
+        <div class="hint" :class="{ gone: dragging }">Hold and drag sideways</div>
       </div>
     </div>
     <div class="controls">
       <button class="nav" type="button" :disabled="index === 0" aria-label="Previous Space" @click="go(-1)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
       </button>
-      <div class="dots" aria-hidden="true"><span v-for="(s, i) in spaces" :key="s.name" :class="{ on: i === index }" /></div>
+      <span class="name small" aria-hidden="true">{{ spaces[index]!.name }}</span>
       <button class="nav" type="button" :disabled="index === spaces.length - 1" aria-label="Next Space" @click="go(1)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
       </button>
@@ -122,38 +118,32 @@ const tx = computed(() => ready.value ? `translate3d(${x.value}px, 0, 0)` : `tra
 </template>
 
 <style scoped>
-.screen { aspect-ratio: 16 / 10; display: flex; flex-direction: column; box-shadow: 0 40px 120px -30px oklch(1 0 0 / 0.1); }
-.menubar { display: flex; align-items: center; gap: 10px; height: 26px; padding-inline: 12px; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--text-3); flex: none; }
-.apple { width: 10px; height: 10px; border-radius: 3px; background: oklch(1 0 0 / 0.5); }
-.mb { width: 34px; height: 6px; border-radius: 3px; background: oklch(1 0 0 / 0.16); }
-.mb.short { width: 22px; }
+.screen { aspect-ratio: 16 / 10; display: flex; flex-direction: column; overflow: hidden; }
+.menubar { display: flex; align-items: center; gap: 10px; height: 24px; padding-inline: 12px; font-size: 11px; color: var(--text-3); flex: none; box-shadow: 0 1px 0 var(--line); position: relative; z-index: 1; }
+.apple { width: 9px; height: 9px; border-radius: 3px; background: var(--text-3); }
+.mb { width: 30px; height: 5px; border-radius: 3px; background: var(--bg-3); }
+.mb.short { width: 20px; }
 .mb-right { margin-inline-start: auto; }
 .strip { position: relative; flex: 1; overflow: hidden; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .strip.dragging { cursor: grabbing; }
 .track { display: flex; height: 100%; will-change: transform; }
-.space { position: relative; flex: 0 0 100%; height: 100%;
-  background: radial-gradient(120% 80% at 50% 0%, oklch(0.22 0 0), oklch(0.08 0 0)); }
-.space:nth-child(2) { background: radial-gradient(120% 80% at 20% 100%, oklch(0.2 0 0), oklch(0.07 0 0)); }
-.space:nth-child(3) { background: radial-gradient(120% 90% at 90% 10%, oklch(0.24 0 0), oklch(0.06 0 0)); }
-.win { position: absolute; border-radius: 8px; background: oklch(0.15 0 0 / 0.92); border: 1px solid var(--line-2);
-  box-shadow: 0 18px 40px -12px oklch(0 0 0 / 0.8); }
-.win-bar { display: flex; gap: 4px; padding: 7px 8px; border-bottom: 1px solid var(--line); }
-.win-bar i { width: 6px; height: 6px; border-radius: 50%; background: oklch(1 0 0 / 0.2); }
-.space-name { position: absolute; inset-inline-start: 14px; bottom: 12px; font-size: 12px; color: var(--text-3); }
-.hint { position: absolute; inset-inline: 0; bottom: 14px; margin-inline: auto; width: max-content; display: flex; align-items: center; gap: 8px;
-  padding: 7px 12px; border-radius: 999px; font-size: 12px; color: var(--text-2);
-  background: oklch(0 0 0 / 0.6); border: 1px solid var(--line); backdrop-filter: blur(8px);
+.space { position: relative; flex: 0 0 100%; height: 100%; }
+.s0 { background: radial-gradient(120% 90% at 20% 0%, light-dark(#dbeafe, #13263d), light-dark(#f1f5f9, #0f1115)); }
+.s1 { background: radial-gradient(120% 90% at 80% 100%, light-dark(#fde8d7, #3a2417), light-dark(#f8f4ef, #121110)); }
+.s2 { background: radial-gradient(120% 90% at 50% 0%, light-dark(#dcfce7, #10301f), light-dark(#f2f7f3, #0e1210)); }
+.win { position: absolute; border-radius: 7px; background: var(--card); box-shadow: var(--shadow); border: 1px solid transparent; }
+.win-bar { display: flex; gap: 4px; padding: 7px 8px; box-shadow: 0 1px 0 var(--line); }
+.win-bar i { width: 6px; height: 6px; border-radius: 50%; background: var(--bg-3); }
+.hint { position: absolute; inset-inline: 0; bottom: 12px; margin-inline: auto; width: max-content; padding: 6px 11px; border-radius: 999px; font-size: 12px; color: var(--text-2);
+  background: color-mix(in srgb, var(--card) 80%, transparent); box-shadow: var(--shadow); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
   transition: opacity 150ms ease-out; pointer-events: none; }
-.hint svg { width: 16px; height: 16px; }
 .hint.gone { opacity: 0; }
-.controls { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 18px; }
-.nav { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; background: var(--bg-1); border: 1px solid var(--line);
-  cursor: pointer; transition-property: scale, background-color, opacity; transition-duration: 150ms; transition-timing-function: ease-out; }
-.nav svg { width: 18px; height: 18px; }
+.controls { display: flex; align-items: center; justify-content: center; gap: 14px; padding: 10px 0 3px; }
+.name { min-width: 72px; text-align: center; }
+.nav { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; color: var(--text-2);
+  transition-property: scale, background-color, opacity; transition-duration: 150ms; transition-timing-function: ease-out; }
+.nav svg { width: 16px; height: 16px; }
 .nav:not(:disabled):active { scale: 0.96; }
 .nav:disabled { opacity: 0.35; cursor: default; }
 @media (hover: hover) { .nav:not(:disabled):hover { background: var(--bg-2); } }
-.dots { display: flex; gap: 8px; }
-.dots span { width: 6px; height: 6px; border-radius: 3px; background: oklch(1 0 0 / 0.25); transition: width 250ms var(--ease-out), background-color 150ms ease-out; }
-.dots span.on { width: 18px; background: var(--text); }
 </style>

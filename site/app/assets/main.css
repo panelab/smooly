@@ -1,117 +1,121 @@
-/* smooly site: black monochrome in Apple's manner. The system font (SF Pro on Apple
-   devices, Inter elsewhere) with size-specific tracking; two-tone headlines (white, then
-   grey); translucent chrome over content; motion that starts on press and can be caught.
-   Structure comes from space and type, not boxes. */
+/* smooly site. One calm reading column, warm greys, light and dark from one set of
+   tokens (light-dark(), driven by color-scheme), and live demos in quiet frames.
+   The text carries the page; the demos prove it. Motion only on transform and opacity,
+   and only while something is moving. */
 :root {
-  --bg: oklch(0 0 0);
-  --bg-1: oklch(0.13 0 0);
-  --bg-2: oklch(0.18 0 0);
-  --line: oklch(1 0 0 / 0.1);
-  --line-2: oklch(1 0 0 / 0.18);
-  --text: oklch(0.98 0 0);
-  --text-2: oklch(0.74 0 0);
-  --text-3: oklch(0.6 0 0);
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI Variable Text", system-ui, sans-serif;
-  --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter Variable", "Segoe UI Variable Display", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", "Geist Mono Variable", Menlo, Consolas, monospace;
-  --radius: 14px;
-  --ease-out: cubic-bezier(0.2, 0, 0, 1);
-  --gutter: clamp(20px, 5vw, 48px);
-  --max: 1200px;
-  --header-h: 52px;
-  color-scheme: dark;
+  color-scheme: light dark;
+  --bg: light-dark(#fdfdfc, #111110);
+  --bg-1: light-dark(#f9f9f8, #191918);
+  --bg-2: light-dark(#f1f0ef, #222221);
+  --bg-3: light-dark(#e9e8e6, #2a2a28);
+  --card: light-dark(#ffffff, #1a1a19);
+  --line: light-dark(#0000000f, #ffffff12);
+  --line-2: light-dark(#0000001a, #ffffff1f);
+  --text: light-dark(#21201c, #eeeeec);
+  --text-2: light-dark(#4b4a45, #c4c3bd);
+  --text-3: light-dark(#82827c, #8d8d86);
+  --accent: light-dark(#0d74ce, #70b8ff);
+  --accent-bg: light-dark(#0d74ce14, #70b8ff1f);
+  --ok: light-dark(#218358, #3dd68c);
+  --invert: light-dark(#21201c, #eeeeec);
+  --invert-text: light-dark(#fdfdfc, #111110);
+  --shadow: light-dark(
+    0 0 0 1px #0000000d, 0 1px 2px #0000000a, 0 4px 12px -2px #0000000f, 0 12px 24px -6px #0000000f,
+    0 0 0 1px #ffffff12, 0 2px 8px #00000033, 0 12px 32px -8px #00000066);
+  --sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", system-ui, sans-serif;
+  --mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --col: 640px;
+  --wide: 760px;
+  --pad: 24px;
+  --header-h: 56px;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 *, *::before, *::after { box-sizing: border-box; }
 html {
   background: var(--bg); color: var(--text); font-family: var(--sans);
-  font-size: 100%; line-height: 1.5; letter-spacing: -0.011em; font-optical-sizing: auto;
-  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  font-size: 100%; line-height: 1.5; font-optical-sizing: auto; font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; -webkit-text-size-adjust: 100%;
   scroll-padding-block-start: calc(var(--header-h) + 24px);
-  -webkit-text-size-adjust: 100%;
 }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 body { margin: 0; min-height: 100dvh; overflow-x: clip; }
 a { color: inherit; text-decoration: none; }
 img, svg { display: block; max-width: 100%; }
-button { font: inherit; color: inherit; }
-h1, h2, h3 { font-family: var(--display); font-weight: 600; margin: 0; text-wrap: balance; }
-h3 { letter-spacing: -0.015em; }
-p { text-wrap: pretty; }
-/* Two-tone headline: the second phrase steps back in grey, same face and weight. */
-em.accent, .accent { font-style: normal; color: oklch(0.56 0 0); }
-code, kbd, .mono { font-family: var(--mono); font-feature-settings: normal; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+h1, h2, h3 { margin: 0; font-weight: 560; color: var(--text); }
+p { margin: 0; text-wrap: pretty; }
+::selection { background: var(--accent-bg); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+
+/* Layout */
+.col { width: min(100% - 2 * var(--pad), var(--col)); margin-inline: auto; }
+.wide { width: min(100% - 2 * var(--pad), var(--wide)); margin-inline: auto; }
+.section { padding-block-start: 96px; }
+.section > .col > * + * { margin-block-start: 20px; }
+
+/* Type */
+.h2 { font-size: 22px; line-height: 32px; letter-spacing: -0.02em; text-wrap: pretty; }
+@media (min-width: 768px) { .h2 { font-size: 26px; } }
+.h3 { font-size: 17px; line-height: 1.4; letter-spacing: -0.01em; font-weight: 560; }
+.p { font-size: 17px; line-height: 1.65; letter-spacing: -0.01em; color: var(--text-2); }
+.p strong, .list strong { color: var(--text); font-weight: 560; }
+.small { font-size: 14px; line-height: 1.5; color: var(--text-3); }
+.mono { font-family: var(--mono); font-size: 0.875em; letter-spacing: 0; }
 .tnum { font-variant-numeric: tabular-nums; }
-::selection { background: var(--text); color: var(--bg); }
-:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: 6px; }
+.link { color: var(--text); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; transition: text-decoration-color 150ms ease; }
+@media (hover: hover) { .link:hover { text-decoration-color: currentColor; } }
 
-.wrap { width: 100%; max-width: var(--max); margin-inline: auto; padding-inline: var(--gutter); }
-.label {
-  display: inline-flex; align-items: center; gap: 8px; margin: 0;
-  font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.01em; color: var(--text-3);
-}
-.label b { color: var(--text-3); font-weight: 600; font-variant-numeric: tabular-nums; }
-.rule { border: 0; border-block-start: 1px solid var(--line); margin: 0; }
-.h2 { font-size: clamp(2.5rem, 5.6vw, 4.5rem); line-height: 1.05; letter-spacing: -0.03em; }
-.lede { color: var(--text-2); font-size: clamp(1.0625rem, 1.5vw, 1.3125rem); line-height: 1.45; letter-spacing: -0.012em; font-weight: 450; max-width: 52ch; margin: 24px 0 0; }
-.lede strong { color: var(--text); font-weight: 600; }
-.link { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; transition: text-decoration-color 150ms ease-out, color 150ms ease-out; }
-@media (hover: hover) { .link:hover { text-decoration-color: var(--text); } }
+/* Bulleted list in the reference's manner: a short dash, a bold lead, then the detail. */
+.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; font-size: 17px; line-height: 1.65; letter-spacing: -0.01em; color: var(--text-2); }
+.list li { position: relative; padding-inline-start: 22px; }
+.list li::before { content: ""; position: absolute; inset-inline-start: 2px; top: 0.82em; width: 8px; height: 1.5px; border-radius: 1px; background: var(--text-3); }
 
-/* Buttons: one primary (white), the rest quiet. Press scales to 0.96. */
-.btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 46px; padding: 0 22px;
-  border-radius: 999px; font-size: 1.0625rem; font-weight: 500; letter-spacing: -0.01em; cursor: pointer; white-space: nowrap;
-  border: 1px solid transparent; -webkit-tap-highlight-color: transparent;
-  transition-property: scale, background-color, border-color, color;
-  transition-duration: 150ms; transition-timing-function: ease-out;
-}
-.btn:not(:disabled):active { scale: 0.96; transition-duration: 100ms; }
-/* Apple's text link: "Learn more ›". */
-.more { display: inline-flex; align-items: center; gap: 2px; color: var(--text); font-size: 1.0625rem; font-weight: 500; }
-.more::after { content: "›"; font-size: 1.2em; line-height: 1; translate: 0 -1px; transition: translate 200ms var(--ease-out); }
-@media (hover: hover) { .more:hover { text-decoration: underline; text-underline-offset: 4px; } .more:hover::after { translate: 3px -1px; } }
-.btn-primary { background: var(--text); color: var(--bg); }
-.btn-quiet { background: transparent; color: var(--text); border-color: var(--line-2); }
-.btn svg { width: 18px; height: 18px; flex: none; }
+/* Mono chips: triggers, actions, rule patterns. */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font-family: var(--mono); font-size: 13px; line-height: 1; padding: 7px 9px; border-radius: 7px; background: var(--bg-2); color: var(--text-2); white-space: nowrap; }
+
+/* A frame for live demos and media: a soft well with a card inside. */
+/* Outer radius = inner radius + padding (10 + 8). Shadows give depth; the transparent
+   border keeps an edge in forced-colors mode, which drops shadows. */
+.frame { border-radius: 18px; background: var(--bg-1); box-shadow: inset 0 0 0 1px var(--line); border: 1px solid transparent; padding: 7px; }
+.card { border-radius: 10px; background: var(--card); box-shadow: var(--shadow); border: 1px solid transparent; }
+.caption { margin-block-start: 12px; text-align: center; font-size: 13px; color: var(--text-3); }
+
+/* Buttons */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding-inline: 16px; border-radius: 999px;
+  font-size: 15px; font-weight: 520; letter-spacing: -0.01em; white-space: nowrap;
+  transition-property: scale, background-color, box-shadow, color; transition-duration: 150ms; transition-timing-function: ease; }
+.btn:active { scale: 0.96; }
+.btn { border: 1px solid transparent; }
+.btn svg { width: 16px; height: 16px; flex: none; }
+.btn-primary { background: var(--invert); color: var(--invert-text); }
+.btn-ghost { background: var(--card); box-shadow: var(--shadow); color: var(--text); }
 @media (hover: hover) {
-  .btn-primary:hover { background: oklch(0.86 0 0); }
-  .btn-quiet:hover { background: var(--bg-2); border-color: oklch(1 0 0 / 0.3); }
+  .btn-primary:hover { background: light-dark(#3a3935, #ffffff); }
+  .btn-ghost:hover { background: var(--bg-1); }
 }
 
-/* A real app window around a screenshot. */
-.window {
-  position: relative; border-radius: 14px; background: oklch(0.16 0 0); overflow: clip;
-  border: 1px solid transparent;
-  box-shadow: 0 0 0 1px oklch(1 0 0 / 0.12), 0 40px 120px -30px oklch(1 0 0 / 0.14), 0 30px 60px -30px oklch(0 0 0 / 0.9);
-}
-.window img { width: 100%; height: auto; }
-.card { position: relative; background: var(--bg-1); border-radius: var(--radius); border: 1px solid var(--line); overflow: clip; }
+/* Segmented control */
+.seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--bg-2); gap: 2px; position: relative; }
+.seg button { position: relative; z-index: 1; height: 28px; padding-inline: 12px; border-radius: 7px; font-size: 13px; font-weight: 500; color: var(--text-3); transition: color 150ms ease; }
+.seg button[aria-pressed="true"], .seg button[aria-selected="true"] { color: var(--text); background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 1px 2px #0000000f; }
+@media (hover: hover) { .seg button:hover { color: var(--text); } }
 
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Keycaps */
+kbd, .kbd { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding-inline: 5px; border-radius: 6px; font-family: var(--sans); font-size: 12px; font-weight: 500;
+  color: var(--text-2); background: var(--card); box-shadow: 0 0 0 1px var(--line-2), 0 1px 0 var(--line-2); }
 
-/* Entrances. Staged hero: 100 ms apart, opacity + 4px blur + 12px rise over 300 ms.
-   Scroll reveals use the same values once. Reduced motion: opacity only. */
-@keyframes rise { from { opacity: 0; filter: blur(4px); translate: 0 12px; } }
-@keyframes fade { from { opacity: 0; } }
-.stage > * { animation: fade 300ms ease-out both; animation-delay: calc(var(--i, 0) * 100ms); }
-@media (prefers-reduced-motion: no-preference) { .stage > * { animation-name: rise; } }
-.reveal { opacity: 0; transition: opacity 500ms ease-out; }
-.reveal.in { opacity: 1; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* Entry: the hero settles in once. Nothing else animates on scroll. */
 @media (prefers-reduced-motion: no-preference) {
-  .reveal { translate: 0 16px; filter: blur(4px); transition-property: opacity, translate, filter; transition-duration: 700ms; transition-timing-function: var(--ease-out); }
-  .reveal.in { translate: 0 0; filter: none; }
+  .enter { animation: enter 300ms ease-out both; animation-delay: calc(var(--i, 0) * 100ms); }
+  @keyframes enter { from { opacity: 0; translate: 0 12px; filter: blur(4px); } }
 }
 
-/* Scroll-driven: product shots grow into place as they arrive, tied to the scroll
-   position itself, so it can never lag or fight the hand. CSS only, no listener. */
-@keyframes straighten { from { transform: scale(0.88); opacity: 0.3; } to { transform: none; opacity: 1; } }
-@supports (animation-timeline: view()) {
-  @media (prefers-reduced-motion: no-preference) {
-    .tilt { animation: straighten linear both; animation-timeline: view(); animation-range: entry 0% cover 40%; transform-origin: 50% 100%; }
-  }
-}
-
-/* Accessibility of materials: solid surfaces and firm edges when asked for. */
-@media (prefers-reduced-transparency: reduce) { .material { background: oklch(0.12 0 0) !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; } }
-@media (prefers-contrast: more) { :root { --line: oklch(1 0 0 / 0.35); --line-2: oklch(1 0 0 / 0.5); --text-2: oklch(0.88 0 0); --text-3: oklch(0.8 0 0); } em.accent, .accent { color: oklch(0.78 0 0); } }
+/* Theme switch: every transition off for one frame, so colours swap at once. */
+.no-transitions, .no-transitions * { transition: none !important; }
