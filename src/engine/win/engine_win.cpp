@@ -974,8 +974,9 @@ static void DetectShake(const MSLLHOOKSTRUCT* ms) {
         for (LONGLONG t : sRev)
             if (t != 0 && ticksToMs(now - t) <= kShakeWindowMs) cnt++;
         if (cnt >= kShakeSensRev[clampIdx(g_cfg.shakeSens, 3, 1)]) {
-            g_bigUntil.store(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000);
-            wakeFx();                          // unpark the pointer-effects thread to run the zoom
+            // Unpark the pointer-effects thread to run the zoom. While the zoom is already
+            // held it is running frames and reads g_bigUntil itself: no wake per reversal.
+            if (g_bigUntil.exchange(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000) <= now) wakeFx();
         }
     }
     sSign = sign;
@@ -1626,7 +1627,7 @@ static void flushPendingClick() {   // hook thread: fire a deferred single click
 // grab, precision...) without firing anything. Hook thread.
 static void dropPressEffects() {
     if (int hb = g_holdHeldBtn.exchange(0)) { g_btnRelease.store(hb); }
-    g_modWant.store(0); g_autoOn.store(false); g_grabWant.store(false); wakeFx(); g_autoClickHeld.store(false);
+    g_modWant.store(0); g_autoOn.store(false); if (g_grabWant.exchange(false)) wakeFx(); g_autoClickHeld.store(false);
     g_panActive.store(false);
     int pb = g_pBtn.load();
     if (pb && g_appSwBtn.load() == pb) {
@@ -3351,8 +3352,10 @@ static void PointerFxLoop() {
 
         const bool busy = g_cursorBig || wantBig || !zoom.done(nowMs) || g_grabWant.load() != g_grabApplied.load();
         if (!busy) {
+            // No timeout: everything that starts an effect signals g_fxWake (a shake,
+            // Find cursor, a grab starting or ending), and so does stop().
             nextDue = 0;
-            WaitForSingleObjectEx(g_fxWake, 250, FALSE);
+            WaitForSingleObjectEx(g_fxWake, INFINITE, FALSE);
             prev = nowTicks();
             continue;
         }
