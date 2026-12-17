@@ -3028,43 +3028,51 @@ static void AnimationLoop() {
             double emitV = 0.0, emitH = 0.0;
             bool scrollBusy, whole = false, plain = false, zoomGlide = false;
             if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
+            // Glide guards:
+            //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
+            //   · moving onto another window stops both wheel glides and released drag inertia.
+            // The glide is snapshotted under g_mutex and the Win32 calls (GetAsyncKeyState, the
+            // hit test, window lookups) run without it: the hook thread waits on this lock at
+            // TIME_CRITICAL and std::mutex has no priority inheritance, so a slow WindowFromPoint
+            // here used to stall the next mouse event. The stop then applies only if the glide
+            // is still the one that was checked.
+            bool checkWheel, checkCoast, stop = false;
+            int  gMods, gKeep; HWND gRoot;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
+                checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
+                checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
+                gMods = g_glideMods; gKeep = g_glideKeep; gRoot = g_glideRoot;
+            }
+            if (checkWheel) {
+                int m = modMask();
+                stop = (m & ~gMods) != 0 || (gKeep && (m & gKeep) != gKeep);
+            }
+            if ((checkWheel || checkCoast) && !stop && ++guardN >= 4) {   // a hit test every 4th frame (~30 Hz) is plenty
+                guardN = 0;
+                POINT pt; GetCursorPos(&pt);
+                HWND w = WindowFromPoint(pt);
+                HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
+                if (gRoot && root && root != gRoot) {
+                    // A tooltip, hover card or menu popping up under a parked cursor
+                    // is not "moving to another window": only a different app, or
+                    // a regular (activatable) window of the same app, stops it.
+                    DWORD pa = 0, pb = 0;
+                    GetWindowThreadProcessId(gRoot, &pa); GetWindowThreadProcessId(root, &pb);
+                    LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+                    bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
+                    stop = (pa != pb) || !transient;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 double dtMs = dt * 1000.0;
-                // Glide guards:
-                //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
-                //   · moving onto another window stops both wheel glides and released drag inertia.
-                const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
-                const bool checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
-                const bool checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
-                if (checkWheel || checkCoast) {
-                    bool stop = false;
-                    if (checkWheel) {
-                        int m = modMask();
-                        stop = (m & ~g_glideMods) != 0 || (g_glideKeep && (m & g_glideKeep) != g_glideKeep);
-                    }
-                    if (!stop) {
-                        if (++guardN >= 4) {               // a hit test every 4th frame (~30 Hz) is plenty
-                            guardN = 0;
-                            POINT pt; GetCursorPos(&pt);
-                            HWND w = WindowFromPoint(pt);
-                            HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-                            if (g_glideRoot && root && root != g_glideRoot) {
-                                // A tooltip, hover card or menu popping up under a parked cursor
-                                // is not "moving to another window": only a different app, or
-                                // a regular (activatable) window of the same app, stops it.
-                                DWORD pa = 0, pb = 0;
-                                GetWindowThreadProcessId(g_glideRoot, &pa); GetWindowThreadProcessId(root, &pb);
-                                LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
-                                bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
-                                stop = (pa != pb) || !transient;
-                            }
-                        }
-                    }
-                    if (stop) {
-                        stopGlideLocked();
-                        g_accV = g_accH = 0.0;
-                    }
+                // A notch queued meanwhile (another window, other modifiers, or a wheel glide
+                // replacing a coast) is a new glide the checks above never saw: leave it be.
+                if (stop && g_glideWheel == checkWheel && g_glideRoot == gRoot && g_glideMods == gMods && g_glideKeep == gKeep) {
+                    stopGlideLocked();
+                    g_accV = g_accH = 0.0;
                 }
                 emitV = stepAxis(g_axV, dtMs);
                 emitH = stepAxis(g_axH, dtMs);
