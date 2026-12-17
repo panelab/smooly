@@ -1,7 +1,7 @@
 # Stage the Windows build: smooly.exe, the parts of Qt it loads, the C++ runtime and the
 # cursor themes. Used by the CI and release workflows so both ship the same tree.
 #
-#   scripts\stage-windows.ps1 -Build build -Stage stage [-WinSparkle] [-Smoke]
+#   scripts\stage-windows.ps1 -Build build -Stage stage [-Smoke]
 #
 # -Smoke then starts the staged copy with nothing but Windows on PATH (the Qt install the
 # runner put there must not stand in for a missing DLL or plugin) and has it open every
@@ -19,14 +19,15 @@
 param(
     [Parameter(Mandatory)] [string] $Build,
     [Parameter(Mandatory)] [string] $Stage,
-    [switch] $WinSparkle,
     [switch] $Smoke
 )
 $ErrorActionPreference = 'Stop'
 
 New-Item -ItemType Directory -Force $Stage | Out-Null
 Copy-Item "$Build\src\app\smooly.exe" $Stage
-if ($WinSparkle) { Copy-Item "$Build\src\app\WinSparkle.dll" $Stage }
+# smooly.exe links WinSparkle (the updater) whenever the build has it: without the DLL next
+# to it, Windows refuses to start it at all.
+if (Test-Path "$Build\src\app\WinSparkle.dll") { Copy-Item "$Build\src\app\WinSparkle.dll" $Stage }
 
 windeployqt --release --qmldir src\app\qml --no-translations `
     --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw --no-compiler-runtime `

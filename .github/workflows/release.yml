@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          ./scripts/stage-windows.ps1 -Build build -Stage stage -WinSparkle -Smoke
+          ./scripts/stage-windows.ps1 -Build build -Stage stage -Smoke
 
       - name: Build installer (Inno Setup)
         shell: pwsh
