@@ -9,7 +9,6 @@
 #include <string>
 #include <mutex>
 #include <pthread.h>
-#include <sched.h>
 #include <spawn.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -22,14 +21,16 @@ namespace smooly { namespace lnx { namespace rt {
 namespace {
 
 const rlim_t kRtTimeUs = 200000;                 // rtkit's own ceiling (RTTimeUSecMax)
-std::atomic<pid_t> g_tids[8];
-std::atomic<int>   g_ntids{0};
+// The real-time threads SIGXCPU demotes. A slot is 0 when free: threads come and go
+// with every stop / start, so slots are released by forget() and reused.
+const int kSlots = 16;
+std::atomic<pid_t> g_tids[kSlots];
 
-// Async-signal-safe: plain syscalls only.
+// Async-signal-safe: plain syscalls and lock-free atomics only.
 void onXcpu(int) {
     sched_param p{}; p.sched_priority = 0;
-    for (int i = 0, n = g_ntids.load(); i < n && i < 8; i++)
-        if (pid_t t = g_tids[i].load()) sched_setscheduler(t, SCHED_OTHER, &p);
+    for (auto& slot : g_tids)
+        if (pid_t t = slot.load()) sched_setscheduler(t, SCHED_OTHER, &p);
 }
 
 void prepare() {
@@ -51,8 +52,11 @@ void prepare() {
 }
 
 void remember(pid_t tid) {
-    int i = g_ntids.fetch_add(1);
-    if (i < 8) g_tids[i].store(tid);
+    for (auto& slot : g_tids) if (slot.load() == tid) return;
+    for (auto& slot : g_tids) {
+        pid_t free = 0;
+        if (slot.compare_exchange_strong(free, tid)) return;
+    }
 }
 
 // busctl (systemd) asks rtkit-daemon; WithPID because the caller on the bus is busctl.
@@ -74,26 +78,42 @@ bool viaRtkit(pid_t tid, int prio) {
         int st = 0;
         while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return false;
-        return sched_getscheduler(0) == SCHED_RR || sched_getscheduler(0) == SCHED_FIFO;
+        // Check the thread itself, not the caller: rtkit raised `tid`.
+        return isRealtimePolicy(sched_getscheduler(tid));
     }
     return false;
 }
 
 }  // namespace
 
-std::string raiseSelf(int prio, const char* name) {
+pid_t selfTid() { return (pid_t)syscall(SYS_gettid); }
+
+bool raiseSelfDirect(int prio) {
+    if (const char* off = getenv("SMOOLY_NO_RT"); off && *off == '1') return false;
+    prepare();
+    sched_param p{}; p.sched_priority = prio;
+    if (pthread_setschedparam(pthread_self(), SCHED_RR | SCHED_RESET_ON_FORK, &p) != 0) return false;
+    remember(selfTid());
+    return true;
+}
+
+std::string raiseOther(pid_t tid, int prio, const char* name) {
     if (const char* off = getenv("SMOOLY_NO_RT"); off && *off == '1') return "off (SMOOLY_NO_RT)";
     prepare();
-    const pid_t tid = (pid_t)syscall(SYS_gettid);
-    sched_param p{}; p.sched_priority = prio;
-    std::string how;
-    if (pthread_setschedparam(pthread_self(), SCHED_RR | SCHED_RESET_ON_FORK, &p) == 0) how = "SCHED_RR";
-    else if (viaRtkit(tid, prio)) how = "rtkit";
-    if (!how.empty()) { remember(tid); return how; }
+    if (isRealtimePolicy(sched_getscheduler(tid))) { remember(tid); return "SCHED_RR"; }
+    if (viaRtkit(tid, prio)) { remember(tid); return "rtkit"; }
     // Not real-time: at least ask for a better nice value (works with an RLIMIT_NICE).
     if (setpriority(PRIO_PROCESS, (id_t)tid, -10) == 0) return "nice -10";
     std::fprintf(stderr, "smooly: %s thread stays at normal priority (no rtprio limit and no rtkit-daemon)\n", name);
     return "normal";
+}
+
+void forget(pid_t tid) {
+    if (tid <= 0) return;
+    for (auto& slot : g_tids) {
+        pid_t t = tid;
+        slot.compare_exchange_strong(t, 0);
+    }
 }
 
 }}} // namespace smooly::lnx::rt

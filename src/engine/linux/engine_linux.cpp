@@ -10,6 +10,8 @@
 //   hypr    Hyprland's event socket (which window is in front). Blocking reads.
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
 //   effect  shake to locate: grows the pointer along a bezier curve (Hyprland only), parked until a shake.
+//   aux     normal priority helper for what the real-time threads must never wait on: the
+//           rtkit request that makes them real-time (busctl). Parked on an eventfd.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -167,9 +169,14 @@ private:
     void noteDenied(const std::string& path, int err);
     void updateProblem();
 
-    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1;
+    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1, auxfd_ = -1;
     char stopTag_ = 0, inoTag_ = 0;
-    std::thread input_, frame_, worker_, hyprThr_, effect_, x11_;
+    std::thread input_, frame_, worker_, hyprThr_, effect_, x11_, aux_;
+    // The real-time threads, and whether they still want the aux thread to ask rtkit.
+    std::atomic<pid_t> inputTid_{0}, frameTid_{0};
+    std::atomic<bool> inputWantsRt_{false}, frameWantsRt_{false};
+    void raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name);
+    void auxLoop();
 
     std::mutex qMx_; std::condition_variable qCv_; std::deque<Cmd> q_;
     std::mutex stopMx_; std::condition_variable stopCv_;
@@ -238,6 +245,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     epfd_ = epoll_create1(EPOLL_CLOEXEC);
     stopfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     framefd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    auxfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     inofd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inofd_ >= 0) inotify_add_watch(inofd_, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
     epoll_event e{}; e.events = EPOLLIN;
@@ -262,6 +270,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     }
     running_ = true;
     applyTrackpad(true);
+    aux_ = std::thread([this] { auxLoop(); });
     worker_ = std::thread([this] { workerLoop(); });
     frame_ = std::thread([this] { frameLoop(); });
     input_ = std::thread([this] { inputLoop(); });
@@ -279,6 +288,8 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
 
 void LinuxEngine::stop() {
     if (!running_.exchange(false)) return;
+    signalFd(auxfd_);                       // first, so no rtkit request is in flight for a thread that is exiting
+    if (aux_.joinable()) aux_.join();
     signalFd(stopfd_);
     if (input_.joinable()) input_.join();
     { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }      // queues the release of anything held
@@ -302,7 +313,9 @@ void LinuxEngine::stop() {
     }
     { std::lock_guard<std::mutex> lk(accMx_); deniedMice_.clear(); busyMice_.clear(); deniedKbds_.clear(); }
     out_->close();
-    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+    rt::forget(inputTid_.exchange(0)); rt::forget(frameTid_.exchange(0));
+    inputWantsRt_ = false; frameWantsRt_ = false;
+    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
     lastReportMs_ = 0.0;
 }
@@ -479,9 +492,35 @@ void LinuxEngine::removeDevice(Dev* d) {
     if (mouse && ev_.devicesChanged) ev_.devicesChanged();
 }
 
+// Real-time the direct way when that works (instant), else through rtkit on the aux thread:
+// the caller goes straight on to its loop instead of waiting on busctl.
+void LinuxEngine::raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name) {
+    tid = rt::selfTid();
+    if (rt::raiseSelfDirect(prio)) {
+        if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: %s thread: SCHED_RR\n", name);
+        return;
+    }
+    wants = true;
+    signalFd(auxfd_);
+}
+
+void LinuxEngine::auxLoop() {
+    while (running_) {
+        if (inputWantsRt_.exchange(false)) {
+            const std::string how = rt::raiseOther(inputTid_, 11, "input");
+            if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: input thread: %s\n", how.c_str());
+        }
+        if (frameWantsRt_.exchange(false)) {
+            const std::string how = rt::raiseOther(frameTid_, 10, "scroll frame");
+            if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
+        }
+        pollfd pf{ auxfd_, POLLIN, 0 };
+        if (poll(&pf, 1, -1) > 0) drainFd(auxfd_);
+    }
+}
+
 void LinuxEngine::inputLoop() {
-    const std::string how = rt::raiseSelf(11, "input");          // the pointer never waits on a busy CPU
-    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: input thread: %s\n", how.c_str());
+    raiseSelf(inputTid_, inputWantsRt_, 11, "input");             // the pointer never waits on a busy CPU
     epoll_event evs[16];
     for (;;) {
         int n = epoll_wait(epfd_, evs, 16, -1);
@@ -562,8 +601,7 @@ bool LinuxEngine::readDevice(Dev* d) {
 
 // ---- frame thread ---------------------------------------------------------------------
 void LinuxEngine::frameLoop() {
-    const std::string how = rt::raiseSelf(10, "scroll frame");   // frames on time with every core busy
-    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
+    raiseSelf(frameTid_, frameWantsRt_, 10, "scroll frame");      // frames on time with every core busy
     bool wasParked = true;
     double prev = monoMs(), nextDue = 0;
     while (running_) {

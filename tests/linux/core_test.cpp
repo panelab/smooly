@@ -4,6 +4,7 @@
 #include "rules.h"
 #include "migrate.h"
 #include "ini.h"
+#include "rt.h"
 #include "check.h"
 #include <chrono>
 #include <cstdio>
@@ -1338,7 +1339,22 @@ static void testWholeNotchCancel() {
     }
 }
 
+// rtkit grants SCHED_RR | SCHED_RESET_ON_FORK, and sched_getscheduler reports the flag:
+// such a thread is real-time, and SIGXCPU must be able to demote it.
+static void testRtPolicy() {
+    CHECK(rt::isRealtimePolicy(SCHED_RR));
+    CHECK(rt::isRealtimePolicy(SCHED_FIFO));
+    CHECK(rt::isRealtimePolicy(SCHED_RR | SCHED_RESET_ON_FORK));
+    CHECK(rt::isRealtimePolicy(SCHED_FIFO | SCHED_RESET_ON_FORK));
+    CHECK(!rt::isRealtimePolicy(SCHED_OTHER));
+    CHECK(!rt::isRealtimePolicy(SCHED_OTHER | SCHED_RESET_ON_FORK));
+    CHECK(!rt::isRealtimePolicy(SCHED_BATCH));
+    CHECK(!rt::isRealtimePolicy(-1));
+    CHECK(rt::isRealtimePolicy(sched_getscheduler(0)) == (sched_getscheduler(0) == SCHED_RR || sched_getscheduler(0) == SCHED_FIFO));
+}
+
 int main() {
+    testRtPolicy();
     testWheelEmission();
     testGlideLeave();
     testZoomCtrl();
