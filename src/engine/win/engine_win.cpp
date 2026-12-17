@@ -225,7 +225,7 @@ static bool   g_othersBig  = false;            // have the non-arrow cursors bee
 static HANDLE g_fxWake     = nullptr;          // pokes the pointer-effects thread (shake, grab hand)
 static std::atomic<int> g_themeGen{0};         // bumped whenever the scheme or its size is (re)applied
 static void wakeFx() { if (g_fxWake) SetEvent(g_fxWake); }
-static long long g_lastShakeKey = 0;           // last applied arrow (size, trail): throttles re-applies
+static smooly::CursorRedraw g_shakeDrawn;      // last applied arrow (size, trail): throttles re-applies
 static POINT  g_trailLast  = {};               // pointer position last frame, for the motion trail
 static bool   g_trailHave  = false;
 static double g_trailVX = 0.0, g_trailVY = 0.0;   // smoothed pointer velocity, px/s
@@ -3341,7 +3341,7 @@ static void PointerFxLoop() {
         if (g_shakeScale <= 1.0) {
             if (g_cursorBig) {
                 RestoreRoles(); FreeShakeBase();
-                g_cursorBig = false; g_othersBig = false; g_lastShakeKey = 0; g_trailHave = false; g_trailVX = g_trailVY = 0.0;
+                g_cursorBig = false; g_othersBig = false; g_shakeDrawn.reset(); g_trailHave = false; g_trailVX = g_trailVY = 0.0;
             }
         } else {
             POINT pt; GetCursorPos(&pt);                     // pointer velocity (px/s), smoothed
@@ -3362,9 +3362,13 @@ static void PointerFxLoop() {
             int ang = 0;
             if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
             else len = 0;
-            long long key = (long long)px * 1000000 + len * 1000 + ang;
-            if (key != g_lastShakeKey && g_shakeArt[0].ok()) {
-                g_lastShakeKey = key;
+            // At most 60 redraws a second, and no 1 px steps until the zoom settles: each
+            // one rebuilds the image and swaps the system cursor, and at 144 or 240 Hz
+            // that was a few ms of work every frame for steps too small to see. The loop
+            // keeps running frames while the cursor is big, so a skipped change lands on a
+            // later frame and the final size is always drawn exactly.
+            if (g_shakeArt[0].ok() && g_shakeDrawn.want(px, len, ang, nowMs, zoom.done(nowMs))) {
+                g_shakeDrawn.drew(px, len, ang, nowMs);
                 if (g_shakeScaledPx != px) { g_shakeScaled = ScaleArt(g_shakeArt[0], px); g_shakeScaledPx = px; }
                 double rad = ang * 3.14159265 / 180.0;
                 HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))

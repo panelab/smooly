@@ -51,4 +51,27 @@ struct FramePacer {
     int64_t primedPrev(int64_t now) const { return now - (int64_t)(period + 0.5); }
 };
 
+// Throttle for redrawing a system cursor while it animates (the shake zoom). Each redraw
+// builds a cursor image and calls SetSystemCursor, a few ms of work that also makes
+// Windows swap the cursor shape. A 240 Hz zoom that redraws every frame for a 1 px change
+// costs four times the work of 60 Hz for a step nobody can see. So: at most kRedrawHz
+// redraws a second, and a size change under kMinStepPx waits unless it is the final size.
+struct CursorRedraw {
+    static constexpr double kRedrawHz = 60.0;
+    static constexpr int kMinStepPx = 2;
+    int px = -1, len = -1, ang = -1;    // last drawn: size, trail length, trail angle
+    double atMs = -1e9;                 // when it was drawn
+
+    // `settled`: the size has reached its target, so draw it exactly.
+    bool want(int npx, int nlen, int nang, double nowMs, bool settled) const {
+        if (npx == px && nlen == len && nang == ang) return false;
+        if (nowMs - atMs < 1000.0 / kRedrawHz - 0.5) return false;   // 0.5 ms slack for a 60 Hz frame landing early
+        const int step = npx > px ? npx - px : px - npx;
+        if (nlen == len && nang == ang && step < kMinStepPx && !settled) return false;
+        return true;
+    }
+    void drew(int npx, int nlen, int nang, double nowMs) { px = npx; len = nlen; ang = nang; atMs = nowMs; }
+    void reset() { *this = CursorRedraw(); }
+};
+
 } // namespace smooly
