@@ -75,6 +75,7 @@ int main() {
         CHECK(m[1].name == "HDMI-A-1" && near(m[1].hz, 74.973) && m[1].focused);
         CHECK(m[2].name == "eDP-1" && near(m[2].hz, 143.981));
         CHECK(near(m[2].w, 1200) && near(m[2].h, 1920));        // 1800 / 1.5 wide, 2880 / 1.5 tall: turned 90 degrees
+        CHECK(near(m[0].scale, 1) && near(m[2].scale, 1.5));
     }
     CHECK(hypr::parseMonitors("").empty());
     CHECK(hypr::parseMonitors("[]").empty());

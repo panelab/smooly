@@ -268,7 +268,16 @@ private:
     std::atomic<int> hyprFd_{-1};
     std::unique_ptr<X11Focus> x11focus_;
 
-    std::mutex fxMx_; std::condition_variable fxCv_; double fxUntil_ = 0; std::atomic<double> fxFactor_{2.9};
+    // Shake to locate (Hyprland). fxUntil_: stay big until then (monotonic ms, 0: not
+    // shaking). fxParked_: the effect thread waits on fxCv_ and needs a notify to see a
+    // change. fxGen_: bumped when what a shake draws must be worked out again.
+    std::mutex fxMx_; std::condition_variable fxCv_;
+    std::atomic<double> fxUntil_{0.0}, fxFactor_{2.9};
+    std::atomic<bool> fxParked_{false};
+    std::atomic<uint64_t> fxGen_{0};
+    std::mutex fxScalesMx_; std::vector<int> fxScales_{ 1 };   // ceil(monitor scale)s in use (Hyprland asks size x scale)
+    std::wstring fxKey_;            // the settings the zoom was last prepared from (under fxScalesMx_)
+    void fxInvalidate();
 
     std::mutex appMx_;
     std::string frontCls_, frontTitle_;          // what is in front now (UTF-8)
@@ -321,12 +330,6 @@ void LinuxEngine::deliver(std::unique_lock<PiMutex>& core, Pass& p) {
     if (p.shakeMs > 0.0) shakeNow(p.shakeMs);
 }
 
-void LinuxEngine::shakeNow(double holdMs) {
-    if (!effect_.joinable()) return;
-    { std::lock_guard<std::mutex> lk(fxMx_); fxUntil_ = std::max(fxUntil_, monoMs() + holdMs); }
-    fxCv_.notify_one();
-}
-
 // Frame thread, outside coreMx_. kbMx_ keeps a keyboard the input thread is detaching
 // from being asked after it closed.
 int LinuxEngine::sampleMods() {
@@ -358,6 +361,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     }
     { std::lock_guard<std::mutex> lk(accMx_); uinputDenied_ = false; uinputErr_.clear(); }
     hyprland_ = hypr::available();
+    fxUntil_ = 0.0;                         // a shake from before a restart is stale
     const char* xdgDesk = std::getenv("XDG_CURRENT_DESKTOP");
     desktop_ = hyprland_ ? "Hyprland" : xdgDesk && *xdgDesk ? xdgDesk : std::getenv("WAYLAND_DISPLAY") ? "Wayland" : std::getenv("DISPLAY") ? "X11" : "unknown";
     actions_ = std::make_shared<Actions>(out_, hyprland_);
@@ -732,6 +736,16 @@ void LinuxEngine::refreshRate(bool requery) {
         std::vector<Monitor> m;
         if (display_->monitors(&m)) mons_ = std::move(m);
         multiRate_ = ratesDiffer(mons_);
+        if (hyprland_) {                                // shake to locate builds a size per scale
+            std::vector<int> scales{ 1 };
+            for (const Monitor& x : mons_) {
+                const int sc = std::clamp((int)std::ceil(x.scale - 1e-6), 1, 4);
+                if (std::find(scales.begin(), scales.end(), sc) == scales.end()) scales.push_back(sc);
+            }
+            bool changed;
+            { std::lock_guard<std::mutex> lk(fxScalesMx_); changed = scales != fxScales_; if (changed) fxScales_ = scales; }
+            if (changed) fxInvalidate();
+        }
     }
     double x = 0, y = 0;
     const bool ptr = multiRate_ && display_->pointer(&x, &y);
@@ -984,6 +998,16 @@ void LinuxEngine::refreshSnapshot() {
             for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
     }
     fxFactor_ = c.shakeZoom / 100.0;
+    {   // Only what the zoom draws from: a profile or front-app switch lands here too.
+        std::wstring key = c.theme + L'|' + std::to_wstring(c.cursorScale) + L'|' + std::to_wstring(c.shakeZoom) + L'|' + std::to_wstring(c.shake);
+        bool changed;
+        { std::lock_guard<std::mutex> lk(fxScalesMx_); changed = key != fxKey_; if (changed) fxKey_.swap(key); }
+        if (changed) fxInvalidate();
+    }
+    // Shake to locate needs Hyprland's IPC. Elsewhere the effect thread doesn't exist, so
+    // Core shouldn't spend a reversal count on every move for it (the setting defaults to
+    // on, and the app hides it where it can't run).
+    if (!hyprland_) c.shake = 0;
     { Pass p; CoreLock(*this, p)->swapSettings(c, m); }
     // c and m hold the old settings now: freed here, after the lock.
 }
@@ -1049,6 +1073,7 @@ void LinuxEngine::hyprLoop() {
                     else if (!line.compare(0, 14, "monitoradded>>") || !line.compare(0, 16, "monitorremoved>>")
                              || !line.compare(0, 16, "configreloaded>>")) {
                         monsStale_ = true; signalFd(auxfd_);
+                        if (line[0] == 'c') fxInvalidate();  // the config may name another cursor theme
                     } else if (!line.compare(0, 12, "focusedmon>>") && multiRate_) {
                         ratePoke_ = true; signalFd(auxfd_);   // the pointer reached another monitor
                     }
@@ -1066,27 +1091,13 @@ void LinuxEngine::hyprLoop() {
 // cursor scale; `setcursor <theme> <size>` is the only way to change the size, and it
 // reloads the whole theme each call (5-29 ms of compositor time on Hyprland 0.56 with a
 // full theme). So the zoom runs through "smooly-shake" (shakecursor.h): only the arrow,
-// at every size on the way, which loads in a fraction of that. Then it can step every
-// frame along the same bezier curve Windows uses. The user's exact theme and size are put
+// at every size on the way, which loads in a fraction of that, sent at most 60 times a
+// second in steps of 2 px or more (ShakeSteps). The user's exact theme and size are put
 // back at the end. When the theme's arrow can't be read (a hyprcursor-only theme), it
-// falls back to stepping the real theme a few times, at most one call per kShakeStepMs.
+// falls back to stepping the real theme in coarse steps, at most one every 45 ms.
 // Parked on a condition variable the rest of the time.
-static const double kShakeStepMs = 45.0;
 static const char* const kShakeTheme = "smooly-shake";
-
-// Hyprland asks the theme for size x ceil(monitor scale): the scales in use, from 1 up.
-static std::vector<int> monitorScales() {
-    std::vector<int> out{ 1 };
-    std::string r;
-    if (!hypr::request("j/monitors", &r)) return out;
-    for (size_t at = 0; (at = r.find("\"scale\":", at)) != std::string::npos; ) {
-        at += 8;
-        const double v = std::atof(r.c_str() + at);
-        const int s = std::clamp((int)std::ceil(v - 1e-6), 1, 4);
-        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
-    }
-    return out;
-}
+using shakecursor::ShakeSteps;
 
 static void currentCursor(std::string* theme, int* size, bool* explicitTheme) {
     std::string t; int pct = 100;
@@ -1105,92 +1116,118 @@ static void currentCursor(std::string* theme, int* size, bool* explicitTheme) {
     *explicitTheme = ci.explicitTheme;
 }
 
+// Any thread: a shake (or Find my pointer). Lock-free while the zoom runs: the effect
+// thread reads fxUntil_ every step, so only a parked thread needs waking.
+void LinuxEngine::shakeNow(double holdMs) {
+    if (!hyprland_) return;                     // no effect thread on this desktop
+    const double until = monoMs() + holdMs;
+    double cur = fxUntil_.load();
+    while (cur < until && !fxUntil_.compare_exchange_weak(cur, until)) {}
+    if (fxParked_.load()) { std::lock_guard<std::mutex> lk(fxMx_); fxCv_.notify_one(); }
+}
+
+// Settings, monitors or Hyprland's config changed: what the zoom draws must be worked
+// out again (theme, size, smooly-shake's sizes). Done ahead, while parked, so a shake
+// never waits on it.
+void LinuxEngine::fxInvalidate() {
+    fxGen_.fetch_add(1);
+    if (fxParked_.load()) { std::lock_guard<std::mutex> lk(fxMx_); fxCv_.notify_one(); }
+}
+
 void LinuxEngine::effectLoop() {
     EasedValue zoom; zoom.reset(1.0);
-    double lastSendMs = 0.0;
     int lastPx = 0;                 // size last sent; 0 = the user's own, untouched
-    std::string theme, anim; int base = 24;
-    bool smoothAnim = false;        // true when smooly-shake (1-shape hyprcursor + xcursor) is built
+    // What a shake draws, worked out once per settings / monitor generation.
+    struct Prep { std::string theme, anim; int base = 24; ShakeSteps::Mode mode = ShakeSteps::Builtin; std::vector<int> sizes; uint64_t gen = ~0ULL; };
+    Prep prep;
+    uint64_t parkedGen = ~0ULL;     // the generation the parked thread has dealt with
+    ShakeSteps steps;
     auto prepare = [&](double f) {
+        Prep p;
+        p.gen = fxGen_.load();
         bool explicitTheme = false;
-        currentCursor(&theme, &base, &explicitTheme);
-        if (!explicitTheme && theme == "default") {
+        currentCursor(&p.theme, &p.base, &explicitTheme);
+        p.anim = p.theme;
+        if (!explicitTheme && p.theme == "default") {
             // Nothing configured a cursor theme: keep Hyprland's native default instead of
             // pulling Adwaita from /usr/share/icons/default.
-            smoothAnim = false;
-            anim = theme;
-            return;
+            p.mode = ShakeSteps::Builtin;
+        } else if (const std::string hyprArrow = shakecursor::findHyprArrow(p.theme); !hyprArrow.empty()) {
+            const bool ok = shakecursor::buildHypr(shakecursor::userIconsDir(), kShakeTheme, hyprArrow);
+            p.mode = ok ? ShakeSteps::Smooth : ShakeSteps::FullTheme;     // the .hlc scales to any size
+            if (ok) p.anim = kShakeTheme;
+        } else if (const std::string arrow = shakecursor::findArrow(p.theme); !arrow.empty()) {
+            std::vector<int> scales;
+            { std::lock_guard<std::mutex> lk(fxScalesMx_); scales = fxScales_; }
+            const bool ok = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, shakecursor::sizesFor(p.base, f, scales));
+            p.mode = ok ? ShakeSteps::Smooth : ShakeSteps::FullTheme;
+            if (ok) { p.anim = kShakeTheme; p.sizes = shakecursor::sizesFor(p.base, f, { 1 }); }   // the logical sizes setcursor asks for
+        } else {
+            p.mode = ShakeSteps::FullTheme;
         }
-        const std::string hyprArrow = shakecursor::findHyprArrow(theme);
-        if (!hyprArrow.empty()) {
-            smoothAnim = shakecursor::buildHypr(shakecursor::userIconsDir(), kShakeTheme, hyprArrow);
-            anim = smoothAnim ? kShakeTheme : theme;
-            return;
-        }
-        const std::string arrow = shakecursor::findArrow(theme);
-        if (arrow.empty()) {
-            smoothAnim = false;
-            anim = theme;
-            return;
-        }
-        const auto want = shakecursor::sizesFor(base, f, monitorScales());
-        smoothAnim = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, want);
-        anim = smoothAnim ? kShakeTheme : theme;
+        prep = std::move(p);
     };
-    // Pre-build smooly-shake once in the background so the first shake has zero build stall.
-    {
-        bool shakeOn = false;
-        { std::lock_guard<std::mutex> lk(g_mutex); shakeOn = g_cfg.shake != 0; }
-        if (shakeOn) prepare(std::max(1.0, fxFactor_.load()));
-    }
-    std::unique_lock<std::mutex> lk(fxMx_);
-    auto send = [&](const std::string& t, int px) {
-        lk.unlock();
-        hypr::request("setcursor " + t + " " + std::to_string(px));
-        lk.lock();
-        lastSendMs = monoMs();
-    };
+    auto shakeOn = [] { std::lock_guard<std::mutex> lk(g_mutex); return g_cfg.shake != 0; };
+    auto send = [&](const std::string& t, int px) { hypr::request("setcursor " + t + " " + std::to_string(px)); };
+    using Clock = std::chrono::steady_clock;        // CLOCK_MONOTONIC, as monoMs()
+
     while (running_) {
-        if (fxUntil_ <= 0 && lastPx == 0) { fxCv_.wait(lk); continue; }
+        if (lastPx == 0 && fxUntil_.load() <= 0) {
+            // Nothing showing and nothing asked. Rebuild what a shake draws if it went stale
+            // (ahead of the shake that needs it), then park until a shake or a change.
+            // With shake off it waits for Find my pointer instead, which is rare enough to
+            // prepare on the spot.
+            if (parkedGen != fxGen_.load()) {
+                parkedGen = fxGen_.load();
+                if (shakeOn()) prepare(std::max(1.0, fxFactor_.load()));
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(fxMx_);
+            fxParked_ = true;
+            fxCv_.wait(lk, [&] { return !running_ || fxUntil_.load() > 0 || parkedGen != fxGen_.load(); });
+            fxParked_ = false;
+            continue;
+        }
         const double f = std::max(1.0, fxFactor_.load());
-        if (lastPx == 0) {                                   // a new shake: what's on screen, once
-            lk.unlock();
-            prepare(f);
-            lk.lock();
+        if (lastPx == 0) {                                   // a new shake
+            // The theme and size come from a few small files (GTK, KDE, ~/.icons/default) no
+            // event covers, so they are read again; the arrow lookup and the smooly-shake
+            // build only run again when those, the settings or the monitors changed.
+            std::string theme; int base = 0; bool explicitTheme = false;
+            currentCursor(&theme, &base, &explicitTheme);
+            if (prep.gen != fxGen_.load() || theme != prep.theme || base != prep.base) prepare(f);
             zoom.reset(1.0);
-            lastPx = base;
+            steps.reset(prep.mode, prep.base, prep.sizes);
+            lastPx = prep.base;
         }
         const double now = monoMs();
-        const bool big = fxUntil_ > now;
+        const double until = fxUntil_.load();
+        const bool big = until > now;
         if (big) zoom.retarget(f, now, kShakeGrowMs, kShakeGrowCurve, f - 1.0);
         else     zoom.retarget(1.0, now, kShakeShrinkMs, kShakeShrinkCurve, f - 1.0);
-        const double scale = zoom.at(now);
-        const int want = (int)std::lround(base * scale);
+        const int want = (int)std::lround(prep.base * zoom.at(now));
 
-        if (!big && (zoom.done(now) || want <= base)) {      // back to the user's own as soon as it reaches base size
-            fxUntil_ = 0;
-            if (lastPx != base || anim != theme) send(theme, base);
+        if (!big && (zoom.done(now) || want <= prep.base)) {  // back to the user's own as soon as it reaches base size
+            double seen = until;
+            if (!fxUntil_.compare_exchange_strong(seen, 0.0)) continue;   // a new shake landed meanwhile: keep going
+            if (steps.last >= 0) send(prep.theme, prep.base);   // only when something was sent
             lastPx = 0;
             continue;
         }
-        if (smoothAnim) {
-            if (want != lastPx) { send(anim, want); lastPx = want; }   // 1-shape hyprcursor scales smoothly every frame
-        } else {
-            // Fallback without smooly-shake: finer steps for built-in default, modest cadence for full themes.
-            const bool builtin = (theme == "default");
-            const int quantum = builtin ? 2 : std::max(2, base / 8);
-            const double stepMs = builtin ? 16.0 : 25.0;
-            int px = std::max(base, (int)std::lround((double)want / quantum) * quantum);
-            if (zoom.done(now)) px = want;
-            if (px != lastPx && now - lastSendMs >= stepMs) { send(anim, px); lastPx = px; }
+        const bool settled = zoom.done(now);
+        if (const int px = steps.step(want, now, settled)) { send(prep.anim, px); lastPx = px; }
+        // The next step one period after this one started (not after the IPC returned).
+        // Fully grown with the exact size showing, nothing changes until the hold ends.
+        const double next = big && settled && lastPx == want ? until : now + steps.periodMs(frameHz_.load());
+        const double left = next - monoMs();
+        if (left > 0.0) {
+            std::unique_lock<std::mutex> lk(fxMx_);
+            // Only stop() ends this wait early: a shake while the zoom runs is read from
+            // fxUntil_ on the next step, it doesn't need to (and must not) cut the wait short.
+            fxCv_.wait_until(lk, Clock::now() + std::chrono::microseconds((long long)(left * 1000.0)), [&] { return !running_.load(); });
         }
-        // Next step one refresh after this one started (not 16 ms after the IPC returned),
-        // so a 120 / 144 Hz screen gets a step every frame.
-        const double frame = 1000.0 / std::max(30.0, frameHz_.load());
-        const double left = now + frame - monoMs();
-        if (left > 0.5) fxCv_.wait_for(lk, std::chrono::microseconds((long long)(left * 1000)));
     }
-    if (lastPx != 0) { lk.unlock(); hypr::request("setcursor " + theme + " " + std::to_string(base)); }
+    if (lastPx != 0 && steps.last >= 0) send(prep.theme, prep.base);
 }
 
 // ---- queries --------------------------------------------------------------------------

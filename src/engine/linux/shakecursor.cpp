@@ -220,15 +220,24 @@ void clearDirFiles(const std::string& dir) {
     }
 }
 
+// ~/.icons/<name> -> the theme, for readers that only look there. Left alone when it is
+// already right: unlinking and relinking it on every shake made a window where the theme
+// was missing for anyone reading ~/.icons, and woke every inotify watch on the directory.
 void linkLegacyIconDir(const std::string& iconsDir, const std::string& name) {
     if (iconsDir != userIconsDir()) return;
     const std::string legacy = home() + "/.icons";
-    mkdirs(legacy);
-    const std::string link = legacy + "/" + name;
+    const std::string link = legacy + "/" + name, target = iconsDir + "/" + name;
     struct stat st{};
-    if (::lstat(link.c_str(), &st) == 0 && !S_ISLNK(st.st_mode)) return;
-    ::unlink(link.c_str());
-    if (::symlink((iconsDir + "/" + name).c_str(), link.c_str()) != 0) {}
+    if (::lstat(link.c_str(), &st) == 0) {
+        if (!S_ISLNK(st.st_mode)) return;                  // the user's own directory: not ours
+        char buf[4096];
+        const ssize_t n = ::readlink(link.c_str(), buf, sizeof buf - 1);
+        if (n >= 0 && std::string(buf, (size_t)n) == target) return;
+        ::unlink(link.c_str());
+    } else {
+        mkdirs(legacy);
+    }
+    if (::symlink(target.c_str(), link.c_str()) != 0) {}
 }
 
 std::string buildStoredZip(const std::vector<std::pair<std::string, std::string>>& entries) {
@@ -460,6 +469,26 @@ std::vector<int> sizesFor(int base, double factor, const std::vector<int>& scale
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
+}
+
+int ShakeSteps::step(int want, double now, bool settled) {
+    if (mode == FullTheme) {
+        const int q = std::max(2, base / 8);
+        const int px = settled ? want : std::max(base, (int)std::lround((double)want / q) * q);
+        if (px == last || now - lastMs < kFullThemeStepMs) return 0;
+        last = px; lastMs = now;
+        return px;
+    }
+    const int px = sizes.empty() ? want : snap(sizes, want);
+    if (!redraw.want(px, 0, 0, now, settled)) return 0;
+    redraw.drew(px, 0, 0, now);
+    last = px; lastMs = now;
+    return px;
+}
+
+double ShakeSteps::periodMs(double frameHz) const {
+    const double frame = 1000.0 / std::max(1.0, frameHz);
+    return std::max(frame, 1000.0 / smooly::CursorRedraw::kRedrawHz);
 }
 
 int snap(const std::vector<int>& sizes, int px) {

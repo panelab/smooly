@@ -27,6 +27,7 @@ struct Monitor {
     std::string name;
     double x = 0, y = 0, w = 0, h = 0;      // layout position and logical size (0 x 0: not known)
     double hz = 0;                           // exact current refresh rate
+    double scale = 1;                        // Hyprland's scale (1 elsewhere)
     bool focused = false;
 };
 

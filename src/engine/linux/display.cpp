@@ -132,6 +132,7 @@ std::vector<Monitor> parseMonitors(const std::string& json) {
             }
         }
         if (scale <= 0) scale = 1;
+        m.scale = scale;
         const bool sideways = ((int)transform & 1) != 0;     // 90 / 270, flipped or not
         m.w = (sideways ? height : width) / scale;
         m.h = (sideways ? width : height) / scale;
