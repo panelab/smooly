@@ -4,6 +4,9 @@
 #endif
 #include "keys.h"
 #include "store.h"
+#ifdef SMOOLY_CURSOR_CACHE
+#include "cursorcache.h"
+#endif
 #include <QClipboard>
 #include <QCursor>
 #include <QDesktopServices>
@@ -16,6 +19,7 @@
 #include <QStyleHints>
 #include <QMetaObject>
 #include <QThreadPool>
+#include <QPointer>
 #include <QUrl>
 #include <QDir>
 #include <QDirIterator>
@@ -244,6 +248,15 @@ bool Backend::startEngine() {
     refreshProblem();     // valid after a failed start too (Linux: why /dev/uinput was refused)
     syncHealth();
     applyCursors();   // Hyprland and Sway forget a cursor theme set at run time: assert it again
+#ifdef SMOOLY_CURSOR_CACHE
+    // The theme in use whose files aren't there (yet, or any more: a new version's vectors,
+    // a cleared cache): make them, then have the engine apply it again.
+    if (ok) {
+        const QString t = cursorTheme();
+        const auto n = smooly::cursorcache::need(t);
+        if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download) prepareTheme(t, false);
+    }
+#endif
     if (ok) {
         bool st = engine_->isStartupOn();
         { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.startup = st ? 1 : 0; }
@@ -381,9 +394,60 @@ QStringList Backend::cursorThemes() const {
 #ifdef SMOOLY_LINUX_CURSORS
     return smooly::cursors::themes();
 #else
-    QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t); return l;
+    QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t);
+#ifdef SMOOLY_CURSOR_CACHE
+    // The engine lists the themes whose files exist; smooly's own are drawn or downloaded
+    // when first picked, so they are offered before that too. Windows Default stays first.
+    for (auto& t : smooly::cursorcache::available()) if (!l.contains(t)) l << t;
+    if (l.size() > 2) std::sort(l.begin() + 1, l.end(), [](const QString& a, const QString& b) { return a.compare(b, Qt::CaseInsensitive) < 0; });
+#endif
+    return l;
 #endif
 }
+
+#ifdef SMOOLY_CURSOR_CACHE
+void Backend::prepareTheme(const QString& theme, bool select) {
+    using namespace smooly::cursorcache;
+    const int gen = ++*cursorGen_;
+    const Need n = need(theme);
+    setCursorWork(n == Need::Download ? QStringLiteral("Downloading the %1 cursors…").arg(theme)
+                                      : QStringLiteral("Drawing the %1 cursors…").arg(theme));
+    auto genRef = cursorGen_;
+    QPointer<Backend> self(this);
+    QThreadPool::globalInstance()->start([self, genRef, gen, theme, select, n] {
+        auto pct = std::make_shared<std::atomic<int>>(-1);
+        QString err;
+        const bool ok = prepare(theme, &err,
+            [self, genRef, gen, theme, pct](qint64 done, qint64 total) {
+                const int p = total > 0 ? int(done * 100 / total) : 0;
+                if (p == pct->exchange(p)) return;                        // only when the number changes
+                QMetaObject::invokeMethod(self, [self, genRef, gen, theme, p] {
+                    if (self && genRef->load() == gen) self->setCursorWork(QStringLiteral("Downloading the %1 cursors… %2 %").arg(theme).arg(p));
+                }, Qt::QueuedConnection);
+            },
+            [genRef, gen] { return genRef->load() != gen; });
+        (void)n;
+        QMetaObject::invokeMethod(self, [self, genRef, gen, theme, select, ok, err] {
+            if (!self || genRef->load() != gen) return;                  // a newer pick took over
+            self->setCursorWork({});
+            self->themesRev_++;
+            emit self->cursorThemesListChanged();
+            if (!ok) {
+                if (!err.isEmpty()) emit self->notify(err);
+                emit self->cursorThemeChanged();                         // the picker goes back to the theme in use
+                return;
+            }
+            if (select) {
+                { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.theme = WS(theme); }
+                emit self->cursorThemeChanged();
+                self->touched();
+            } else {
+                self->engine_->reapplyCursors();
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+#endif
 
 // Where the user's own cursor packs go: the engine and cursors_linux.cpp both look there.
 static QString userCursorDir() {
@@ -496,6 +560,12 @@ void Backend::applyCursors() {
 }
 QString Backend::cursorTheme() const { std::lock_guard<std::mutex> lk(g_mutex); return W(g_cfg.theme); }
 void Backend::setCursorTheme(const QString& t) {
+#ifdef SMOOLY_CURSOR_CACHE
+    ++*cursorGen_;                                     // any pick cancels one still being prepared
+    setCursorWork({});
+    const auto n = smooly::cursorcache::need(t);
+    if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download) { prepareTheme(t, true); return; }
+#endif
     { std::lock_guard<std::mutex> lk(g_mutex); if (g_cfg.theme == WS(t)) return; g_cfg.theme = WS(t); }
     emit cursorThemeChanged();
     touched();

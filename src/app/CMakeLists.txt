@@ -59,6 +59,21 @@ if(UNIX AND NOT APPLE)
     FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
 endif()
 
+# Windows ships smooly's cursor themes as vectors and draws (or, for the few without
+# vectors, downloads) their .cur / .ani files on first use (cursorcache.h). The code is
+# plain Qt; the option exists so other platforms can build it to test it.
+if(WIN32)
+  set(_cursor_cache_default ON)
+else()
+  set(_cursor_cache_default OFF)
+endif()
+option(SMOOLY_CURSOR_CACHE "Draw and download cursor themes on first use (Windows)" ${_cursor_cache_default})
+if(SMOOLY_CURSOR_CACHE)
+  target_sources(smooly PRIVATE cursorbuild.cpp cursorbuild.h cursorcache.cpp cursorcache.h)
+  target_compile_definitions(smooly PRIVATE SMOOLY_CURSOR_CACHE)
+  target_link_libraries(smooly PRIVATE Qt6::Network)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   include(GNUInstallDirs)
   target_sources(smooly PRIVATE cursors_linux.cpp cursors_linux.h)

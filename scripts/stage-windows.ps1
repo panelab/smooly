@@ -12,10 +12,13 @@
 #                              The runtime DLLs themselves go next to smooly.exe instead
 #                              (app-local deployment), so a PC without VC++ installed works.
 #   dxcompiler / dxil (14 MB)  the Direct3D 12 shader compiler; Qt Quick draws with D3D 11.
-#   qmltooling, tls, networkinformation, generic (TUIO touch), qjpeg, qgif
-#                              QML debugging, Qt's TLS and network status (WinSparkle has its
-#                              own HTTPS), TUIO touch, JPEG and GIF images.
-#   cursors\*\svg              the vector masters the Linux app reads; Windows uses .cur / .ani.
+#   qmltooling, networkinformation, generic (TUIO touch), qjpeg, qgif
+#                              QML debugging, network status, TUIO touch, JPEG and GIF images.
+#   cursors\*\Regular, Large, Extra-Large  (about 120 MB)
+#                              smooly's vector themes ship as vectors (cursors\*\svg) and the
+#                              app draws their .cur / .ani files on first use; the themes that
+#                              have no vectors are downloaded when first picked (packs.ini).
+#                              See src/app/cursorcache.h.
 param(
     [Parameter(Mandatory)] [string] $Build,
     [Parameter(Mandatory)] [string] $Stage,
@@ -31,7 +34,7 @@ if (Test-Path "$Build\src\app\WinSparkle.dll") { Copy-Item "$Build\src\app\WinSp
 
 windeployqt --release --qmldir src\app\qml --no-translations `
     --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw --no-compiler-runtime `
-    --skip-plugin-types qmltooling,tls,networkinformation,generic `
+    --skip-plugin-types qmltooling,networkinformation,generic `
     --exclude-plugins qjpeg,qgif `
     "$Stage\smooly.exe"
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed ($LASTEXITCODE)" }
@@ -45,13 +48,23 @@ Copy-Item "$($crt.FullName)\*.dll" $Stage
 foreach ($f in 'vc_redist.x64.exe', 'dxcompiler.dll', 'dxil.dll', 'd3dcompiler_47.dll', 'opengl32sw.dll') {
     if (Test-Path "$Stage\$f") { throw "$f was staged" }
 }
-foreach ($d in 'qmltooling', 'tls', 'networkinformation', 'generic') {
+if (-not (Test-Path "$Stage\tls")) { throw "tls\ is missing: theme downloads need it" }
+foreach ($d in 'qmltooling', 'networkinformation', 'generic') {
     if (Test-Path "$Stage\$d") { throw "$d\ was staged" }
 }
 
-# Cursor themes: the Windows files only.
-Copy-Item cursors $Stage -Recurse
-Get-ChildItem -Directory -Recurse "$Stage\cursors" -Filter svg | Remove-Item -Recurse -Force
+# Cursor themes: each vector theme's svg folder, the list of downloadable ones, the credits.
+New-Item -ItemType Directory -Force "$Stage\cursors" | Out-Null
+Copy-Item cursors\packs.ini, cursors\ATTRIBUTION.txt "$Stage\cursors"
+$vector = 0
+foreach ($t in Get-ChildItem -Directory cursors) {
+    if (Test-Path "$($t.FullName)\svg\index.ini") {
+        New-Item -ItemType Directory -Force "$Stage\cursors\$($t.Name)" | Out-Null
+        Copy-Item "$($t.FullName)\svg" "$Stage\cursors\$($t.Name)" -Recurse
+        $vector++
+    }
+}
+if ($vector -lt 10) { throw "only $vector vector cursor themes were staged" }
 Copy-Item README.md, LICENSE $Stage
 
 $mb = (Get-ChildItem -Recurse -File $Stage | Measure-Object Length -Sum).Sum / 1MB

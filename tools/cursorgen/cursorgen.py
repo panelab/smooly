@@ -710,7 +710,7 @@ def build_theme(theme: Theme):
     rs = roles_for(theme)
     index = [f"; {theme.name}: {theme.blurb}",
              "; Vector masters on a 32-unit grid. hotspot is in those units; delay in ms.",
-             "[theme]", f"name = {theme.name}", ""]
+             "[theme]", f"name = {theme.name}", f"blurb = {theme.blurb}", ""]
     boxes = {}
     for role in rs:
         boxes[role.key] = art_bbox(theme, role)
@@ -723,6 +723,13 @@ def build_theme(theme: Theme):
                   f"frames = {role.frames}"]
         if role.frames > 1:
             index.append(f"delay = {FRAME_JIFFIES * 1000 // 60}")
+        # What the Windows app needs to draw this theme's .cur / .ani files itself
+        # (src/app/cursorbuild.cpp): the file, and per size folder the transform onto the
+        # canvas and the hotspot it moves to.
+        index.append(f"file = {role.file}")
+        for folder, f in SIZE_FOLDERS:
+            tr, hot = size_transform(role, boxes[role.key], f)
+            index.append(f"win.{folder} = {tr}; {hot[0]!r},{hot[1]!r}")
         index.append("")
     with open(os.path.join(sdir, "index.ini"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(index))

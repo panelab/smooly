@@ -90,6 +90,30 @@ std::wstring cfgDir() {
     makeDir(dir);
     return dir;
 }
+std::wstring cursorCacheDir() {
+    static std::wstring dir;
+    if (!dir.empty()) return dir;
+    std::wstring home = envW("SMOOLY_HOME");
+#ifdef _WIN32
+    if (!home.empty()) dir = home + L"\\cursors-cache";
+    else {
+        std::wstring local = envW("LOCALAPPDATA");
+        if (local.empty()) local = envW("APPDATA");
+        makeDir(local + L"\\smooly");
+        dir = local + L"\\smooly\\cursors";
+    }
+#else
+    if (!home.empty()) dir = home + L"/cursors-cache";
+    else {
+        std::wstring x = envW("XDG_CACHE_HOME");
+        std::wstring base = (x.empty() ? envW("HOME") + L"/.cache" : x) + L"/smooly";
+        makeDir(base);
+        dir = base + L"/cursors";
+    }
+#endif
+    makeDir(dir);
+    return dir;
+}
 #ifdef _WIN32
 static const wchar_t kSep = L'\\';
 #else

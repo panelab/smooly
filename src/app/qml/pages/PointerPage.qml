@@ -92,6 +92,11 @@ Page {
         }
     }
     Caption {
+        visible: App.caps.cursorThemes && App.cursorWork !== ""
+        Layout.fillWidth: true
+        text: App.cursorWork
+    }
+    Caption {
         visible: App.caps.cursorThemes
         Layout.fillWidth: true
         text: "Add any Windows cursor pack (a folder of .cur and .ani files) you've downloaded. smooly lists it here"

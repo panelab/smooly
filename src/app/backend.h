@@ -12,6 +12,8 @@
 #include <QStringList>
 #include <QTimer>
 #include <QVariantMap>
+#include <algorithm>
+#include <atomic>
 #include <memory>
 #include "engine.h"
 
@@ -113,6 +115,9 @@ class Backend : public QObject {
     Q_PROPERTY(int activeProfile READ activeProfile NOTIFY profilesChanged)
     Q_PROPERTY(QString cursorTheme READ cursorTheme WRITE setCursorTheme NOTIFY cursorThemeChanged)
     Q_PROPERTY(int cursorThemesRevision READ cursorThemesRevision NOTIFY cursorThemesListChanged)
+    // What smooly is doing to make the chosen cursor theme ready ("Drawing Onyx…",
+    // "Downloading Amber… 40 %"); empty when nothing.
+    Q_PROPERTY(QString cursorWork READ cursorWork NOTIFY cursorWorkChanged)
     Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
     // Height of the macOS title bar the toolbar is drawn under (0 where there is a separate one).
@@ -168,6 +173,7 @@ public:
     // their own themes folder, then switch to it. Returns at once; the copy runs off the GUI thread.
     Q_INVOKABLE void addCursorPack();
     int cursorThemesRevision() const { return themesRev_; }
+    QString cursorWork() const { return cursorWork_; }
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;
     Q_INVOKABLE QString status() const;
@@ -205,6 +211,7 @@ signals:
     void editProfileChanged();
     void cursorThemeChanged();
     void cursorThemesListChanged();
+    void cursorWorkChanged();
     void frontAppChanged();
     void capturingChanged();
     void titleBarInsetChanged();
@@ -219,6 +226,12 @@ private:
     void applyCursors();          // Linux: build and switch to the chosen theme when it changed
     QString cursorsApplied_;      // theme|size last handed to cursors::apply
     int themesRev_ = 0;           // bumped when a pack is added, so QML re-reads the theme list
+    // Windows: draw or download a theme in the cache (cursorcache.h), then select it (a
+    // pick) or apply it again (the theme in use, at start). A newer call cancels an older one.
+    void prepareTheme(const QString& theme, bool select);
+    void setCursorWork(const QString& w) { if (w != cursorWork_) { cursorWork_ = w; emit cursorWorkChanged(); } }
+    QString cursorWork_;
+    std::shared_ptr<std::atomic<int>> cursorGen_ = std::make_shared<std::atomic<int>>(0);
 
     std::unique_ptr<smooly::Engine> engine_;
     SettingsMap* settings_ = nullptr;

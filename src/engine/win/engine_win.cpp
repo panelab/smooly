@@ -284,6 +284,7 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 #define WM_ENG_RULES    (WM_APP + 33)  // Engine::applyProfileRules
 #define WM_ENG_PREVIEW  (WM_APP + 34)  // Engine::previewPointerSpeed(wParam)
 #define WM_ENG_STOP     (WM_APP + 35)  // Engine::stop: tear the control thread down
+#define WM_ENG_CURSORS  (WM_APP + 36)  // Engine::reapplyCursors
 
 static int P(int v) { return (int)(v * S + 0.5); }   // scale a base-96 coordinate
 
@@ -999,9 +1000,13 @@ static bool dirExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
-static std::vector<std::wstring> themeBases() {   // where themes live, bundled first
+// Where themes live: bundled first, then the ones the app drew from vectors or downloaded
+// (cursorCacheDir: smooly ships the vectors, not the 100 MB of .cur / .ani drawn from them),
+// then the user's own packs.
+static std::vector<std::wstring> themeBases() {
     std::vector<std::wstring> v;
     v.push_back(exeDir() + L"\\cursors");
+    v.push_back(cursorCacheDir());
     wchar_t ad[MAX_PATH];
     if (GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH))
         v.push_back(std::wstring(ad) + L"\\smooly\\cursors");
@@ -1049,6 +1054,7 @@ static std::vector<std::wstring> scanThemes() {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
             std::wstring n = fd.cFileName;
             if (n == L"." || n == L".." || !looksLikeTheme(base + L"\\" + n)) continue;
+            if (n.size() > 9 && n.compare(n.size() - 9, 9, L".building") == 0) continue;   // the app is still writing it
             bool dup = false;
             for (auto& e : out) if (e == n) { dup = true; break; }
             if (!dup) out.push_back(n);
@@ -4291,6 +4297,7 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_ENG_SETTINGS: OnSettingsChanged(); return 0;
     case WM_ENG_MASTER: SetMaster(wParam != 0, true); return 0;
     case WM_ENG_RELOAD: OnReload(); return 0;
+    case WM_ENG_CURSORS: ReapplyTheme(); return 0;
     case WM_ENG_RULES: ApplyProfileRules(); return 0;
     case WM_ENG_PREVIEW: {   // a pointer-speed slider is being dragged: coalesced to the latest value
         int sp = g_previewSpeed.exchange(0);
@@ -4554,6 +4561,7 @@ public:
     void settingsChanged() override { if (!g_settingsPending.exchange(true)) post(WM_ENG_SETTINGS); }
     void setMaster(bool on) override { post(WM_ENG_MASTER, on ? 1 : 0); }
     void reloadAll() override { post(WM_ENG_RELOAD); }
+    void reapplyCursors() override { post(WM_ENG_CURSORS); }
     void setCapture(bool on) override {
         g_capture.store(on);
         // The wheel-mode button is only taken over (diverted) while it could be added.

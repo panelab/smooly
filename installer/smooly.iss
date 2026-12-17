@@ -57,6 +57,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [InstallDelete]
 ; The 0.x Win32 build shipped Inter for its hand-drawn UI; the Qt UI doesn't use it.
 Type: filesandordirs; Name: "{app}\fonts"
+; Up to 0.6.16 every cursor theme shipped as 120 MB of .cur / .ani files. They are drawn on
+; first use now (into %LOCALAPPDATA%\smooly\cursors), so the old copies go.
+Type: filesandordirs; Name: "{app}\cursors"
 Type: files; Name: "{commonstartup}\smooly.lnk"
 Type: files; Name: "{userstartup}\smooly.lnk"
 
@@ -67,5 +70,6 @@ Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: WizardSilen
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\smooly"
+Type: filesandordirs; Name: "{localappdata}\smooly"
 Type: files; Name: "{commonstartup}\smooly.lnk"
 Type: files; Name: "{userstartup}\smooly.lnk"
