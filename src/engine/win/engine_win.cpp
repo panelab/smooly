@@ -62,6 +62,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "pixscale.h"
 #include "draglock.h"
 #include "pacing.h"
+#include "lookupcache.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -281,13 +282,6 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 #define WM_ENG_RULES    (WM_APP + 33)  // Engine::applyProfileRules
 #define WM_ENG_PREVIEW  (WM_APP + 34)  // Engine::previewPointerSpeed(wParam)
 #define WM_ENG_STOP     (WM_APP + 35)  // Engine::stop: tear the control thread down
-
-// A top-level window of this process (the Qt settings window, its popups, the overlay).
-static bool isOwnWindow(HWND root) {
-    if (!root) return false;
-    DWORD pid = 0; GetWindowThreadProcessId(root, &pid);
-    return pid == GetCurrentProcessId();
-}
 
 static int P(int v) { return (int)(v * S + 0.5); }   // scale a base-96 coordinate
 
@@ -581,23 +575,31 @@ static std::wstring exeNameOf(HWND w) {
 
 // What a rule on the Apps list can match a window by.
 struct AppId { std::wstring exe, path, cls, title; };
-static AppId appIdOf(HWND w) {
+// An AppId from what the caller already has: an open process handle (or null) and the
+// window's class name.
+static AppId appIdFrom(HWND w, HANDLE proc, const wchar_t* cls) {
     AppId a;
-    if (!w) return a;
-    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
-    if (HANDLE h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+    if (proc) {
         wchar_t buf[MAX_PATH]; DWORD n = MAX_PATH;
-        if (QueryFullProcessImageNameW(h, 0, buf, &n)) {
+        if (QueryFullProcessImageNameW(proc, 0, buf, &n)) {
             a.path.assign(buf, n);
             size_t sl = a.path.find_last_of(L"\\/");
             a.exe = (sl == std::wstring::npos) ? a.path : a.path.substr(sl + 1);
         }
-        CloseHandle(h);
     }
-    wchar_t cls[128] = {}; GetClassNameW(w, cls, 127); a.cls = cls;
+    a.cls = cls;
     // Another process's window: GetWindowText reads the stored caption without sending
     // it a message, so a hung app can't stall the hook.
     wchar_t t[256] = {}; GetWindowTextW(w, t, 255); a.title = t;
+    return a;
+}
+static AppId appIdOf(HWND w) {
+    if (!w) return AppId();
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    HANDLE h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    wchar_t cls[128] = {}; GetClassNameW(w, cls, 127);
+    AppId a = appIdFrom(w, h, cls);
+    if (h) CloseHandle(h);
     return a;
 }
 static bool ruleMatches(const std::wstring& e, const AppId& a) {
@@ -1337,48 +1339,72 @@ static void launchInertia(ScrollAxis& ax, double vel /*units/ms*/, double cap) {
 
 // Everything the hook needs to know about the window under the cursor, resolved once
 // per top-level window. Hook thread only.
-//   prot  — elevated / protected process: injected wheel events can't reach it (UIPI),
-//           so swallowing its notches would kill scrolling (Task Manager, regedit,
-//           admin terminals). Pass raw input through instead.
-//   own   — smooly's own settings window.
-//   popup — a combo-box drop-down or a menu. Both move one item per wheel MESSAGE, not
-//           per 120 units, so a smoothed notch (a dozen small messages) jumped ~30 rows.
-//   excl  — exclusion bits for the app (1 scrolling, 2 buttons).
-struct RootInfo { HWND root = nullptr; bool prot = false, own = false, popup = false; int excl = 0; };
+//   prot:  elevated / protected process: injected wheel events can't reach it (UIPI),
+//          so swallowing its notches would kill scrolling (Task Manager, regedit,
+//          admin terminals). Pass raw input through instead.
+//   own:   smooly's own settings window.
+//   popup: a combo-box drop-down or a menu. Both move one item per wheel MESSAGE, not
+//          per 120 units, so a smoothed notch (a dozen small messages) jumped ~30 rows.
+//   shell: the taskbar (primary or secondary): clicks there always stay native.
+//   desk:  the desktop (Progman / WorkerW): never dragged as a window.
+//   excl:  exclusion bits for the app (1 scrolling, 2 buttons).
+struct RootInfo { HWND root = nullptr; DWORD pid = 0; bool prot = false, own = false, popup = false, shell = false, desk = false; int excl = 0; };
+
+// The expensive part: one class name, one OpenProcess (it answers both "protected?"
+// and "which exe?") and the Apps-list match.
+static RootInfo describeRoot(HWND root) {
+    RootInfo ri; ri.root = root;
+    GetWindowThreadProcessId(root, &ri.pid);
+    ri.own = ri.pid == GetCurrentProcessId();
+    wchar_t cls[128] = {}; GetClassNameW(root, cls, 127);
+    ri.popup = !lstrcmpW(cls, L"ComboLBox") || !lstrcmpW(cls, L"#32768");
+    ri.shell = !lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd");
+    ri.desk  = !lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW");
+    if (ri.pid && !ri.own) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ri.pid);
+        if (!h) ri.prot = (GetLastError() == ERROR_ACCESS_DENIED);
+        if (!ri.prot) ri.excl = exclFlagsFor(appIdFrom(root, h, cls));
+        if (h) CloseHandle(h);
+    }
+    return ri;
+}
+
 static RootInfo rootUnder(POINT pt) {
-    static RootInfo last; static int lastGen = 0;
-    static POINT    lastPt = { LONG_MIN, LONG_MIN };
-    static LONGLONG lastAt = 0;
     // WindowFromPoint is a desktop-wide hit test and by far the most expensive thing
     // on this hook's hot path — and a low-level hook that overruns LowLevelHooksTimeout
     // gets silently dropped by Windows (the "scrolling randomly went native" failure
     // the HookThread watchdog exists to paper over). Scrolling happens with a
-    // stationary cursor, so caching on the point removes the call from nearly every
-    // notch of a burst; the short expiry keeps us honest if the window under a parked
+    // near-stationary cursor, so a point within a couple of pixels of the last lookup
+    // reuses its answer; the short expiry keeps us honest if the window under a parked
     // cursor changes (a dialog opening, say).
-    LONGLONG now = nowTicks();
-    int gen = g_exclGen.load();
-    if (gen == lastGen && pt.x == lastPt.x && pt.y == lastPt.y && lastAt && ticksToMs(now - lastAt) < 200.0)
-        return last;
-    lastPt = pt; lastAt = now;
+    static smooly::PointMemo memo;
+    static RootInfo memoInfo;
+    // What each recently seen top-level window turned out to be. Moving between a few
+    // windows (editor, browser, terminal) no longer repeats the class name, OpenProcess
+    // and Apps-list match on every switch.
+    static smooly::SmallCache<HWND, RootInfo, 16> known;
+    static int knownGen = -1;
+    const double nowMs = ticksToMs(nowTicks());
+    const int gen = g_exclGen.load();
+    if (gen != knownGen) { known.clear(); memo.reset(); knownGen = gen; }   // the Apps list changed
+    if (memo.hit(pt.x, pt.y, nowMs, 2, 200.0)) return memoInfo;
     HWND w = WindowFromPoint(pt);
     HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-    if (root == last.root && gen == lastGen) return last;
-    lastGen = gen;
-    RootInfo ri; ri.root = root;
+    RootInfo ri;
     if (root) {
-        ri.own = isOwnWindow(root);
-        wchar_t cls[32] = {}; GetClassNameW(root, cls, 31);
-        ri.popup = !lstrcmpW(cls, L"ComboLBox") || !lstrcmpW(cls, L"#32768");
-        DWORD pid = 0; GetWindowThreadProcessId(root, &pid);
-        if (pid && pid != GetCurrentProcessId()) {
-            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (h) CloseHandle(h);
-            else ri.prot = (GetLastError() == ERROR_ACCESS_DENIED);
-            if (!ri.prot) ri.excl = exclFlagsFor(appIdOf(root));
+        RootInfo* c = known.find(root);
+        // A destroyed window answers pid 0, and a recycled handle almost always belongs
+        // to another process: either way the entry is stale.
+        DWORD pid = 0;
+        if (c) GetWindowThreadProcessId(root, &pid);
+        if (c && pid && pid == c->pid) ri = *c;
+        else {
+            ri = describeRoot(root);
+            if (ri.pid) known.put(root, ri); else known.erase(root);
         }
     }
-    last = ri;
+    memo.set(pt.x, pt.y, nowMs);
+    memoInfo = ri;
     return ri;
 }
 
@@ -1395,14 +1421,7 @@ static int btnFromMsg(WPARAM w, const MSLLHOOKSTRUCT* ms) {
 // Safety net for remapping the PRIMARY (left/right) buttons: a click over smooly's own
 // window or the shell (taskbar/tray) is never swallowed, so you can always reach the UI
 // (or the tray) to undo a mapping — plus the Ctrl+Alt+S hotkey always opens settings.
-static bool clickPassNative(POINT pt) {
-    HWND w = WindowFromPoint(pt);
-    if (!w) return false;
-    HWND root = GetAncestor(w, GA_ROOT);
-    if (isOwnWindow(root)) return true;     // the settings window (any of our own windows)
-    wchar_t cls[64] = {}; GetClassNameW(root, cls, 63);
-    return !lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd");
-}
+static bool clickPassNative(const RootInfo& ri) { return ri.own || ri.shell; }
 
 static void EmitWheel(bool horiz, int amount);   // defined with the other emitters
 static std::atomic<int> g_displayGen{0};          // bumped on WM_DISPLAYCHANGE (refresh-rate cache)
@@ -1559,15 +1578,10 @@ static int heldOther(int btn) {
 }
 // Move / resize the top-level window under `pt` (Alt + left drag, or a Move / Resize
 // drag action). Never the desktop, the taskbar, smooly itself or a maximized window.
-static bool wdBegin(POINT pt, int mode) {
-    HWND w = WindowFromPoint(pt);
-    HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-    if (!root || isOwnWindow(root) || IsZoomed(root)) return false;
-    wchar_t cls[64] = {}; GetClassNameW(root, cls, 63);
-    if (!lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Shell_TrayWnd")
-        || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd")) return false;
-    g_wd.w = root; g_wd.p = pt; g_wd.mode = mode;
-    GetWindowRect(root, &g_wd.r);
+static bool wdBegin(const RootInfo& ri, POINT pt, int mode) {
+    if (!ri.root || ri.own || ri.shell || ri.desk || IsZoomed(ri.root)) return false;
+    g_wd.w = ri.root; g_wd.p = pt; g_wd.mode = mode;
+    GetWindowRect(ri.root, &g_wd.r);
     return true;
 }
 static void wdMove(POINT pt) {
@@ -1895,7 +1909,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                     else if (da == 11 || da == 12) {  // Move / Resize window: the window follows the pointer
-                        if (first) { POINT pp = { g_pressX, g_pressY }; if (wdBegin(pp, da == 11 ? 1 : 2)) wdMove(ms->pt); }
+                        if (first) { POINT pp = { g_pressX, g_pressY }; if (wdBegin(rootUnder(pp), pp, da == 11 ? 1 : 2)) wdMove(ms->pt); }
                         break;
                     }
                     if (follows) {
@@ -1931,24 +1945,34 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_glideWheel) stopGlideLocked();
         }
-        // Safety: never swallow a click over our own UI or the shell. That keeps the
-        // settings reachable whatever is mapped, and lets the capture box see every button.
-        if (clickPassNative(ms->pt)) break;
         const int mods = modMask();
         const bool altDrag = btn == 1 && g_cfg.altDrag && mods == 4 && !g_pBtn.load();
-        bool hasMap = false;
-        { std::lock_guard<std::mutex> lock(g_mutex); for (auto& m : g_maps) if (m.button == btn) { hasMap = true; break; } }
+        const int with = heldOther(btn);
+        // Only a press something could act on pays for the window under the cursor: a
+        // mapping that captures it, Alt + drag, or a click-selection gesture. A plain
+        // left or right click goes straight through without a hit test.
+        bool hasMap = false, captures = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            for (auto& m : g_maps) if (m.button == btn) { hasMap = true; break; }
+            if (BtnMap* m = hasMap ? mapAt(pickMap(btn, mods, with)) : nullptr)
+                captures = m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD] || m->act[T_REL] || m->drag || m->scroll;
+        }
+        const bool gesture = wParam == WM_LBUTTONDOWN && g_cfg.gestures && (g_cHeld.load() || (mods & 4));
+        if (!captures && !altDrag && !gesture) break;
+        const RootInfo ri = rootUnder(ms->pt);
+        // Safety: never swallow a click over our own UI or the shell. That keeps the
+        // settings reachable whatever is mapped, and lets the capture box see every button.
+        if (clickPassNative(ri)) break;
         // The app under the cursor opted out of button remaps (CAD, Blender, games...):
-        // the press stays native, and so does its release (g_pBtn is never set). Only
-        // looked up when something could act on this press: it costs a window hit test.
-        const bool exclBtns = (hasMap || altDrag) && (rootUnder(ms->pt).excl & 2) != 0;
+        // the press stays native, and so does its release (g_pBtn is never set).
+        const bool exclBtns = (hasMap || altDrag) && (ri.excl & 2) != 0;
         // Alt + left drag moves (or resizes) the window under the pointer, from anywhere
         // in it, the way Linux desktops do.
         if (altDrag && !exclBtns) {
-            if (wdBegin(ms->pt, g_cfg.altDrag)) { g_wdAlt = true; g_maskKey.store(true); wakeAnim(); return 1; }
+            if (wdBegin(ri, ms->pt, g_cfg.altDrag)) { g_wdAlt = true; g_maskKey.store(true); wakeAnim(); return 1; }
         }
         if (exclBtns) break;
-        const int with = heldOther(btn);
         bool managed = false, pressFire = false, needFlush = false;
         int  pressAct = 0, pressCombo = 0; std::wstring pressText;
         {
