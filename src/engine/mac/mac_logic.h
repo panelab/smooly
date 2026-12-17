@@ -5,6 +5,7 @@
 //   GestureEase a pinch or rotation from wheel notches or a drag, eased over the frames
 //   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
 //   FramePacer when each frame of a glide goes out, against the display's vsync
+//   linkPeriod / IdleGrace / displayAt  the frame loop's period, idle frames and refresh rate
 //   pickMap    which BtnMap a press belongs to
 //   HoverCache when to ask again which window the pointer is over; rulePid: whose rules apply
 //   gestSlot   which flick slot a Gesture drag lands in
@@ -16,8 +17,10 @@
 // moves down), axis 2 positive = scroll left (content moves right).
 #pragma once
 #include <cmath>
+#include <cstdint>
 #include <vector>
 #include "config.h"
+#include "pacing.h"
 
 namespace smooly { namespace mac {
 
@@ -131,6 +134,11 @@ struct NotchOut {
     }
 };
 
+struct PxRect {
+    double x = 0, y = 0, w = 0, h = 0;
+    bool has(double px, double py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+};
+
 // ---- frames locked to the display -------------------------------------------------------
 // When each frame of a glide goes out, given the display link's vsync times.
 //
@@ -182,22 +190,88 @@ struct FramePacer {
     // A vsync at `g`, period `p`. Returns the slot of the next frame (it may be `now` or
     // just past: run it at once) and the time that frame steps the physics by in *dt.
     double next(double g, double p, double now, double* dt) {
-        const double q = p * 0.25;
-        anchor = g + 3.0 * q; anchorP = p; anchorAt = now;
+        anchor = g + 0.75 * p; anchorP = p; anchorAt = now;
+        return after(now, dt);
+    }
+    // The slot the next frame should go out at, from what is known before any vsync: a glide
+    // that starts with a slot known need not wait for the link's first vsync (after a pause
+    // that can take a frame or more) to know where its next frame goes. 0 = no slot known.
+    // The same answer next() gives when that vsync comes, unless the link has moved.
+    double predict(double now, double p, double* dt) const {
+        if (!(anchorP > 0.0) || std::fabs(p - anchorP) >= 0.01 * p || now < anchorAt || now - anchorAt >= kKeepMs) return 0.0;
+        return after(now, dt);
+    }
+private:
+    double after(double now, double* dt) const {
+        const double p = anchorP, q = p * 0.25;
         const double late = q - slack(p);            // how far past a slot a frame may still go out
         double s;
         if (!locked) {
             s = anchor + std::ceil((last + 2.0 * q - anchor) / p) * p;   // half a period after the frame sent at once, at least
-            while (s + late <= now) s += p;
+            s = catchUp(s, now, late, p);
             *dt = p;                                 // the frame sent at once stepped one period too
         } else {
             s = anchor + std::ceil((last + 3.0 * q - anchor) / p) * p;   // one period on (1.5 if the link moved half a period)
-            while (s + late <= now) s += p;          // missed it: the physics steps the time that passed
+            s = catchUp(s, now, late, p);            // missed it: the physics steps the time that passed
             *dt = s - last;
         }
         return s;
     }
+    // The first of s + k periods that is not more than `late` behind `now`. Closed form: a
+    // vsync time from far away (a bad timestamp) must not turn into a loop of millions.
+    static double catchUp(double s, double now, double late, double p) {
+        if (s + late > now) return s;
+        s += (std::floor((now - late - s) / p) + 1.0) * p;
+        while (s + late <= now) s += p;              // rounding: at most once more
+        return s;
+    }
 };
+
+// The period a display link reports for a vsync, made safe to pace by. A CADisplayLink's
+// targetTimestamp - timestamp is 0 or wild on the first callback after a resume and when the
+// screen sleeps; a CVDisplayLink's period is 0 while it has no timing. Anything outside 24 to
+// 250 Hz is taken as a glitch and the display's own rate (`nominal`, ms) stands in for it.
+// A real change (a ProMotion panel held at 60 in Low Power Mode) is inside the range and kept.
+static const double kLinkMinMs = 1000.0 / 250.0, kLinkMaxMs = 1000.0 / 24.0;
+inline double linkPeriod(double reported, double nominal) {
+    if (std::isfinite(reported) && reported >= kLinkMinMs && reported <= kLinkMaxMs) return reported;
+    return nominal > 0.0 ? nominal : 1000.0 / 60.0;
+}
+
+// Frames with nothing to send. A drag that the frame loop serves (Precision, Move or Resize
+// window, a Dock swipe, a held pinch or rotation, a pan) has frames where the hand sent no
+// report: a mouse at 125 Hz on a 120 Hz screen skips one every few frames, a slow hand many.
+// Stopping the loop on the first of them pauses the display link, and the next report
+// resumes it and waits for its first vsync again. So while such a drag is live the loop
+// runs through `graceMs` of empty frames before it stops; anything else stops at once.
+static const double kIdleGraceMs = 100.0;
+struct IdleGrace {
+    double idle = 0.0;       // ms of empty frames in a row
+    bool keep(bool moved, bool interactive, double dt, double graceMs) {
+        if (moved) { idle = 0.0; return true; }
+        if (!interactive) { idle = 0.0; return false; }
+        idle += dt;
+        if (idle < graceMs) return true;
+        idle = 0.0;
+        return false;
+    }
+    void reset() { idle = 0.0; }
+};
+
+// The refresh rate the frame loop paces at for each display, worked out on the main thread
+// when the screens change, so starting a glide asks the window server nothing.
+//   maxFps   NSScreen.maximumFramesPerSecond (macOS 12+): a ProMotion panel's 120, where its
+//            display mode says 0
+//   modeHz   CGDisplayModeGetRefreshRate: right for most external displays, 0 for built-in panels
+inline double screenHz(double maxFps, double modeHz) {
+    return frameHz(maxFps >= 1.0 ? maxFps : modeHz, 60.0);
+}
+struct DisplayRate { uint32_t id = 0; PxRect b; double hz = 60.0; };
+// The display containing (x, y), global display coordinates; null if none does.
+inline const DisplayRate* displayAt(const std::vector<DisplayRate>& ds, double x, double y) {
+    for (const DisplayRate& d : ds) if (d.b.has(x, y)) return &d;
+    return nullptr;
+}
 
 // The map a press belongs to: the most specific one whose modifiers and chord partner
 // match (Ctrl + Back beats Back). Plain left and right are never managed on macOS (only
@@ -308,10 +382,6 @@ inline double swipeExitVelocity(double prog, double vel, bool completes) {
 // The pointer moves at `f` of the hand while the button is held, sub-pixel travel kept so a
 // slow hand still gets somewhere. It may cross onto another display but never off them all:
 // a step that would leave every display stops at the edge of the one it is on.
-struct PxRect {
-    double x = 0, y = 0, w = 0, h = 0;
-    bool has(double px, double py) const { return px >= x && py >= y && px < x + w && py < y + h; }
-};
 struct PrecisePointer {
     static const int kMaxDisplays = 8;
     double x = 0.0, y = 0.0;

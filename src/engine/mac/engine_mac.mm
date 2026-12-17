@@ -868,6 +868,8 @@ private:
     void vsyncThreadStart();
     void vsyncThreadStop();
     void rebuildLinks();                       // main thread
+    void refreshDisplays();                    // main thread: m_rates, m_mainH
+    double refreshHz(CGDirectDisplayID* display);   // frameQ: from m_rates, no window server call
     // --- rules
     void onFront(NSRunningApplication* app);   // main thread
     void refreshFront();
@@ -928,7 +930,9 @@ private:
     enum : int { kSrcNone = 0, kSrcLink, kSrcCv, kSrcTimer };
     int        m_frameSrc = kSrcNone;        // frameQ: what drives the frames of this glide
     uint32_t   m_frameDisplay = 0;           // frameQ: the display whose link that is
-    FramePacer m_pacer;                      // frameQ
+    mac::FramePacer m_pacer;                 // frameQ (pacing.h has a FramePacer of its own)
+    double     m_framePeriod = 1000.0 / 60.0;   // frameQ: the display's own period (ms) for this glide
+    IdleGrace  m_grace;                      // frameQ: empty frames ridden out during a drag
     double     m_slotAt = 0.0, m_slotDt = 0.0;   // frameQ: the armed slot (0 = none) and its physics step
     double     m_watchAt = 0.0;              // frameQ: when the timer fires as the watchdog (no slot armed)
     double     m_lastPost = 0.0;             // frameQ: when the last frame ran (uptime ms)
@@ -944,6 +948,8 @@ private:
     NSMutableDictionary* m_links = nil;      // vsync thread: display id -> CADisplayLink
     std::mutex           m_linkMx;
     std::vector<uint32_t> m_linkIds;         // m_linkMx
+    std::vector<DisplayRate> m_rates;        // m_linkMx: each display's place and refresh rate (refreshDisplays)
+    std::atomic<double>  m_ptX{-1e9}, m_ptY{-1e9};   // where the taps last saw the pointer (-1e9: not yet)
     id                   m_screenObs = nil;  // main thread
     dispatch_source_t m_acTimer = nil;       // actQ: auto-click
     std::atomic<bool> m_frameOn{false};
@@ -1151,7 +1157,7 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     CGEventTapEnable(m_moveTap, false);
     if (m_watchTap) CGEventTapEnable(m_watchTap, false);
     m_moveOn = false; m_watchOn.store(false); m_tapSyncQueued.store(false);
-    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
+    refreshDisplays();
     refreshSysDblClick();
     m_hover = HoverCache{}; m_winPid.clear(); m_pidAsked.clear(); m_appsAsked = -1;
     m_apps = buildApps();   // in place before the tap sees its first event
@@ -1281,6 +1287,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;   // our own
     const int mods = modsOf(CGEventGetFlags(ev));
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
 
     if (type == kCGEventFlagsChanged) {
         // A modifier pressed mid-glide (or releasing a Smooth Zoom modifier) stops the glide.
@@ -1518,6 +1525,7 @@ CGEventRef MacEngine::onWatch(CGEventType type, CGEventRef ev) {   // tap thread
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
     if (!m_glideWheel.load() || m_pBtn.load() || m_capBtn.load()) { updateMoveTap(); return ev; }   // normally off already
     glideMoved((int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX), (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY));
     return ev;
@@ -1540,6 +1548,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
     int dx = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX);
     int dy = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY);
     const int pb = m_pBtn.load();
@@ -2643,6 +2652,8 @@ void MacEngine::performSystem(int a) {   // actQ
 //   macOS 12, 13   a CVDisplayLink, started and stopped per glide. Its first callback takes
 //                  5 to 13 ms and its timestamps wander by half a millisecond, so it is second.
 //   neither        the dispatch timer below, at the display's nominal rate, not locked to it.
+// The rate is worked out per display on the main thread when the screens change
+// (refreshDisplays): a ProMotion panel's display mode says 0 Hz, NSScreen says 120.
 // SMOOLY_FRAME_SOURCE=cv / timer picks the second or third by hand (to compare, and the only
 // way to run them on a newer macOS).
 //
@@ -2653,7 +2664,8 @@ void MacEngine::performSystem(int a) {   // actQ
 // frameQ arms a one-shot timer for the slot; the frame runs when it fires. The same timer,
 // armed further out, is the watchdog: a link that goes quiet mid-glide (its screen went
 // away or to sleep) hands the rest of the glide to the dispatch timer.
-static double refreshHz(CGDirectDisplayID* display) {
+// The slow way, for a display refreshDisplays hasn't seen yet: window server calls.
+static double refreshHzSlow(CGDirectDisplayID* display) {
     CGPoint p = cursorPos();
     CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
     CGGetDisplaysWithPoint(p, 1, &d, &n);
@@ -2663,6 +2675,36 @@ static double refreshHz(CGDirectDisplayID* display) {
     if (hz < 1.0) hz = 60.0;   // built-in panels report 0
     *display = d;
     return hz < 60.0 ? 60.0 : hz > 240.0 ? 240.0 : hz;
+}
+void MacEngine::refreshDisplays() {   // main thread
+    std::vector<DisplayRate> rs;
+    @autoreleasepool {
+        for (NSScreen* sc in [NSScreen screens]) {
+            NSNumber* n = sc.deviceDescription[@"NSScreenNumber"];
+            if (!n) continue;
+            DisplayRate r;
+            r.id = n.unsignedIntValue;
+            const CGRect b = CGDisplayBounds(r.id);
+            r.b = PxRect{ b.origin.x, b.origin.y, b.size.width, b.size.height };
+            double modeHz = 0.0;
+            if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(r.id)) { modeHz = CGDisplayModeGetRefreshRate(m); CGDisplayModeRelease(m); }   // Copy: released here
+            r.hz = screenHz((double)sc.maximumFramesPerSecond, modeHz);   // macOS 12+
+            rs.push_back(r);
+        }
+    }
+    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
+    std::lock_guard<std::mutex> l(m_linkMx);
+    m_rates = std::move(rs);
+}
+// The display the pointer is on (where the taps last saw it) and its rate.
+double MacEngine::refreshHz(CGDirectDisplayID* display) {   // frameQ
+    double x = m_ptX.load(std::memory_order_relaxed), y = m_ptY.load(std::memory_order_relaxed);
+    if (x < -1e8) { const CGPoint p = cursorPos(); x = p.x; y = p.y; }
+    {
+        std::lock_guard<std::mutex> l(m_linkMx);
+        if (const DisplayRate* r = displayAt(m_rates, x, y)) { *display = r->id; return r->hz; }
+    }
+    return refreshHzSlow(display);
 }
 static int frameSourcePref() {   // 0 = the best there is, else a kSrc value forced by hand
     static const int v = [] {
@@ -2679,6 +2721,8 @@ void MacEngine::startFrames() {   // frameQ
     if (m_frameSrc != kSrcNone) return;
     CGDirectDisplayID d = 0;
     const double period = 1000.0 / refreshHz(&d);
+    m_framePeriod = period;
+    m_grace.reset();
     const double now = machMs();
     // A notch that came in as the last glide ended: its final frame is less than a frame
     // old, and a first frame now would be two in one.
@@ -2693,13 +2737,19 @@ void MacEngine::startFrames() {   // frameQ
     m_frameSrc = src;
     if (d != m_frameDisplay) { m_frameDisplay = d; m_pacer.forget(); }
     // The first frame moves at once, or waits a few ms for its slot (FramePacer says which).
-    double slot = 0.0;
+    // A frame that moved at once, or one less than a period ago (not fresh), is followed by
+    // the slot after it when a slot is known, instead of waiting for the link's first vsync
+    // after the resume, which can take a frame or more.
+    double slot = 0.0, dt = period;
     if (fresh && m_pacer.begin(now, period, &slot)) {
         m_lastPost = now;
         if (!frameStep(period)) { stopFrames(); return; }
+        slot = m_pacer.predict(now, period, &dt);
+    } else if (!fresh) {
+        slot = m_pacer.predict(now, period, &dt);
     }
     m_vsyncAt = now;
-    m_slotAt = slot; m_slotDt = period;
+    m_slotAt = slot; m_slotDt = slot != 0.0 ? std::min(dt, 100.0) : period;
     armSlot(slot);      // 0 = the watchdog, until the first vsync
 }
 void MacEngine::stopFrames(bool again) {   // frameQ
@@ -2771,7 +2821,7 @@ void MacEngine::vsyncThreadStop() {
 // the main thread; it then lives on the vsync thread's run loop.
 void MacEngine::rebuildLinks() {   // main thread
     if (!m_running.load() || !m_vsRl) return;
-    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
+    refreshDisplays();
     if (@available(macOS 14.0, *)) {
         NSMutableDictionary* fresh = [NSMutableDictionary dictionary];
         for (NSScreen* s in [NSScreen screens]) {
@@ -2838,6 +2888,8 @@ void MacEngine::vsyncTick(uint32_t display, double g, double period) {   // fram
     if ((m_frameSrc != kSrcLink && m_frameSrc != kSrcCv) || display != m_frameDisplay) return;   // a straggler
     double dt = 0.0;
     const double now = machMs();
+    if (!(std::fabs(g - now) < 1000.0)) return;   // a vsync time nowhere near now is a bad timestamp: the watchdog decides
+    period = linkPeriod(period, m_framePeriod);   // a 0 or wild period (first tick after a resume) would misplace every slot
     m_vsyncAt = now;
     const double at = m_pacer.next(g, period, now, &dt);
     m_slotAt = at; m_slotDt = dt > 100.0 ? 100.0 : dt;   // clamp hiccups, as the timer does
@@ -2877,7 +2929,7 @@ void MacEngine::startTimer() {   // frameQ
     const double hz = refreshHz(&d);
     m_frameSrc = kSrcTimer;
     m_lastFrame = nowMs();
-    m_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, m_frameQ);
+    m_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);   // no coalescing
     const uint64_t iv = (uint64_t)(NSEC_PER_SEC / hz);
     dispatch_source_set_timer(m_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)iv), iv, 0);
     dispatch_source_set_event_handler(m_timer, ^{ timerTick(); });
@@ -2985,7 +3037,12 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         warped = true;
     }
     const bool windowing = winFrame();
-    return going || gesturing || swiping || warped || windowing;
+    const bool moved = going || gesturing || swiping || warped || windowing;
+    // A drag the frame loop serves rides out the frames where the hand sent nothing, so the
+    // display link isn't paused and resumed every few frames (IdleGrace).
+    const bool interactive = m_precOn.load() || m_winMode.load() != 0 || m_panActive.load() || m_sw.live || swMotion != 0
+                             || (m_gest.active && ghold == kGestHeld);
+    return m_grace.keep(moved, interactive, dt, kIdleGraceMs);
 }
 
 // ======================================================================= settings

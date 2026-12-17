@@ -329,7 +329,6 @@ int main() {
         }
         CHECK(sync == 1, "drifting hand: one lookup on the tap thread in 2 s (got %d)", sync);
 
-
         CHECK(cgToAppKitY(0, 982) == 982 && cgToAppKitY(982, 982) == 0 && cgToAppKitY(100, 982) == 882, "top-left y to bottom-left y");
         CHECK(cgToAppKitY(-200, 982) == 1182, "a display above the main one");
 
@@ -417,6 +416,70 @@ int main() {
             CHECK(std::fabs(s6 - (s5 + 2401 * p)) < 1e-6 && dt == p, "and the next frame is the slot after it");
             CHECK(pc.begin(s5 + 2 * FramePacer::kKeepMs, p, &slot) && pc.anchorP == 0.0, "too long ago: the slot is forgotten");
             pc.next(0.0, p, 0.2, &dt); CHECK(pc.begin(50.0, 1000.0 / 60.0, &slot) && pc.anchorP == 0.0, "another refresh rate: forgotten");
+        }
+        // predict: where the next frame goes before the link's first vsync after a resume.
+        {
+            const double p = 1000.0 / 120.0, q = p / 4; FramePacer pc; double slot = 0, dt = 0, pdt = 0;
+            CHECK(pc.predict(100.0, p, &pdt) == 0.0, "no slot known: nothing to predict");
+            pc.begin(100.0, p, &slot);
+            double s = pc.next(104.0, p, 104.2, &dt); pc.ran(s);
+            // A notch less than a frame after the last frame (startFrames' !fresh case).
+            const double t = s + 0.4 * p;
+            const double ps = pc.predict(t, p, &pdt);
+            CHECK(std::fabs(ps - (s + p)) < 1e-9 && std::fabs(pdt - p) < 1e-9, "after a frame at a slot: the next slot, one period of physics (%.3f)", ps);
+            CHECK(pc.next(104.0 + p, p, t + 0.1, &dt) == ps && dt == pdt, "and the link's vsync then agrees with it");
+            CHECK(pc.predict(t, 1000.0 / 60.0, &pdt) == 0.0, "another rate: no prediction");
+            CHECK(pc.predict(t + 2 * FramePacer::kKeepMs, p, &pdt) == 0.0, "too old: no prediction");
+            // A first frame sent at once with a slot known: the next frame is the slot at least
+            // half a period on, not the 100 ms watchdog.
+            FramePacer pb; pb.begin(100.0, p, &slot); s = pb.next(104.0, p, 104.2, &dt); pb.ran(s);
+            const double t2 = s + 600 * p + 0.1 * p;          // just after a slot: goes at once
+            CHECK(pb.begin(t2, p, &slot), "goes at once");
+            const double s2 = pb.predict(t2, p, &pdt);
+            CHECK(s2 - t2 >= 2 * q - 1e-9 && s2 - t2 <= p + 1e-9 && std::fabs(pdt - p) < 1e-9, "predicted 1/2 to 1 period on (%.3f ms)", s2 - t2);
+            CHECK(std::fabs(std::fmod(s2 - s, p)) < 1e-6 || std::fabs(std::fmod(s2 - s, p) - p) < 1e-6, "on the slot grid");
+            // A vsync from far away (a bad timestamp) costs no loop and still lands just ahead.
+            FramePacer pf; pf.begin(1e8, p, &slot);
+            const double sf = pf.next(0.0, p, 1e8, &dt);
+            CHECK(sf + (q - FramePacer::slack(p)) > 1e8 && sf - 1e8 <= p + 1e-6, "a vsync time near 0 at uptime 1e8 ms: the next slot just ahead (%.3f)", sf - 1e8);
+        }
+        // linkPeriod: glitches fall back to the display's rate, real rates stay.
+        {
+            const double n = 1000.0 / 120.0;
+            CHECK(linkPeriod(n, n) == n && linkPeriod(1000.0 / 60.0, n) == 1000.0 / 60.0, "real periods kept (ProMotion held at 60 too)");
+            CHECK(linkPeriod(0.0, n) == n && linkPeriod(-3.0, n) == n && linkPeriod(250.0, n) == n, "0, negative, a quarter second: nominal");
+            CHECK(linkPeriod(std::nan(""), n) == n && linkPeriod(INFINITY, n) == n, "not finite: nominal");
+            CHECK(std::fabs(linkPeriod(0.0, 0.0) - 1000.0 / 60.0) < 1e-12, "no nominal either: 60 Hz");
+            CHECK(linkPeriod(1000.0 / 240.0, n) == 1000.0 / 240.0 && linkPeriod(1000.0 / 30.0, n) == 1000.0 / 30.0, "240 and 30 Hz are real");
+        }
+        // IdleGrace: interactive drags ride out empty frames, glides stop at once.
+        {
+            IdleGrace g; const double dt = 1000.0 / 120.0;
+            CHECK(g.keep(true, false, dt, kIdleGraceMs) && !g.keep(false, false, dt, kIdleGraceMs), "a glide stops on its first empty frame");
+            int kept = 0;
+            while (g.keep(false, true, dt, kIdleGraceMs) && kept < 1000) kept++;
+            CHECK(kept == (int)std::ceil(kIdleGraceMs / dt) - 1 || kept == (int)std::ceil(kIdleGraceMs / dt), "a drag keeps going ~%.0f ms of empty frames (%d frames)", kIdleGraceMs, kept);
+            for (int i = 0; i < 5; i++) g.keep(false, true, dt, kIdleGraceMs);
+            CHECK(g.keep(true, true, dt, kIdleGraceMs) && g.idle == 0.0, "a report resets the grace");
+            // A 125 Hz mouse on a 120 Hz screen: the loop never stops mid-drag.
+            bool stopped = false; double t = 0, nextReport = 0; IdleGrace h;
+            for (int f = 0; f < 1200; f++) {
+                t += dt; bool moved = false;
+                while (nextReport <= t) { moved = true; nextReport += 8.0; }
+                if (!h.keep(moved, true, dt, kIdleGraceMs)) stopped = true;
+            }
+            CHECK(!stopped, "125 Hz reports on a 120 Hz loop: no stop and restart");
+        }
+        // screenHz / displayAt: the rate cached per display.
+        {
+            CHECK(screenHz(120, 0) == 120 && screenHz(0, 0) == 60 && screenHz(0, 144) == 144, "ProMotion 120 where the mode says 0; nothing known: 60");
+            CHECK(screenHz(60, 59.94) == 60 && screenHz(500, 0) == 240 && screenHz(24, 0) == 60, "kept in 60..240");
+            std::vector<DisplayRate> ds(2);
+            ds[0].id = 1; ds[0].b = { 0, 0, 1512, 982 }; ds[0].hz = 120;
+            ds[1].id = 2; ds[1].b = { 1512, -200, 2560, 1440 }; ds[1].hz = 60;
+            CHECK(displayAt(ds, 10, 10) && displayAt(ds, 10, 10)->id == 1, "built-in");
+            CHECK(displayAt(ds, 1600, -100) && displayAt(ds, 1600, -100)->id == 2, "external, above the main one's top");
+            CHECK(!displayAt(ds, -5, 10) && !displayAt(ds, 1511.5, 1000), "off every display: none");
         }
     }
 
