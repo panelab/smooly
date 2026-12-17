@@ -4049,6 +4049,26 @@ static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// Windows 11 can run a background process under EcoQoS (efficient cores, lower clocks)
+// and, once none of its windows is visible (smooly's normal state in the tray), stop
+// honouring its timeBeginPeriod(1), so timed waits round up to the default 15.6 ms
+// tick. Both land on the hook and the frame loop. Opt the process out of both. SetProcessInformation is
+// Windows 8+, and ProcessPowerThrottling 1709+ (IGNORE_TIMER_RESOLUTION Windows 11), so
+// it is looked up at run time and an older Windows simply keeps its default.
+static void OptOutOfPowerThrottling() {
+    struct ThrottleState { ULONG Version, ControlMask, StateMask; };   // PROCESS_POWER_THROTTLING_STATE
+    const int kProcessPowerThrottling = 4;                            // PROCESS_INFORMATION_CLASS
+    const ULONG kExecutionSpeed = 0x1, kIgnoreTimerResolution = 0x4;
+    typedef BOOL (WINAPI *SetInfoFn)(HANDLE, int, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto set = k32 ? (SetInfoFn)(void*)GetProcAddress(k32, "SetProcessInformation") : nullptr;
+    if (!set) return;
+    ThrottleState st = { 1, kExecutionSpeed | kIgnoreTimerResolution, 0 };   // StateMask 0: never throttle
+    if (set(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st))) return;
+    st.ControlMask = kExecutionSpeed;   // Windows 10 rejects the Windows 11 flag: keep what it knows
+    set(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st));
+}
+
 // ---------------------------------------------------------------- control thread
 static std::atomic<int> g_previewSpeed{0};   // latest previewPointerSpeed value not yet applied (0 = none)
 static HMODULE g_wtsLib = nullptr;
@@ -4328,6 +4348,7 @@ public:
         g_capture.store(false); g_capMode.store(false);
         g_updQuietDone.store(false); g_settingsPending.store(false); g_previewSpeed.store(0);
         LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart;
+        OptOutOfPowerThrottling();
         HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
         S = g_dpi / 96.0;
 
