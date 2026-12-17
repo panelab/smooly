@@ -36,8 +36,9 @@ Page {
         }
         HoverHandler {
             id: capHover
+            property real since: 0     // when the pointer came in
             onHoveredChanged: {
-                if (hovered) capture.sendRect()
+                if (hovered) { capture.sendRect(); since = Date.now() }
                 App.capturing = hovered
             }
             onPointChanged: if (hovered) capture.sendRect()
@@ -48,12 +49,26 @@ Page {
             enabled: capHover.hovered
             function onContentYChanged() { capture.sendRect() }
         }
-        // A plain left or right click is never captured (it reaches this field like any
-        // click): say why nothing was added rather than doing nothing.
-        TapHandler {
-            acceptedButtons: Qt.LeftButton | Qt.RightButton
-            acceptedModifiers: Qt.NoModifier
-            onTapped: (pt, button) => App.buttons.addCaptured(button === Qt.RightButton ? 2 : 1)
+        // The engine takes every press this field can add before the window sees it. What
+        // still arrives here: a plain left or right click, which is never added (say why
+        // rather than doing nothing), or a press smooly didn't receive at all, which the
+        // model still adds while saying why.
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton | Qt.BackButton | Qt.ForwardButton
+            readonly property int keys: Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier
+            onPressed: (m) => {
+                if (m.button === Qt.LeftButton || m.button === Qt.RightButton) {
+                    if (!(m.modifiers & keys)) return
+                }
+                // A press in the same instant the pointer came in can beat the engine's capture
+                // switch: add it without blaming the engine.
+                App.buttons.addFromWindow(m.button, m.modifiers & keys, Date.now() - capHover.since > 250)
+            }
+            onClicked: (m) => {
+                if ((m.button === Qt.LeftButton || m.button === Qt.RightButton) && !(m.modifiers & keys))
+                    App.buttons.addCaptured(m.button === Qt.RightButton ? 2 : 1)
+            }
         }
         Component.onDestruction: App.capturing = false
     }
