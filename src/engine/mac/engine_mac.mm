@@ -886,6 +886,8 @@ private:
     std::thread        m_thread;
     bool               m_moveOn = false;     // tap thread
     std::atomic<bool>  m_tapAlive{false};
+    std::atomic<unsigned> m_tapTimeouts{0};  // times macOS switched a tap off for answering too slowly
+    id                 m_activity = nil;     // the NSProcessInfo activity held while running
 
     // HID (tap thread)
     IOHIDManagerRef m_hid = nullptr;
@@ -1118,8 +1120,15 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
 
     std::promise<void> ready;
     std::future<void> readyF = ready.get_future();
+    // An LSUIElement app with no window open is what App Nap naps: timers coalesced, the
+    // process throttled, and the tap thread with it. Held until stop(). Idle system sleep
+    // stays allowed; the display link and timers keep their precision.
+    m_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                                                                reason:@"Smoothing scrolling and mouse buttons"];
     m_thread = std::thread([this, &ready]() {
         pthread_setname_np("smooly event tap");
+        // Every event the taps see waits for this thread: never queue it behind work that can wait.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         m_rl = CFRunLoopGetCurrent();
         CFRunLoopAddSource(m_rl, m_src, kCFRunLoopCommonModes);
         CFRunLoopAddSource(m_rl, m_moveSrc, kCFRunLoopCommonModes);
@@ -1224,11 +1233,13 @@ void MacEngine::stop() {
     });
     dispatch_async(m_axQ, ^{ axDrop(); });
     vsyncThreadStop();
+    if (m_activity) { [[NSProcessInfo processInfo] endActivity:m_activity]; m_activity = nil; }
 }
 
 // ======================================================================= taps
 CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
         if (m_running.load() && m_tap) CGEventTapEnable(m_tap, true);
         return ev;
     }
@@ -1441,6 +1452,7 @@ void MacEngine::freeze(bool on) {
 
 CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
         if (m_running.load() && m_moveTap && m_moveOn) CGEventTapEnable(m_moveTap, true);
         return ev;
     }
@@ -3214,6 +3226,8 @@ std::wstring MacEngine::status() {
       if (!g_cfg.enabled) s += L". Paused";
       else if (!g_cfg.scrollOn || !g_cfg.smoothness) s += L". Smooth scrolling off"; }
     if (m_hidOpen) s += L". Watching which mouse is in use";
+    if (const unsigned n = m_tapTimeouts.load())
+        s += L". macOS switched the event tap off " + std::to_wstring(n) + (n == 1 ? L" time" : L" times") + L" for answering too slowly";
     s += L".";
     const std::wstring others = otherScrollTools();
     if (!others.empty())
