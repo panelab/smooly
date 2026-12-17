@@ -726,6 +726,8 @@ public:
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         m_hoverQ = dispatch_queue_create("com.smooly.hover",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        m_hidQ = dispatch_queue_create("com.smooly.hid",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_slot = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);
         dispatch_source_set_timer(m_slot, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(m_slot, ^{ slotFired(); });
@@ -739,6 +741,7 @@ public:
         dispatch_sync(m_frameQ, ^{});
         dispatch_sync(m_axQ, ^{ axDrop(); });
         dispatch_sync(m_hoverQ, ^{});
+        dispatch_sync(m_hidQ, ^{});
     }
 
     bool start(const EngineEvents& ev, std::wstring* error) override;
@@ -796,6 +799,7 @@ public:
     CGEventRef onMain(CGEventType type, CGEventRef ev);
     CGEventRef onMove(CGEventType type, CGEventRef ev);
     CGEventRef onWatch(CGEventType type, CGEventRef ev);
+    // m_hidQ
     void onHidValue(IOHIDValueRef v);
     void onHidDevice() { if (m_running.load() && nowMs() - m_startAt > 1500.0 && m_ev.devicesChanged) m_ev.devicesChanged(); }
     void onHidDeviceRemoved(IOHIDDeviceRef dev);
@@ -875,7 +879,10 @@ private:
     void appAsked(pid_t pid);                  // main thread: the tap thread met a process it has no flags for
     void askMain(dispatch_block_t b);
     void applyRules();
-    void refreshHidWatch();                    // tap thread
+    void refreshHidWatch();                    // m_hidQ
+    void hidStart();                           // main thread
+    void hidStop();                            // main thread
+    void dropUnpluggedButtons();               // tap thread: a mouse went away holding a button
     bool hasDeviceRule();
     void writeLaunchAgent();
 
@@ -905,10 +912,13 @@ private:
     std::atomic<unsigned> m_tapTimeouts{0};  // times macOS switched a tap off for answering too slowly
     id                 m_activity = nil;     // the NSProcessInfo activity held while running
 
-    // HID (tap thread)
-    IOHIDManagerRef m_hid = nullptr;
-    bool            m_hidOpen = false;
-    IOHIDDeviceRef  m_lastDev = nullptr;
+    // HID: the manager delivers on m_hidQ, never on the tap thread's run loop. With a device
+    // rule it reports every input value of every mouse, hundreds a second.
+    IOHIDManagerRef   m_hid = nullptr;       // created and released on the main thread
+    dispatch_queue_t  m_hidQ = nil;
+    dispatch_semaphore_t m_hidGone = nil;    // signalled by the manager's cancel handler
+    std::atomic<bool> m_hidOpen{false};      // m_hidQ writes it
+    IOHIDDeviceRef    m_lastDev = nullptr;   // m_hidQ
 
     // queues
     dispatch_queue_t  m_frameQ = nil, m_actQ = nil;
@@ -1168,30 +1178,15 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         if (m_watchSrc) CFRunLoopAddSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         CGEventTapEnable(m_tap, true);
         m_tapAlive.store(true);
-        // Mice coming and going, and (only while a device rule exists) which one is in use.
-        m_hid = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-        if (m_hid) {
-            NSDictionary* match = @{ @kIOHIDDeviceUsagePageKey : @1, @kIOHIDDeviceUsageKey : @2 };   // generic desktop / mouse
-            IOHIDManagerSetDeviceMatching(m_hid, (__bridge CFDictionaryRef)match);
-            IOHIDManagerRegisterDeviceMatchingCallback(m_hid, hidDeviceCb, this);
-            IOHIDManagerRegisterDeviceRemovalCallback(m_hid, hidDeviceRemoveCb, this);
-            IOHIDManagerRegisterInputValueCallback(m_hid, hidValueCb, this);
-            IOHIDManagerScheduleWithRunLoop(m_hid, rl, kCFRunLoopDefaultMode);
-            refreshHidWatch();
-        }
         ready.set_value();
         while (m_running.load()) CFRunLoopRun();
-        if (m_hid) {
-            if (m_hidOpen) IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
-            IOHIDManagerUnscheduleFromRunLoop(m_hid, rl, kCFRunLoopDefaultMode);
-            CFRelease(m_hid); m_hid = nullptr; m_hidOpen = false; m_lastDev = nullptr;
-        }
         CFRunLoopRemoveSource(rl, m_src, kCFRunLoopCommonModes);
         CFRunLoopRemoveSource(rl, m_moveSrc, kCFRunLoopCommonModes);
         if (m_watchSrc) CFRunLoopRemoveSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         m_tapAlive.store(false);
     });
     readyF.wait();
+    hidStart();   // after the tap thread: an unplugged mouse's buttons are cleaned up there
 
     NSNotificationCenter* nc = [[NSWorkspace sharedWorkspace] notificationCenter];
     m_wsObs = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
@@ -1234,6 +1229,7 @@ void MacEngine::stop() {
     if (m_spaceObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_spaceObs]; m_spaceObs = nil; }
     if (m_launchObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_launchObs]; m_launchObs = nil; }
     if (m_quitObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_quitObs]; m_quitObs = nil; }
+    hidStop();   // before the tap thread: its callbacks queue work there
     if (CFRunLoopRef rl = m_rl.load()) {   // queued, so it can't be lost if the loop hasn't started running yet
         CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
         CFRunLoopWakeUp(rl);
@@ -3001,7 +2997,7 @@ void MacEngine::settingsChanged() {
     bool on;
     { std::lock_guard<std::mutex> l(g_mutex); on = g_cfg.enabled != 0; }
     if (!on) setMaster(false);
-    if (CFRunLoopRef rl = m_rl.load()) { CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ refreshHidWatch(); }); CFRunLoopWakeUp(rl); }
+    if (m_hid) dispatch_async(m_hidQ, ^{ refreshHidWatch(); });
     refreshFront();
 }
 void MacEngine::setMaster(bool on) {
@@ -3160,21 +3156,54 @@ static std::wstring hidName(IOHIDDeviceRef d) {
     return L"Mouse";
 }
 
+// Mice coming and going, and (only while a device rule exists) which one is in use. The
+// manager runs on m_hidQ: Activate once, Open while a device rule exists, Close when it goes,
+// and Cancel at the end, waiting for the cancel handler before the manager is released.
+void MacEngine::hidStart() {   // main thread
+    m_hid = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);   // Create: ours, released in hidStop
+    if (!m_hid) return;
+    @autoreleasepool {
+        NSDictionary* match = @{ @kIOHIDDeviceUsagePageKey : @1, @kIOHIDDeviceUsageKey : @2 };   // generic desktop / mouse
+        IOHIDManagerSetDeviceMatching(m_hid, (__bridge CFDictionaryRef)match);   // copies the dictionary
+    }
+    IOHIDManagerRegisterDeviceMatchingCallback(m_hid, hidDeviceCb, this);
+    IOHIDManagerRegisterDeviceRemovalCallback(m_hid, hidDeviceRemoveCb, this);
+    IOHIDManagerRegisterInputValueCallback(m_hid, hidValueCb, this);
+    IOHIDManagerSetDispatchQueue(m_hid, m_hidQ);
+    dispatch_semaphore_t gone = dispatch_semaphore_create(0);
+    m_hidGone = gone;
+    IOHIDManagerSetCancelHandler(m_hid, ^{ dispatch_semaphore_signal(gone); });
+    IOHIDManagerActivate(m_hid);
+    dispatch_async(m_hidQ, ^{ refreshHidWatch(); });
+}
+void MacEngine::hidStop() {   // main thread
+    if (!m_hid) return;
+    dispatch_sync(m_hidQ, ^{
+        if (m_hidOpen.load()) IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
+        m_hidOpen.store(false); m_lastDev = nullptr;
+    });
+    IOHIDManagerCancel(m_hid);
+    dispatch_semaphore_wait(m_hidGone, DISPATCH_TIME_FOREVER);   // no callback runs after this
+    m_hidGone = nil;
+    CFRelease(m_hid);
+    m_hid = nullptr;
+}
+
 // Which mouse is in use: HID input values, only listened to while a device rule exists
 // (they arrive for every report of every mouse).
-void MacEngine::refreshHidWatch() {   // tap thread
+void MacEngine::refreshHidWatch() {   // m_hidQ
     if (!m_hid) return;
     bool want = hasDeviceRule();
-    if (want && !m_hidOpen) m_hidOpen = IOHIDManagerOpen(m_hid, kIOHIDOptionsTypeNone) == kIOReturnSuccess;
-    else if (!want && m_hidOpen) {
+    if (want && !m_hidOpen.load()) m_hidOpen.store(IOHIDManagerOpen(m_hid, kIOHIDOptionsTypeNone) == kIOReturnSuccess);
+    else if (!want && m_hidOpen.load()) {
         IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
-        m_hidOpen = false; m_lastDev = nullptr;
+        m_hidOpen.store(false); m_lastDev = nullptr;
         bool had;
         { std::lock_guard<std::mutex> l(g_mutex); had = g_rules.dev >= 0; g_rules.dev = -1; }
-        if (had) applyRules();
+        if (had) dispatch_async(dispatch_get_main_queue(), ^{ applyRules(); });
     }
 }
-void MacEngine::onHidValue(IOHIDValueRef v) {   // tap thread
+void MacEngine::onHidValue(IOHIDValueRef v) {   // m_hidQ
     IOHIDElementRef el = IOHIDValueGetElement(v);
     IOHIDDeviceRef d = el ? IOHIDElementGetDevice(el) : nullptr;
     if (!d || d == m_lastDev) return;   // the common case: same mouse as last time
@@ -3198,8 +3227,15 @@ void MacEngine::onHidValue(IOHIDValueRef v) {   // tap thread
     if (want != cur) dispatch_async(dispatch_get_main_queue(), ^{ applyRules(); });
 }
 
-void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // tap thread
+void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // m_hidQ
     if (dev && dev == m_lastDev) m_lastDev = nullptr;
+    if (CFRunLoopRef rl = m_rl.load()) {   // the press state is the tap thread's
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ dropUnpluggedButtons(); });
+        CFRunLoopWakeUp(rl);
+    }
+    onHidDevice();
+}
+void MacEngine::dropUnpluggedButtons() {   // tap thread
     // If a mouse was unplugged while holding a button, CGEventTap will never see its Up event:
     // check physical HID button state and clean up any orphaned held button / press / Switch apps.
     for (int b = 1; b <= 5; b++) {
@@ -3223,7 +3259,6 @@ void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // tap thread
         }
     }
     updateMoveTap();
-    onHidDevice();
 }
 
 std::vector<DeviceInfo> MacEngine::mice() {
@@ -3305,7 +3340,7 @@ std::wstring MacEngine::status() {
     { std::lock_guard<std::mutex> l(g_mutex);
       if (!g_cfg.enabled) s += L". Paused";
       else if (!g_cfg.scrollOn || !g_cfg.smoothness) s += L". Smooth scrolling off"; }
-    if (m_hidOpen) s += L". Watching which mouse is in use";
+    if (m_hidOpen.load()) s += L". Watching which mouse is in use";
     if (const unsigned n = m_tapTimeouts.load())
         s += L". macOS switched the event tap off " + std::to_wstring(n) + (n == 1 ? L" time" : L" times") + L" for answering too slowly";
     s += L".";
