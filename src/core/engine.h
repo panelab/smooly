@@ -24,6 +24,7 @@ struct Capabilities {
     bool pointerCurve   = false;   // custom acceleration curve
     bool cursorThemes   = false;   // bundled cursor themes and sizes
     bool shake          = false;   // shake to locate
+    bool shakeBlur      = false;   // motion blur behind the shaken pointer (shakeBlur)
     bool logitech       = false;   // HID++ thumb / mode buttons and SmartShift
     bool touchRotate    = false;   // Rotate (touch) actions
     bool windowRules    = false;   // class: / title: / path rules on the Apps list

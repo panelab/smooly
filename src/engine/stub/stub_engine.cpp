@@ -13,7 +13,7 @@ public:
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
         c.trackpadDir = c.trackpadSpeed = c.trackpadMods = true;
-        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = c.touchRotate = true;
+        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.shakeBlur = c.logitech = c.touchRotate = true;
         c.windowRules = c.deviceRules = c.autoUpdate = c.wholeNotch = true;
         c.appRuleHint = L"program name";
         return c;

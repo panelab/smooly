@@ -136,6 +136,21 @@ int main() {
     LoadConfig();
     CHECK(g_cfg.shakeZoom == kShakeZoomMax);
 
+    // ---- shake motion blur: on by default, saved and read back, global like the rest of shake
+    CHECK(g_cfg.shakeBlur == 1);                            // the file above doesn't mention it
+    g_cfg.shakeBlur = 0;
+    SaveConfig();
+    LoadConfig();
+    CHECK(g_cfg.shakeBlur == 0);
+    writeFile(cfgPath(), "[pointer]\nshakeBlur=7\n");
+    LoadConfig();
+    CHECK(g_cfg.shakeBlur == 1);                            // anything non-zero is on
+    {
+        Config a, b; a.shakeBlur = 0; b.shakeBlur = 1;
+        copyGlobals(b, a);
+        CHECK(b.shakeBlur == 0);
+    }
+
     // ---- import refuses a stranger's ini
     std::wstring junk = cfgDir() + L"/junk.ini", err;
     writeFile(junk, "[foo]\nbar=1\n");

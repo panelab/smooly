@@ -63,6 +63,13 @@ Page {
             minText: "1.5×"; maxText: "5×"
             format: function (v) { return (v / 100).toFixed(1).replace(/\.0$/, "") + "×" }
         }
+        Check {
+            visible: App.caps.shakeBlur
+            enabled: !!S.shake
+            key: "shakeBlur"
+            text: "Motion blur while shaking"
+            caption: "Fading copies trail behind the grown pointer as it moves."
+        }
     }
 
     Divider { visible: App.caps.cursorThemes }

@@ -35,6 +35,7 @@ struct Config {
     int shakeSens    = 1;   // index into kShakeSensNames (how hard you have to shake)
     int shakeSize    = 1;   // index into kShakeSizeNames: kept for older smooly reading the file
     int shakeZoom    = 240; // how big the cursor grows when shaken, in percent (Pointer page slider)
+    int shakeBlur    = 1;   // motion blur trailing the shaken pointer (Windows)
     int startup      = 0;   // launch with Windows
     int autoUpdate   = 1;   // check GitHub for a newer release shortly after launch
     std::wstring theme;     // cursor theme name ("" / "Windows Default" = system default)

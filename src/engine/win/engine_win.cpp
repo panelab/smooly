@@ -3344,20 +3344,27 @@ static void PointerFxLoop() {
                 g_cursorBig = false; g_othersBig = false; g_shakeDrawn.reset(); g_trailHave = false; g_trailVX = g_trailVY = 0.0;
             }
         } else {
-            POINT pt; GetCursorPos(&pt);                     // pointer velocity (px/s), smoothed
-            if (g_trailHave && dt > 0) {
-                double k = 1.0 - std::exp(-dt * 30.0);
-                g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
-                g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+            // Pointer velocity (px/s), smoothed. It only feeds the blur, so with the blur
+            // off the loop skips it and the cursor read, and the arrow is drawn plain.
+            const bool blur = g_cfg.shakeBlur != 0;
+            if (blur) {
+                POINT pt; GetCursorPos(&pt);
+                if (g_trailHave && dt > 0) {
+                    double k = 1.0 - std::exp(-dt * 30.0);
+                    g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
+                    g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+                }
+                g_trailLast = pt; g_trailHave = true;
+            } else {
+                g_trailHave = false; g_trailVX = g_trailVY = 0.0;
             }
-            g_trailLast = pt; g_trailHave = true;
 
             if (!g_cursorBig) { SaveRoles(); CaptureShakeBase(); g_cursorBig = true; }   // stable base, captured once
             int px = (int)(g_shakeShown[0] * g_shakeScale + 0.5);
             // Trail: as long as the arrow travels in ~25 ms, at most its own width,
             // pointing back where it came from. Quantised (3 px, 15 degrees) so a
             // steady shake doesn't rebuild the cursor for every pixel.
-            double speed = std::hypot(g_trailVX, g_trailVY);
+            double speed = blur ? std::hypot(g_trailVX, g_trailVY) : 0.0;
             int len = (int)std::min(speed * 0.025, px * 0.9) / 3 * 3;
             int ang = 0;
             if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
@@ -4535,7 +4542,7 @@ public:
     std::vector<int> unavailableScrollActions() const override { return { 12, 13, 15 }; }   // Pinch zoom, Resize window, Desktop & Launchpad: macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
-        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
+        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.shakeBlur = c.logitech = true;
         c.touchRotate = c.windowRules = c.deviceRules = c.autoUpdate = c.wholeNotch = true;
         c.appRuleHint = L"program.exe";
         c.trackpadDir = tp::available();   // a precision touchpad on Windows 11 22H2+

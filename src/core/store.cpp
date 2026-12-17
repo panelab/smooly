@@ -109,6 +109,7 @@ void copyGlobals(Config& dst, const Config& src) {
     dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate;
     dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
     dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize; dst.shakeZoom = src.shakeZoom;
+    dst.shakeBlur = src.shakeBlur;
     dst.gestures = src.gestures; dst.debounce = src.debounce; dst.trail = src.trail; dst.holdPulse = src.holdPulse;
     dst.lockPointer = src.lockPointer; dst.trackpadSwipe = src.trackpadSwipe;
     dst.onlyListed = src.onlyListed; dst.logi = src.logi; dst.smartShift = src.smartShift;
@@ -294,6 +295,7 @@ static LoadedConfig readConfig() {
     c.shakeZoom  = f.has(L"pointer", L"shakeZoom") ? I(L"pointer", L"shakeZoom", 240) : (int)std::lround(kShakeSizeMul[c.shakeSize] * 100);
     if (c.shakeZoom < kShakeZoomMin) c.shakeZoom = kShakeZoomMin;
     if (c.shakeZoom > kShakeZoomMax) c.shakeZoom = kShakeZoomMax;
+    c.shakeBlur  = I(L"pointer", L"shakeBlur", 1) ? 1 : 0;
     c.debounce   = clampIdx(I(L"buttons2", L"debounce", 0), 3, 0);
     c.trail      = I(L"buttons2", L"trail", 1);
     c.holdPulse  = I(L"buttons2", L"holdPulse", 1);
@@ -484,6 +486,7 @@ PendingSave BuildSave() {
         f.setInt(L"pointer", L"shakeSize", best);
     }
     f.setInt(L"pointer",  L"shakeZoom",  g_cfg.shakeZoom);
+    f.setInt(L"pointer",  L"shakeBlur",  g_cfg.shakeBlur);
     f.setInt(L"buttons2", L"debounce",   g_cfg.debounce);
     f.setInt(L"buttons2", L"trail",      g_cfg.trail);
     f.setInt(L"buttons2", L"holdPulse",  g_cfg.holdPulse);

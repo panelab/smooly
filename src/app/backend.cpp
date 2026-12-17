@@ -51,6 +51,7 @@ static const Field kFields[] = {
     { "autoUpdate", &Config::autoUpdate, 0, 1 },  { "size", &Config::size, 0, 3 },
     { "cursorScale", &Config::cursorScale, kCursorScaleMin, kCursorScaleMax },
     { "shakeZoom", &Config::shakeZoom, kShakeZoomMin, kShakeZoomMax },
+    { "shakeBlur", &Config::shakeBlur, 0, 1 },
     { "pointerSpeed", &Config::pointerSpeed, 0, 20 }, { "noAccel", &Config::noAccel, 0, 1 },
     { "holdDelay", &Config::holdDelay, 0, 3 },    { "dblSpeed", &Config::dblSpeed, 0, 3 },
     { "dragZone", &Config::dragZone, 0, 3 },      { "invertDrag", &Config::invertDrag, 0, 1 },
@@ -111,7 +112,7 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     auto c = engine_->caps();
     caps_ = {
         { "pointerSpeed", c.pointerSpeed }, { "pointerCurve", c.pointerCurve }, { "cursorThemes", c.cursorThemes },
-        { "shake", c.shake }, { "logitech", c.logitech }, { "touchRotate", c.touchRotate },
+        { "shake", c.shake }, { "shakeBlur", c.shakeBlur }, { "logitech", c.logitech }, { "touchRotate", c.touchRotate },
         { "windowRules", c.windowRules }, { "deviceRules", c.deviceRules }, { "autoUpdate", c.autoUpdate },
         { "wholeNotch", c.wholeNotch }, { "appRuleHint", W(c.appRuleHint) },
         { "trackpadDir", c.trackpadDir }, { "trackpadSpeed", c.trackpadSpeed }, { "trackpadMods", c.trackpadMods },
