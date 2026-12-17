@@ -123,11 +123,7 @@ jobs:
       - name: Stage
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force stage | Out-Null
-          Copy-Item build\src\app\smooly.exe stage
-          windeployqt --release --qmldir src\app\qml --no-translations --no-system-d3d-compiler --no-opengl-sw stage\smooly.exe
-          Copy-Item cursors stage -Recurse
-          Copy-Item README.md,LICENSE stage
+          ./scripts/stage-windows.ps1 -Build build -Stage stage -Smoke
       # Memory with the window open, hidden and unloaded, for each renderer: how the
       # default renderer is chosen (see main.cpp). Reported, never fails the build.
       - name: Memory (window open / hidden / unloaded)
