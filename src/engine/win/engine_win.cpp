@@ -61,6 +61,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "ease.h"
 #include "pixscale.h"
 #include "draglock.h"
+#include "pacing.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -2757,25 +2758,70 @@ static void fireAct(int action, int combo, const std::wstring& text) {
     wakeAnim();
 }
 
-// Refresh rate of the monitor under the cursor, clamped to [60, 240] Hz. Cached per
-// monitor; asked once per glide (when the loop wakes from idle), never per frame.
-static int RefreshHzUnderCursor() {
-    static HMONITOR lastMon = nullptr; static int lastHz = kFrameHz, lastGen = -1;
-    POINT pt; GetCursorPos(&pt);
+// Exact refresh rate of the display whose GDI name is `gdiName` (\\.\DISPLAY1), from
+// the active display paths. A 59.94 Hz panel reports 60000/1001 here, where
+// dmDisplayFrequency says 59 or 60, and pacing 0.1% off the panel beats against it every
+// few seconds. 0 = not found (the caller falls back to dmDisplayFrequency).
+static double ExactRefreshHz(const wchar_t* gdiName) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG r = ERROR_INSUFFICIENT_BUFFER;
+    for (int tries = 0; tries < 3 && r == ERROR_INSUFFICIENT_BUFFER; tries++) {   // the topology can change between the two calls
+        UINT32 np = 0, nm = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np) return 0.0;
+        paths.resize(np); modes.resize(nm);
+        r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+        if (r == ERROR_SUCCESS) paths.resize(np);
+    }
+    if (r != ERROR_SUCCESS) return 0.0;
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = path.sourceInfo.adapterId;
+        src.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || lstrcmpiW(src.viewGdiDeviceName, gdiName)) continue;
+        double hz = smooly::rationalHz(path.targetInfo.refreshRate.Numerator, path.targetInfo.refreshRate.Denominator);
+        if (hz > 1.0) return hz;
+    }
+    return 0.0;
+}
+
+// Refresh rate of the monitor under the cursor, clamped to [60, 240] Hz. Each pacing
+// thread owns one RefreshProbe: the anim and pointer-effects loops both ask, and one
+// set of shared statics was a data race between them. A probe answers from its cache
+// until the cursor reaches another monitor or the displays change, so asking every
+// frame costs a GetCursorPos and a MonitorFromPoint.
+struct RefreshProbe {
+    HMONITOR mon = nullptr;
+    int gen = -1;
+    double hz = kFrameHz;
+    struct Seen { HMONITOR mon; double hz; } seen[8] = {};   // per-monitor answers for display generation `gen`
+    int nSeen = 0;
+};
+static double RefreshHzUnderCursor(RefreshProbe& p) {
+    POINT pt;
+    if (!GetCursorPos(&pt)) return p.hz;
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    int gen = g_displayGen.load();
-    if (mon == lastMon && gen == lastGen) return lastHz;
-    lastGen = gen;
-    int hz = kFrameHz;
+    const int gen = g_displayGen.load();
+    if (mon == p.mon && gen == p.gen) return p.hz;
+    if (gen != p.gen) { p.gen = gen; p.nSeen = 0; }
+    p.mon = mon;
+    for (int i = 0; i < p.nSeen; i++)
+        if (p.seen[i].mon == mon) return p.hz = p.seen[i].hz;
+    double hz = 0.0;
     MONITORINFOEXW mi; mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(mon, &mi)) {
-        DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-            hz = (int)dm.dmDisplayFrequency;             // 0 / 1 mean "hardware default": keep 120
+        hz = ExactRefreshHz(mi.szDevice);
+        if (!(hz > 1.0)) {
+            DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                hz = (double)dm.dmDisplayFrequency;      // 0 / 1 mean "hardware default": keep 120
+        }
     }
-    if (hz < 60) hz = 60; else if (hz > 240) hz = 240;
-    lastMon = mon; lastHz = hz;
-    return hz;
+    hz = smooly::frameHz(hz, kFrameHz);
+    if (p.nSeen < 8) p.seen[p.nSeen++] = { mon, hz };
+    return p.hz = hz;
 }
 
 // Whole-notch detection. Some apps (old Java, VB6, many hand-rolled Win32 controls) move
@@ -2828,15 +2874,23 @@ static void AnimationLoop() {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
     HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
+    // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
+    // just makes the app repaint twice per frame for nothing.
+    RefreshProbe probe;
+    double paceHz = RefreshHzUnderCursor(probe);
+    smooly::FramePacer pace;
+    pace.setRate((double)g_qpcFreq, paceHz);
     LONGLONG prev = nowTicks();
-    LONGLONG frameTicks = (LONGLONG)(g_qpcFreq / (double)kFrameHz);
-    LONGLONG nextDue = 0;   // absolute QPC deadline of the next frame (0 = re-anchor)
+    // A frame pass integrates the glide and sends wheel output. A pass woken between
+    // frames (a click, a shortcut, a button let go while a glide runs) only runs what was
+    // queued, so actions never wait for the next frame and wheel output stays on the
+    // frame deadlines.
+    bool frame = true;
+    int  guardN = 0;        // glide guards hit-test every 4th frame
 
     while (g_running.load()) {
         LONGLONG cur = nowTicks();
-        double dt = ticksToMs(cur - prev) / 1000.0;
-        prev = cur;
-        if (dt > 0.1) dt = 0.1;   // clamp scheduler hiccups
 
         if (int g = g_gesture.exchange(0)) PerformGesture(g);        // click selection gesture
         if (g_actReady.exchange(false)) {                            // queued button actions (FIFO)
@@ -2956,7 +3010,7 @@ static void AnimationLoop() {
             // a click arriving in between have its action fired before its own window had
             // elapsed, because the hook supersedes and re-arms as one non-atomic pair.
             int pa = 0, pc = 0; std::wstring t;
-            {
+            if (g_pendAction.load()) {      // only lock when something is pending
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (g_pendAction.load() && cur >= g_pendDeadline.load()) {
                     pa = g_pendAction.exchange(0); pc = g_pendCombo.exchange(0);
@@ -2966,177 +3020,194 @@ static void AnimationLoop() {
             if (pa) performAct(pa, pc, t);
         }
 
-        double emitV = 0.0, emitH = 0.0;
-        bool scrollBusy, whole = false, plain = false, zoomGlide = false;
-        if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            double dtMs = dt * 1000.0;
-            // Glide guards:
-            //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
-            //   · moving onto another window stops both wheel glides and released drag inertia.
-            const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
-            const bool checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
-            const bool checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
-            if (checkWheel || checkCoast) {
-                bool stop = false;
-                if (checkWheel) {
-                    int m = modMask();
-                    stop = (m & ~g_glideMods) != 0 || (g_glideKeep && (m & g_glideKeep) != g_glideKeep);
-                }
-                if (!stop) {
-                    static int n = 0;
-                    if (++n >= 4) {                    // a hit test every 4th frame (~30 Hz) is plenty
-                        n = 0;
-                        POINT pt; GetCursorPos(&pt);
-                        HWND w = WindowFromPoint(pt);
-                        HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-                        if (g_glideRoot && root && root != g_glideRoot) {
-                            // A tooltip, hover card or menu popping up under a parked cursor
-                            // is not "moving to another window": only a different app, or
-                            // a regular (activatable) window of the same app, stops it.
-                            DWORD pa = 0, pb = 0;
-                            GetWindowThreadProcessId(g_glideRoot, &pa); GetWindowThreadProcessId(root, &pb);
-                            LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
-                            bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
-                            stop = (pa != pb) || !transient;
+        // Between frames nothing moves: motion waits for its deadline (wait below).
+        if (frame) {
+            double dt = ticksToMs(cur - prev) / 1000.0;
+            prev = cur;
+            if (dt > 0.1) dt = 0.1;   // clamp scheduler hiccups
+            double emitV = 0.0, emitH = 0.0;
+            bool scrollBusy, whole = false, plain = false, zoomGlide = false;
+            if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                double dtMs = dt * 1000.0;
+                // Glide guards:
+                //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
+                //   · moving onto another window stops both wheel glides and released drag inertia.
+                const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
+                const bool checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
+                const bool checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
+                if (checkWheel || checkCoast) {
+                    bool stop = false;
+                    if (checkWheel) {
+                        int m = modMask();
+                        stop = (m & ~g_glideMods) != 0 || (g_glideKeep && (m & g_glideKeep) != g_glideKeep);
+                    }
+                    if (!stop) {
+                        if (++guardN >= 4) {               // a hit test every 4th frame (~30 Hz) is plenty
+                            guardN = 0;
+                            POINT pt; GetCursorPos(&pt);
+                            HWND w = WindowFromPoint(pt);
+                            HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
+                            if (g_glideRoot && root && root != g_glideRoot) {
+                                // A tooltip, hover card or menu popping up under a parked cursor
+                                // is not "moving to another window": only a different app, or
+                                // a regular (activatable) window of the same app, stops it.
+                                DWORD pa = 0, pb = 0;
+                                GetWindowThreadProcessId(g_glideRoot, &pa); GetWindowThreadProcessId(root, &pb);
+                                LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+                                bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
+                                stop = (pa != pb) || !transient;
+                            }
                         }
                     }
+                    if (stop) {
+                        stopGlideLocked();
+                        g_accV = g_accH = 0.0;
+                    }
                 }
-                if (stop) {
-                    stopGlideLocked();
-                    g_accV = g_accH = 0.0;
+                emitV = stepAxis(g_axV, dtMs);
+                emitH = stepAxis(g_axH, dtMs);
+                scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);
+                whole = g_glideWheel && g_glideWhole.load();
+                zoomGlide = g_glideWheel && g_glideZoom;
+                plain = g_glideWheel && !g_glideZoom && !g_glideKeep && !whole;
+                if (!scrollBusy && g_glideWheel) {
+                    g_glideWheel = false; g_glideZoom = false; g_glideWhole.store(false); g_glideKeep = 0;
                 }
+                if (!scrollBusy && !g_panActive.load()) g_glideRoot = nullptr;
             }
-            emitV = stepAxis(g_axV, dtMs);
-            emitH = stepAxis(g_axH, dtMs);
-            scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);
-            whole = g_glideWheel && g_glideWhole.load();
-            zoomGlide = g_glideWheel && g_glideZoom;
-            plain = g_glideWheel && !g_glideZoom && !g_glideKeep && !whole;
-            if (!scrollBusy && g_glideWheel) {
-                g_glideWheel = false; g_glideZoom = false; g_glideWhole.store(false); g_glideKeep = 0;
+            // Autoscroll: constant speed proportional to how far the (frozen) pointer has been
+            // pushed past a small dead zone, like the middle-click autoscroll in browsers but
+            // in every app. Down/right of the anchor scrolls down/right.
+            if (g_autoOn.load()) {
+                auto speed = [](int off) -> double {
+                    double a = std::fabs((double)off) - kAutoDeadPx;
+                    if (a <= 0.0) return 0.0;
+                    const double m = kAutoSpeedMul[clampIdx(g_cfg.autoSpeed, 3, 1)];
+                    double v = a * kAutoGain * m; if (v > kAutoMaxVel * m) v = kAutoMaxVel * m;
+                    return off > 0 ? v : -v;
+                };
+                double dtMs = dt * 1000.0;
+                emitV -= speed(g_autoY.load()) * dtMs;
+                emitH += speed(g_autoX.load()) * dtMs;
             }
-            if (!scrollBusy && !g_panActive.load()) g_glideRoot = nullptr;
-        }
-        // Autoscroll: constant speed proportional to how far the (frozen) pointer has been
-        // pushed past a small dead zone, like the middle-click autoscroll in browsers but
-        // in every app. Down/right of the anchor scrolls down/right.
-        if (g_autoOn.load()) {
-            auto speed = [](int off) -> double {
-                double a = std::fabs((double)off) - kAutoDeadPx;
-                if (a <= 0.0) return 0.0;
-                const double m = kAutoSpeedMul[clampIdx(g_cfg.autoSpeed, 3, 1)];
-                double v = a * kAutoGain * m; if (v > kAutoMaxVel * m) v = kAutoMaxVel * m;
-                return off > 0 ? v : -v;
-            };
-            double dtMs = dt * 1000.0;
-            emitV -= speed(g_autoY.load()) * dtMs;
-            emitH += speed(g_autoX.load()) * dtMs;
-        }
-        if (emitV != 0.0) {
-            g_accV += emitV;
-            int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accV;   // whole-notch apps: 120s only
-            g_accV -= w;
-            if (w && plain && !g_autoOn.load()) {              // watch for apps that take every message as a notch
-                if (!g_probe.on) probeStart();
-                g_probe.msgs++; g_probe.units += std::fabs((double)w);
-            }
-            if (w) {
-                // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
-                bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
-                if (wrap) SendKey(VK_CONTROL, false);
-                EmitWheel(false, w);
-                if (wrap) SendKey(VK_CONTROL, true);
-            }
-        }
-        if (emitH != 0.0) {
-            g_accH += emitH;
-            int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accH;
-            g_accH -= w;
-            if (w) EmitWheel(true, w);
-        }
-        if (!scrollBusy) {
-            if (g_probe.on) probeEnd();
-            if (whole) {                                       // the glide ended between notches: round it
-                if (std::fabs(g_accV) >= WHEEL_DELTA / 2) {
+            if (emitV != 0.0) {
+                g_accV += emitV;
+                int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accV;   // whole-notch apps: 120s only
+                g_accV -= w;
+                if (w && plain && !g_autoOn.load()) {              // watch for apps that take every message as a notch
+                    if (!g_probe.on) probeStart();
+                    g_probe.msgs++; g_probe.units += std::fabs((double)w);
+                }
+                if (w) {
+                    // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
                     bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
                     if (wrap) SendKey(VK_CONTROL, false);
-                    EmitWheel(false, g_accV > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                    EmitWheel(false, w);
                     if (wrap) SendKey(VK_CONTROL, true);
                 }
-                if (std::fabs(g_accH) >= WHEEL_DELTA / 2) EmitWheel(true,  g_accH > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
-                g_accV = g_accH = 0.0;
-            } else if (!g_autoOn.load()) {
-                g_accV = g_accH = 0.0;
             }
-        } else if (!plain && g_probe.on) g_probe = NotchProbe{};
-
-        {   // Rotate: two touch contacts around the press point, turned toward the target
-            // angle a few degrees per frame, lifted once nothing new has come for a moment.
-            static bool on = false; static double ang = 0.0, target = 0.0;
-            static LONGLONG lastAt = 0; static POINT c = {}, saved = {};
-            static bool warned = false;
-            if (int q = g_rotQ.exchange(0)) {
-                if (!on) {
-                    c = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&saved);
-                    ang = target = 0.0;
-                    on = touch::Down(c, 0.0);
-                    if (!on && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
+            if (emitH != 0.0) {
+                g_accH += emitH;
+                int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accH;
+                g_accH -= w;
+                if (w) EmitWheel(true, w);
+            }
+            if (!scrollBusy) {
+                if (g_probe.on) probeEnd();
+                if (whole) {                                       // the glide ended between notches: round it
+                    if (std::fabs(g_accV) >= WHEEL_DELTA / 2) {
+                        bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                        if (wrap) SendKey(VK_CONTROL, false);
+                        EmitWheel(false, g_accV > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                        if (wrap) SendKey(VK_CONTROL, true);
+                    }
+                    if (std::fabs(g_accH) >= WHEEL_DELTA / 2) EmitWheel(true,  g_accH > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                    g_accV = g_accH = 0.0;
+                } else if (!g_autoOn.load()) {
+                    g_accV = g_accH = 0.0;
                 }
-                target += q / 100.0; lastAt = cur;
-            }
-            if (on) {
-                double step = target - ang;
-                if (step > 6.0) step = 6.0; else if (step < -6.0) step = -6.0;
-                ang += step;
-                touch::Move(c, ang);
-                bool held = g_pBtn.load() && g_pDragAction.load() == 13;
-                if (std::fabs(target - ang) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
-                    touch::Up(c, ang); on = false;
-                    SetPhysicalCursorPos(saved.x, saved.y);            // touch input moves the pointer: put it back
+            } else if (!plain && g_probe.on) g_probe = NotchProbe{};
+
+            {   // Rotate: two touch contacts around the press point, turned toward the target
+                // angle a few degrees per frame, lifted once nothing new has come for a moment.
+                static bool on = false; static double ang = 0.0, target = 0.0;
+                static LONGLONG lastAt = 0; static POINT c = {}, saved = {};
+                static bool warned = false;
+                if (int q = g_rotQ.exchange(0)) {
+                    if (!on) {
+                        c = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&saved);
+                        ang = target = 0.0;
+                        on = touch::Down(c, 0.0);
+                        if (!on && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
+                    }
+                    target += q / 100.0; lastAt = cur;
                 }
+                if (on) {
+                    double step = target - ang;
+                    if (step > 6.0) step = 6.0; else if (step < -6.0) step = -6.0;
+                    ang += step;
+                    touch::Move(c, ang);
+                    bool held = g_pBtn.load() && g_pDragAction.load() == 13;
+                    if (std::fabs(target - ang) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
+                        touch::Up(c, ang); on = false;
+                        SetPhysicalCursorPos(saved.x, saved.y);            // touch input moves the pointer: put it back
+                    }
+                }
+                g_rotOn = on;
             }
-            g_rotOn = on;
-        }
 
-        // Idle park: nothing moving and nothing timed pending -> block on the wake
-        // event (the hook signals it) instead of burning 120 frames/s forever.
-        const bool holdPending = g_pBtn.load() && !g_pHoldFired.load() && !g_pScrolled.load() && !g_pDragged.load() && g_pHoldAction.load() != 0;
-        bool busy = scrollBusy
-                 || holdPending || g_pendAction.load() || g_gesture.load() || g_actReady.load()
-                 || g_zoomDelta.load() || g_dragCmd.load() || g_copyDeadline.load()
-                 || g_rawV.load() || g_rawH.load() || g_btnRelease.load() || g_maskKey.load() || g_brightQ.load()
-                 || g_undoSteps.load() || g_custSteps.load() || g_appSwHasEvs.load()
-                 || g_autoClickHeld.load() || g_autoClickLatch.load() || g_holdRepNext
-                 || g_tiltCmd.load() || g_volSteps.load() || g_tabSteps.load() || g_deskSteps.load() || g_pageSteps.load()
-                 || autoMoving() || g_modWant.load() != g_modApplied
-                 || g_rotQ.load() || g_rotOn;
-        if (!busy) {
-            nextDue = 0;
-            WaitForSingleObjectEx(g_wake, 100, FALSE);
-            prev = nowTicks();   // don't count the park as animation time
-            continue;
-        }
-
-        // Pace to an *absolute* frame deadline so events go out evenly spaced —
-        // sleeping a fixed amount after variable work makes the period drift.
-        // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
-        // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
-        // just makes the app repaint twice per frame for nothing.
-        if (nextDue == 0) frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor());
-        if (nextDue == 0) nextDue = cur + frameTicks;
-        else { nextDue += frameTicks; if (nextDue < cur) nextDue = cur + frameTicks; }  // re-anchor after a stall
-        LONGLONG wait = nextDue - nowTicks();
-        if (wait > 0) {
-            if (hrTimer) {
-                LARGE_INTEGER due; due.QuadPart = -((wait * 10000000LL) / g_qpcFreq);   // relative, 100ns units
-                SetWaitableTimer(hrTimer, &due, 0, nullptr, nullptr, FALSE);
-                WaitForSingleObjectEx(hrTimer, 50, FALSE);
-            } else {
-                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ticksToMs(wait)));
+            // Idle park: nothing moving and nothing timed pending -> block on the wake
+            // event instead of burning frames forever. No timeout: every producer of the
+            // work above signals g_wake (wakeAnim), and so does stop().
+            const bool holdPending = g_pBtn.load() && !g_pHoldFired.load() && !g_pScrolled.load() && !g_pDragged.load() && g_pHoldAction.load() != 0;
+            bool busy = scrollBusy
+                     || holdPending || g_pendAction.load() || g_gesture.load() || g_actReady.load()
+                     || g_zoomDelta.load() || g_dragCmd.load() || g_copyDeadline.load()
+                     || g_rawV.load() || g_rawH.load() || g_btnRelease.load() || g_maskKey.load() || g_brightQ.load()
+                     || g_undoSteps.load() || g_custSteps.load() || g_appSwHasEvs.load()
+                     || g_autoClickHeld.load() || g_autoClickLatch.load() || g_holdRepNext
+                     || g_tiltCmd.load() || g_volSteps.load() || g_tabSteps.load() || g_deskSteps.load() || g_pageSteps.load()
+                     || autoMoving() || g_modWant.load() != g_modApplied
+                     || g_rotQ.load() || g_rotOn;
+            if (!busy) {
+                pace.reset();
+                WaitForSingleObjectEx(g_wake, INFINITE, FALSE);
+                // Whatever woke us runs now, as a frame. Its glide integrates one period
+                // from here, so the first wheel event goes out on the wake instead of a
+                // near-zero step that emits nothing and then waits out a whole frame.
+                const LONGLONG now = nowTicks();
+                const double hz = RefreshHzUnderCursor(probe);
+                if (hz != paceHz) { paceHz = hz; pace.setRate((double)g_qpcFreq, hz); }
+                prev = pace.primedPrev(now);
+                frame = true;
+                continue;
             }
+
+            // Pace to an *absolute* frame deadline so events go out evenly spaced:
+            // sleeping a fixed amount after variable work makes the period drift. The
+            // cursor can cross to a screen with another rate mid-glide, so the rate is
+            // checked every frame (from the probe's cache unless the monitor changed).
+            const double hz = RefreshHzUnderCursor(probe);
+            if (hz != paceHz) { paceHz = hz; pace.setRate((double)g_qpcFreq, hz); }
+            pace.advance(cur);
+        }   // frame
+
+        LONGLONG wait = pace.wait(nowTicks());
+        if (wait <= 0) { frame = true; continue; }
+        DWORD r;
+        if (hrTimer) {
+            LARGE_INTEGER due; due.QuadPart = -((wait * 10000000LL) / g_qpcFreq);   // relative, 100ns units
+            SetWaitableTimer(hrTimer, &due, 0, nullptr, nullptr, FALSE);
+            HANDLE hs[2] = { hrTimer, g_wake };
+            r = WaitForMultipleObjectsEx(2, hs, FALSE, 50, FALSE);
+            r = (r == WAIT_OBJECT_0 + 1) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;   // woken early, or the frame is due
+        } else {
+            r = WaitForSingleObjectEx(g_wake, (DWORD)(ticksToMs(wait) + 1.0), FALSE);
         }
+        // Woken by g_wake before the deadline: run the queue, then wait out the rest.
+        frame = r != WAIT_OBJECT_0 || pace.wait(nowTicks()) <= 0;
     }
     if (int hb = g_holdHeldBtn.exchange(0)) MouseBtnUp(hb);   // don't leave a mouse button stuck down
     if (g_modApplied) { SendKey((WORD)g_modApplied, true); g_modApplied = 0; }   // ...or a modifier key
@@ -3183,6 +3254,7 @@ static void PointerFxLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     smooly::EasedValue zoom; zoom.reset(1.0);
+    RefreshProbe probe;   // this thread's own: the anim loop has another
     LONGLONG prev = nowTicks(), nextDue = 0, frameTicks = (LONGLONG)(g_qpcFreq / 60.0);
     while (g_running.load()) {
         const LONGLONG cur = nowTicks();
@@ -3262,7 +3334,7 @@ static void PointerFxLoop() {
             prev = nowTicks();
             continue;
         }
-        if (nextDue == 0) { frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor()); nextDue = cur + frameTicks; }
+        if (nextDue == 0) { frameTicks = (LONGLONG)(g_qpcFreq / RefreshHzUnderCursor(probe)); nextDue = cur + frameTicks; }
         else { nextDue += frameTicks; if (nextDue < cur) nextDue = cur + frameTicks; }
         LONGLONG wait = nextDue - nowTicks();
         if (wait > 0) {
