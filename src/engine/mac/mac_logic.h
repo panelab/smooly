@@ -407,7 +407,12 @@ inline bool trackpadFlip(int tpDir, bool systemNatural) {
 //   pointer still     for kHoverStillMs (a window can open or close under it)
 //   pointer moving    for kHoverMoveMs, so a scroll while moving asks 20 times a second at most
 //   gen changed       never (another app came to the front)
+// Past those, an answer for a point within kHoverTolPx of the last one asked about is still
+// used for up to kHoverStaleMs (`reusable`) while the engine asks again off the tap thread:
+// a hand on a still mouse drifts a pixel between notches, and the window under it rarely
+// changes in a few seconds without another app coming to the front (which bumps `gen`).
 static const double kHoverStillMs = 1000.0, kHoverMoveMs = 50.0;
+static const double kHoverTolPx = 2.0, kHoverStaleMs = 5000.0;
 struct HoverCache {
     double x = 0, y = 0, at = 0; int gen = -1; long pid = 0;
     bool   valid = false;
@@ -416,6 +421,11 @@ struct HoverCache {
         const double age = nowMs - at;
         if (age < 0) return false;
         return (px == x && py == y) ? age < kHoverStillMs : age < kHoverMoveMs;
+    }
+    bool reusable(double px, double py, double nowMs, int g) const {
+        if (!valid || g != gen) return false;
+        const double age = nowMs - at;
+        return age >= 0 && age < kHoverStaleMs && std::fabs(px - x) <= kHoverTolPx && std::fabs(py - y) <= kHoverTolPx;
     }
     void set(double px, double py, double nowMs, int g, long p) { x = px; y = py; at = nowMs; gen = g; pid = p; valid = true; }
 };

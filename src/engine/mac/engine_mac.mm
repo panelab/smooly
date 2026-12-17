@@ -13,7 +13,10 @@
 //              from the tap callback, so a slow post can't time the tap out.
 //   rules      the app in front comes from NSWorkspace notifications (no polling); the app a
 //              wheel or button event goes to is the owner of the window under the pointer,
-//              asked of the window server when the pointer or the app in front has changed.
+//              asked of the window server when the pointer or the app in front has changed,
+//              and only while the Apps list has a rule. Each app's flags are kept by the main
+//              thread from launch and quit notifications; the tap thread never asks
+//              LaunchServices anything.
 //
 // Every synthetic event carries kTag in kCGEventSourceUserData and the taps pass those on.
 // Sign conventions are macOS's: axis 1 positive = scroll up, axis 2 positive = scroll left.
@@ -48,6 +51,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "engine.h"
@@ -57,6 +61,7 @@
 #include "mac_keys.h"
 #include "mac_logic.h"
 #include "draglock.h"
+#include "lookupcache.h"
 
 // A display link's target (macOS 14+): passes each vsync's time and period on. See "frames".
 @interface SmoolyVsyncTarget : NSObject {
@@ -636,6 +641,70 @@ static void runMacro(const std::wstring& text) {
     }).detach();
 }
 
+// ---- Apps-list rules --------------------------------------------------------------------
+// The Apps-list entry for an app, or -1. `appSuffix` also matches "Name.app". g_mutex held.
+static int appRuleIndex(const std::wstring& bundle, const std::wstring& name, bool appSuffix) {
+    for (size_t i = 0; i < g_cfg.exclude.size(); i++) {
+        const std::wstring& e = g_cfg.exclude[i];
+        if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
+        if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))
+            || (appSuffix && !name.empty() && wildMatch(e.c_str(), (name + L".app").c_str()))) return (int)i;
+    }
+    return -1;
+}
+// The flags an entry gives (-1: no entry): 1 scrolling off, 2 buttons off (3 = all), 4 whole
+// notches. g_mutex held.
+static int appRuleFlags(int idx) {
+    if (idx < 0) return g_cfg.onlyListed ? 3 : 0;
+    const int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
+    return md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
+}
+// An event's app, by bundle id and name; a process that is no app gets 0. g_mutex held.
+static int appFlagsFor(const std::wstring& bundle, const std::wstring& name) {
+    if (bundle.empty() && name.empty()) return 0;
+    return appRuleFlags(appRuleIndex(bundle, name, true));
+}
+// Whether any app can get flags other than 0. Without that, which app an event goes to
+// doesn't matter and nobody asks. g_mutex held.
+static bool anyAppRule() {
+    if (g_cfg.onlyListed) return true;
+    for (const std::wstring& e : g_cfg.exclude) if (!isDeviceRule(e) && e.find(L':') == std::wstring::npos) return true;
+    return false;
+}
+// Every running app's flags, built on the main thread and handed to the tap thread whole.
+// Never changed once handed over: a change makes a new table.
+struct AppTable {
+    int  gen = -1;                          // MacEngine::rulesGen() it was built for
+    bool any = false;                       // anyAppRule(); false: every app is 0, the rest is empty
+    int  dflt = 0;                          // flags of an app no entry names
+    std::unordered_map<pid_t, int> flags;   // by process, while `any`
+};
+
+// The owner of the window at `p` (global display coordinates), 0 = none or not known.
+// `known` remembers which process owns each window seen lately, so a window met before costs
+// the hit test alone: about 0.06 ms of window server round trip, against 0.2 ms with the
+// window list query a new one needs. The hit test is the window server's own, so windows
+// that let the mouse through don't count. Any thread but the main one's events.
+static pid_t windowOwnerAt(CGPoint p, SmallCache<long, pid_t, 32>& known, double mainH) {
+    if (mainH <= 0.0) mainH = CGDisplayBounds(CGMainDisplayID()).size.height;
+    long win = 0;
+    @autoreleasepool {
+        win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, mainH)) belowWindowWithWindowNumber:0];
+    }
+    if (win <= 0) return 0;
+    if (const pid_t* c = known.find(win)) return *c;
+    pid_t pid = 0;
+    if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {   // Copy: ours to release
+        if (CFArrayGetCount(a) > 0) {
+            CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)CFArrayGetValueAtIndex(a, 0), kCGWindowOwnerPID);
+            if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);   // Get: borrowed from the array
+        }
+        CFRelease(a);
+    }
+    if (pid > 0) known.put(win, pid);   // window numbers aren't reused for a long time
+    return pid;
+}
+
 // ---- the engine ------------------------------------------------------------------------
 class MacEngine final : public Engine {
 public:
@@ -646,6 +715,8 @@ public:
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_axQ = dispatch_queue_create("com.smooly.windows",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        m_hoverQ = dispatch_queue_create("com.smooly.hover",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_slot = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);
         dispatch_source_set_timer(m_slot, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(m_slot, ^{ slotFired(); });
@@ -658,6 +729,7 @@ public:
         dispatch_source_cancel(m_slot);
         dispatch_sync(m_frameQ, ^{});
         dispatch_sync(m_axQ, ^{ axDrop(); });
+        dispatch_sync(m_hoverQ, ^{});
     }
 
     bool start(const EngineEvents& ev, std::wstring* error) override;
@@ -726,6 +798,7 @@ private:
     CGEventRef onUp(int btn, CGEventRef ev);
     int  exclFor(CGEventRef ev);               // Apps-list bits for the app an event goes to (8 = smooly itself)
     pid_t hoverPid(CGEventRef ev);             // owner of the window under the pointer (cached), 0 = not known
+    void hoverRefresh(CGPoint p, int gen);     // ask again on m_hoverQ, keep the cached answer meanwhile
     int  heldOther(int btn) const;
     void stopGlideLocked();                    // caller holds g_mutex
     void flushPendingClick();                  // tap thread
@@ -782,6 +855,13 @@ private:
     // --- rules
     void onFront(NSRunningApplication* app);   // main thread
     void refreshFront();
+    int  rulesGen() const { return g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095); }
+    std::shared_ptr<const AppTable> buildApps();       // main thread: every running app again
+    std::shared_ptr<const AppTable> snapshotApps();    // main thread
+    void publishApps(std::shared_ptr<const AppTable> t);   // main thread: hand it to the tap thread
+    void appChanged(NSRunningApplication* app, bool launched);   // main thread
+    void appAsked(pid_t pid);                  // main thread: the tap thread met a process it has no flags for
+    void askMain(dispatch_block_t b);
     void applyRules();
     void refreshHidWatch();                    // tap thread
     bool hasDeviceRule();
@@ -951,11 +1031,20 @@ private:
     std::mutex   m_frontMx;
     std::wstring m_front, m_frontName;       // m_frontMx
     std::atomic<int> m_fgFlags{0};
-    id           m_wsObs = nil;              // main thread
-    pid_t        m_pidCache = -1; int m_pidFlags = 0, m_pidGen = -1;   // tap thread
-    std::atomic<int> m_frontGen{0};          // bumped when another app comes to the front
+    id           m_wsObs = nil, m_launchObs = nil, m_quitObs = nil;   // main thread
+    std::atomic<int> m_frontGen{0};          // bumped when another app comes to the front (or one quits)
+    std::shared_ptr<const AppTable> m_apps;  // tap thread: the main thread replaces it, never changes it
+    int          m_appsAsked = -1;           // tap thread: the rules generation a new table was asked for
+    SmallCache<pid_t, double, 8> m_pidAsked; // tap thread: processes asked about, and when
+    std::unordered_map<pid_t, int> m_appsMain;   // main thread: what the next table holds
+    int          m_appsMainGen = -1, m_appsMainDflt = 0;   // main thread
+    bool         m_appsMainAny = false;      // main thread
     HoverCache   m_hover;                    // tap thread
-    long         m_hoverWin = 0; pid_t m_hoverWinPid = 0;   // tap thread: the last window asked about
+    SmallCache<long, pid_t, 32> m_winPid;    // tap thread: window -> owner
+    SmallCache<long, pid_t, 32> m_winPidQ;   // m_hoverQ: window -> owner
+    dispatch_queue_t  m_hoverQ = nil;        // background refreshes of the window under the pointer
+    std::atomic<bool> m_hoverBusy{false};    // one is queued
+    std::atomic<double> m_mainH{0.0};        // the main display's height (main thread keeps it)
     bool         m_trusted = false;
 };
 
@@ -1020,6 +1109,9 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     m_moveSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_moveTap, 0);
     CGEventTapEnable(m_moveTap, false);
     m_moveOn = false;
+    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
+    m_hover = HoverCache{}; m_winPid.clear(); m_pidAsked.clear(); m_appsAsked = -1;
+    m_apps = buildApps();   // in place before the tap sees its first event
     m_running.store(true);
     m_startAt = nowMs();
     vsyncThreadStart();
@@ -1065,6 +1157,15 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         m_frontGen++;   // windows changed order: what is under the pointer may have too
         onFront(app);
     }];
+    m_launchObs = [nc addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil
+                                   queue:[NSOperationQueue mainQueue]
+                              usingBlock:^(NSNotification* n) { appChanged(n.userInfo[NSWorkspaceApplicationKey], true); }];
+    m_quitObs = [nc addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification* n) {
+        m_frontGen++;   // its windows are gone from under the pointer
+        appChanged(n.userInfo[NSWorkspaceApplicationKey], false);
+    }];
     // Spaces are added and removed in Mission Control, which a Space change follows.
     m_spaceObs = [nc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
                                   queue:[NSOperationQueue mainQueue]
@@ -1087,6 +1188,8 @@ void MacEngine::stop() {
     if (!m_running.exchange(false)) return;
     if (m_wsObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_wsObs]; m_wsObs = nil; }
     if (m_spaceObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_spaceObs]; m_spaceObs = nil; }
+    if (m_launchObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_launchObs]; m_launchObs = nil; }
+    if (m_quitObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_quitObs]; m_quitObs = nil; }
     if (m_rl) {   // queued, so it can't be lost if the loop hasn't started running yet
         CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
         CFRunLoopWakeUp(m_rl);
@@ -1240,70 +1343,70 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
 }
 
 // The process that owns the window under the pointer: where a wheel or button event goes,
-// whichever app is in front. One round trip to the window server (about 0.06 ms; 0.2 ms
-// when the window is a new one), and only when HoverCache says the last answer is stale,
-// so a scroll with the pointer at rest asks once a second. The hit test is the window
-// server's own, so windows that let the mouse through don't count. Tap thread.
+// whichever app is in front. Asked on the spot (windowOwnerAt) only when HoverCache has no
+// answer for about this point: the pointer moved, or another app came to the front. An
+// answer that is merely old is used while m_hoverQ asks again, so a scroll with the hand
+// resting on the mouse never waits for the window server. Tap thread.
 pid_t MacEngine::hoverPid(CGEventRef ev) {
     const CGPoint p = CGEventGetLocation(ev);
     const double now = nowMs();
     const int gen = m_frontGen.load();
     if (m_hover.fresh(p.x, p.y, now, gen)) return (pid_t)m_hover.pid;
-    pid_t pid = 0;
-    @autoreleasepool {
-        const double h = CGDisplayBounds(CGMainDisplayID()).size.height;
-        const long win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, h)) belowWindowWithWindowNumber:0];
-        if (win > 0 && win == m_hoverWin) pid = m_hoverWinPid;
-        else if (win > 0) {
-            if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {
-                if (CFArrayGetCount(a) > 0) {
-                    CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)CFArrayGetValueAtIndex(a, 0), kCGWindowOwnerPID);
-                    if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);
-                }
-                CFRelease(a);
-            }
-            m_hoverWin = win; m_hoverWinPid = pid;
-        }
+    if (m_hover.reusable(p.x, p.y, now, gen)) {   // about here, and not new: use it, and past a second ask again
+        if (now - m_hover.at >= kHoverStillMs) hoverRefresh(p, gen);
+        return (pid_t)m_hover.pid;
     }
+    const pid_t pid = windowOwnerAt(p, m_winPid, m_mainH.load());
     m_hover.set(p.x, p.y, now, gen, pid);
     return pid;
+}
+void MacEngine::hoverRefresh(CGPoint p, int gen) {   // tap thread
+    if (m_hoverBusy.exchange(true)) return;
+    CFRunLoopRef rl = m_rl;
+    if (!rl) { m_hoverBusy.store(false); return; }
+    CFRetain(rl);   // the answer comes back on this run loop, which may be gone by then
+    const double ax = m_hover.x, ay = m_hover.y, h = m_mainH.load();
+    dispatch_async(m_hoverQ, ^{
+        const pid_t pid = windowOwnerAt(p, m_winPidQ, h);
+        m_hoverBusy.store(false);
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            // Only onto the answer it refreshes: a lookup on the spot since then is newer.
+            if (m_hover.valid && m_hover.gen == gen && m_hover.x == ax && m_hover.y == ay) m_hover.set(p.x, p.y, nowMs(), gen, pid);
+        });
+        CFRunLoopWakeUp(rl);
+        CFRelease(rl);
+    });
 }
 
 // Apps-list bits for the app an event is going to: 1 scrolling off, 2 buttons off (3 = all),
 // 4 whole notches. smooly's own window gets smooth scrolling and buttons like any app (the
 // Buttons page's "+" field sees its presses first, in capture mode, before any of this).
 // That app is the one under the pointer; the event's target process (the app in front) and
-// then the app in front's rules are the fallbacks. One lookup per change of app.
+// then the app in front's rules are the fallbacks. With no app rule at all nothing is looked
+// up. The flags come from the main thread's table; a process it lacks is asked about there
+// and gets the flags of an unlisted app until the answer comes. Tap thread.
 int MacEngine::exclFor(CGEventRef ev) {
+    const AppTable* t = m_apps.get();
+    if (!t) return 0;
+    const int gen = rulesGen();
+    if (t->gen != gen && m_appsAsked != gen) {   // the Apps list changed and no new table has come yet
+        m_appsAsked = gen;
+        askMain(^{ publishApps(buildApps()); });
+    }
+    if (!t->any) return 0;
     const pid_t me = getpid();
-    pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
+    const pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
     if (pid <= 0) return m_fgFlags.load();
     if (pid == me) return 0;
-    int gen = g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095);
-    if (pid == m_pidCache && gen == m_pidGen) return m_pidFlags;
-    std::wstring bundle, name;
-    @autoreleasepool {
-        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        bundle = toW(app.bundleIdentifier); name = toW(app.localizedName);
+    const auto it = t->flags.find(pid);
+    if (it != t->flags.end()) return it->second;
+    const double now = nowMs();
+    const double* asked = m_pidAsked.find(pid);
+    if (!asked || now - *asked > 1000.0) {
+        m_pidAsked.put(pid, now);
+        askMain(^{ appAsked(pid); });
     }
-    int flags = 0;
-    if (!bundle.empty() || !name.empty()) {
-        std::lock_guard<std::mutex> l(g_mutex);
-        int idx = -1;
-        for (size_t i = 0; i < g_cfg.exclude.size() && idx < 0; i++) {
-            const std::wstring& e = g_cfg.exclude[i];
-            if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
-            if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))
-                || (!name.empty() && wildMatch(e.c_str(), (name + L".app").c_str()))) idx = (int)i;
-        }
-        if (idx < 0) flags = g_cfg.onlyListed ? 3 : 0;
-        else {
-            int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
-            flags = md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
-        }
-    }
-    m_pidCache = pid; m_pidGen = gen; m_pidFlags = flags;
-    return flags;
+    return t->dflt;
 }
 
 int MacEngine::heldOther(int btn) const {
@@ -2584,6 +2687,7 @@ void MacEngine::vsyncThreadStop() {
 // the main thread; it then lives on the vsync thread's run loop.
 void MacEngine::rebuildLinks() {   // main thread
     if (!m_running.load() || !m_vsRl) return;
+    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
     if (@available(macOS 14.0, *)) {
         NSMutableDictionary* fresh = [NSMutableDictionary dictionary];
         for (NSScreen* s in [NSScreen screens]) {
@@ -2802,6 +2906,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
 void MacEngine::settingsChanged() {
     m_cfgGen++;
     m_settingsGen.fetch_add(1);
+    if (m_running.load()) publishApps(buildApps());
     bool on;
     { std::lock_guard<std::mutex> l(g_mutex); on = g_cfg.enabled != 0; }
     if (!on) setMaster(false);
@@ -2828,6 +2933,65 @@ void MacEngine::setMaster(bool on) {
 }
 
 // ======================================================================= rules
+std::shared_ptr<const AppTable> MacEngine::buildApps() {   // main thread
+    const int gen = rulesGen();   // read first: a change while this runs leaves it stale, and it is asked for again
+    bool any;
+    { std::lock_guard<std::mutex> l(g_mutex); any = anyAppRule(); m_appsMainDflt = appRuleFlags(-1); }
+    std::vector<std::pair<pid_t, std::pair<std::wstring, std::wstring>>> apps;
+    if (any) {
+        @autoreleasepool {
+            for (NSRunningApplication* a in [[NSWorkspace sharedWorkspace] runningApplications])
+                apps.push_back({ a.processIdentifier, { toW(a.bundleIdentifier), toW(a.localizedName) } });
+        }
+    }
+    m_appsMain.clear();
+    {
+        std::lock_guard<std::mutex> l(g_mutex);
+        for (const auto& a : apps) m_appsMain[a.first] = appFlagsFor(a.second.first, a.second.second);
+    }
+    m_appsMainAny = any;
+    m_appsMainGen = gen;
+    return snapshotApps();
+}
+std::shared_ptr<const AppTable> MacEngine::snapshotApps() {   // main thread
+    auto t = std::make_shared<AppTable>();
+    t->gen = m_appsMainGen; t->any = m_appsMainAny; t->dflt = m_appsMainDflt; t->flags = m_appsMain;
+    return t;
+}
+void MacEngine::publishApps(std::shared_ptr<const AppTable> t) {   // main thread
+    CFRunLoopRef rl = m_rl;
+    if (!rl) return;
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ m_apps = t; });
+    CFRunLoopWakeUp(rl);
+}
+void MacEngine::appChanged(NSRunningApplication* app, bool launched) {   // main thread
+    if (!app || !m_running.load()) return;
+    if (m_appsMainGen != rulesGen()) { publishApps(buildApps()); return; }
+    if (!m_appsMainAny) return;   // no app rules: the tap thread never looks
+    const pid_t pid = app.processIdentifier;
+    if (launched) {
+        const std::wstring b = toW(app.bundleIdentifier), n = toW(app.localizedName);
+        std::lock_guard<std::mutex> l(g_mutex);
+        m_appsMain[pid] = appFlagsFor(b, n);
+    } else if (!m_appsMain.erase(pid)) return;
+    publishApps(snapshotApps());
+}
+void MacEngine::appAsked(pid_t pid) {   // main thread
+    if (m_appsMainGen != rulesGen()) { publishApps(buildApps()); return; }
+    if (!m_appsMainAny || m_appsMain.count(pid)) return;   // nothing to look up, or already on its way
+    std::wstring b, n;
+    @autoreleasepool {
+        NSRunningApplication* a = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        b = toW(a.bundleIdentifier); n = toW(a.localizedName);
+    }
+    { std::lock_guard<std::mutex> l(g_mutex); m_appsMain[pid] = appFlagsFor(b, n); }   // not an app: 0, remembered
+    publishApps(snapshotApps());
+}
+void MacEngine::askMain(dispatch_block_t b) {   // any thread
+    auto alive = m_alive;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (alive->load() && m_running.load()) b(); });
+}
+
 static int profileIndexForId(int pid) {   // g_mutex held
     for (size_t k = 0; k < g_profiles.size(); k++) if (g_profiles[k].id == pid) return (int)k;
     return -1;
@@ -2844,16 +3008,10 @@ void MacEngine::onFront(NSRunningApplication* app) {   // main thread
     int flags = 0, prof = -1;
     {
         std::lock_guard<std::mutex> l(g_mutex);
-        int idx = -1;
-        for (size_t i = 0; i < g_cfg.exclude.size() && idx < 0; i++) {
-            const std::wstring& e = g_cfg.exclude[i];
-            if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
-            if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))) idx = (int)i;
-        }
-        if (idx < 0) flags = g_cfg.onlyListed ? 3 : 0;
-        else {
-            int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
-            flags = md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
+        const int idx = appRuleIndex(bundle, name, false);
+        flags = appRuleFlags(idx);
+        if (idx >= 0) {
+            const int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
             if (md == kExclUseProfile) prof = profileIndexForId(idx < (int)g_cfg.exclProf.size() ? g_cfg.exclProf[idx] : 0);
         }
         g_rules.fg = prof;

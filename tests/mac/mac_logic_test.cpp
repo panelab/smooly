@@ -316,6 +316,19 @@ int main() {
             if (!moving.fresh(300 + i, 300, t, 0)) { asks++; moving.set(300 + i, 300, t, 0, 7); }
         }
         CHECK(asks == 40, "pointer moving for 2 s: 20 lookups a second (got %d)", asks);
+        // reusable: an older answer for nearly the same point stands while it is asked again
+        // off the tap thread; a real move or another app in front asks on the spot.
+        HoverCache r; r.set(300, 300, 1000, 5, 9);
+        CHECK(!r.fresh(300, 300, 1000 + kHoverStillMs, 5) && r.reusable(300, 300, 1000 + kHoverStillMs, 5), "at rest past a second: reused, refreshed in the background");
+        CHECK(r.reusable(302, 298, 1100, 5) && !r.reusable(303, 300, 1100, 5), "a hand on a still mouse drifts 2 px; 3 px is a move");
+        CHECK(!r.reusable(300, 300, 1000 + kHoverStaleMs, 5) && !r.reusable(300, 300, 1100, 6) && !r.reusable(300, 300, 999, 5), "too old, another app in front, clock went back: ask now");
+        int sync = 0; HoverCache drift; t = 0;           // 2 s of notches, hand drifting a pixel back and forth
+        for (int i = 0; i < 200; i++, t += 10) {
+            const double x = 300 + (i % 3) - 1;
+            if (!drift.fresh(x, 300, t, 0) && !drift.reusable(x, 300, t, 0)) { sync++; drift.set(x, 300, t, 0, 7); }
+        }
+        CHECK(sync == 1, "drifting hand: one lookup on the tap thread in 2 s (got %d)", sync);
+
 
         CHECK(cgToAppKitY(0, 982) == 982 && cgToAppKitY(982, 982) == 0 && cgToAppKitY(100, 982) == 882, "top-left y to bottom-left y");
         CHECK(cgToAppKitY(-200, 982) == 1182, "a display above the main one");
