@@ -59,6 +59,9 @@ public:
 
     void rebuild();
     Q_INVOKABLE void addCaptured(int code);                     // button | mods<<4 | with<<8
+    // A press the "+" field received from the window although the engine should have taken
+    // it first (Qt::MouseButton and Qt::KeyboardModifiers as QML reports them).
+    Q_INVOKABLE void addFromWindow(int qtButton, int qtMods, bool missed);
 signals:
     void structureChanged();
     void message(const QString& text);

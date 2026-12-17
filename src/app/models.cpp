@@ -327,6 +327,37 @@ void ButtonsModel::addCaptured(int code) {
     }
 }
 
+// The engine takes every press the "+" field can add before the window sees it (macOS event
+// tap, Windows hook, Linux evdev grab). One that reaches the window anyway means smooly isn't
+// receiving that mouse: say so, and still add the button so the choice isn't lost.
+void ButtonsModel::addFromWindow(int qtButton, int qtMods, bool missed) {
+    int btn = 0;
+    switch (qtButton) {
+    case Qt::LeftButton: btn = 1; break;
+    case Qt::RightButton: btn = 2; break;
+    case Qt::MiddleButton: btn = 3; break;
+    case Qt::BackButton: btn = 4; break;
+    case Qt::ForwardButton: btn = 5; break;
+    default: return;
+    }
+    const bool mac = b_->isMac();
+    // smooly's bits: 1 Ctrl, 2 Shift, 4 Alt / Option, 8 Win / Command. Qt on macOS reports
+    // Command as Control and Control as Meta.
+    int mods = 0;
+    if (qtMods & (mac ? Qt::MetaModifier : Qt::ControlModifier)) mods |= 1;
+    if (qtMods & Qt::ShiftModifier) mods |= 2;
+    if (qtMods & Qt::AltModifier) mods |= 4;
+    if (qtMods & (mac ? Qt::ControlModifier : Qt::MetaModifier)) mods |= 8;
+    if (btn <= 2 && !mods) { addCaptured(btn); return; }   // a plain click is never added: say why
+    const int code = btn | (mods << 4);
+    capCommit(code, T_CLICK);
+    if (!missed) return;
+    const QString why = mac ? QStringLiteral("macOS isn't passing the mouse to smooly. In System Settings > Privacy & Security > Accessibility, remove smooly with the minus button and allow it again")
+                      : b_->platform() == QLatin1String("Linux") ? QStringLiteral("smooly can't read this mouse. General says what it needs")
+                      : QStringLiteral("Another program took the mouse first. Quit smooly from the tray and start it again");
+    emit message(QStringLiteral("warn|smooly didn't receive that press\n") + why);
+}
+
 // Add the captured button (if new) and the trigger the gesture showed, with a useful
 // starting action; say what happened.
 void ButtonsModel::capCommit(int code, int slot) {
