@@ -2,6 +2,10 @@
 // (src/app/cursorbuild.cpp) against the ones tools/cursorgen draws with resvg and the
 // repository keeps. Same files, same sizes, same hotspots, the same install.inf, and
 // images that differ only by antialiasing.
+// Those files are generated, not kept in git: where cursorgen hasn't run (Linux CI, nix,
+// a fresh checkout) each build is checked on its own against index.ini instead. Windows
+// CI runs cursorgen first and sets SMOOLY_CURSOR_REFS=required, so there the comparison
+// can't be skipped.
 #include "cursorbuild.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -13,6 +17,8 @@
 #include <QtEndian>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
+#include <algorithm>
 
 using namespace smooly::cursorbuild;
 
@@ -90,12 +96,69 @@ static void compare(const QImage& a, const QImage& b, Diff& d) {
     const double cov = std::abs(ca - cb) / std::max(ca, cb);
     const double moved = std::hypot(xa / ca - xb / cb, ya / ca - yb / cb) / a.width();
     const double col = std::max({ std::abs(ra / ca - rb / cb), std::abs(ga / ca - gb / cb), std::abs(ba / ca - bb / cb) });
-    if (cov > d.worstCov || col > d.worstCol) d.where = g_at + QStringLiteral(" cov %1%% col %2").arg(cov * 100, 0, 'f', 2).arg(col, 0, 'f', 1);
+    if (cov > d.worstCov || col > d.worstCol) d.where = g_at + QStringLiteral(" cov %1% col %2").arg(cov * 100, 0, 'f', 2).arg(col, 0, 'f', 1);
     d.worstCov = std::max(d.worstCov, cov); d.worstMove = std::max(d.worstMove, moved); d.worstCol = std::max(d.worstCol, col);
+}
+
+// Without reference files: every role's file in every folder, each a well-formed .cur or
+// .ani with the right frame count, the sizes and hotspots index.ini and cursorgen give,
+// art on every image, and an install.inf.
+static const int kStatic[] = { 32, 40, 48, 56, 64, 72, 80, 96, 128, 160, 192, 256 };
+static const int kAnim[] = { 32, 40, 48, 56, 64, 80, 96, 128 };
+static int hotPx(double units, int px) { return std::min(px - 1, int(units * px / 32.0)); }
+
+static int selfCheck(const QString& src, const QString& dst) {
+    Theme th;
+    CHECK(readTheme(src, &th));
+    CHECK(!th.roles.isEmpty());
+    int files = 0;
+    for (int fi = 0; fi < 3; fi++) {
+        const QString got = dst + u'/' + QLatin1String(kFolders[fi]);
+        QStringList want{ QStringLiteral("install.inf") };
+        for (const Role& r : th.roles) want << r.file;
+        want.sort();
+        want.removeDuplicates();
+        CHECK(QDir(got).entryList(QDir::Files, QDir::Name) == want);
+        QFile inf(got + QStringLiteral("/install.inf"));
+        CHECK(inf.open(QIODevice::ReadOnly) && inf.readAll().contains("[DefaultInstall]"));
+        for (const Role& r : th.roles) {
+            QFile f(got + u'/' + r.file);
+            if (!f.open(QIODevice::ReadOnly)) { CHECK(false); continue; }
+            const QByteArray b = f.readAll();
+            files++;
+            const bool anim = r.file.endsWith(QLatin1String(".ani"));
+            const QList<QByteArray> frames = anim ? readAni(b) : QList<QByteArray>{ b };
+            CHECK(frames.size() == r.frames);
+            if (anim) CHECK(b.startsWith("RIFF") && b.mid(8, 4) == "ACON" && u32(b, 4) == quint32(b.size() - 8));
+            const int* sizes = anim ? kAnim : kStatic;
+            const int n = anim ? int(std::size(kAnim)) : int(std::size(kStatic));
+            const Placement& p = r.place[fi];
+            for (const QByteArray& fr : frames) {
+                const QList<Img> imgs = readCur(fr);
+                CHECK(imgs.size() == n);
+                for (int j = 0; j < std::min(n, int(imgs.size())); j++) {
+                    const Img& im = imgs[j];
+                    const bool ok = im.size == sizes[j] && im.image.size() == QSize(sizes[j], sizes[j])
+                                 && im.hx == hotPx(p.hotX, sizes[j]) && im.hy == hotPx(p.hotY, sizes[j]);
+                    if (!ok) std::printf("  %s/%s %dpx: %d@%d,%d\n", kFolders[fi], qPrintable(r.file), sizes[j], im.size, im.hx, im.hy);
+                    CHECK(ok);
+                    long ink = 0;
+                    for (int y = 0; y < im.image.height(); y++) {
+                        const QRgb* px = reinterpret_cast<const QRgb*>(im.image.constScanLine(y));
+                        for (int x = 0; x < im.image.width(); x++) ink += qAlpha(px[x]) > 0;
+                    }
+                    CHECK(ink > 0);
+                }
+            }
+        }
+    }
+    return files;
 }
 
 int main(int argc, char** argv) {
     QGuiApplication app(argc, argv);
+    const bool refsRequired = qgetenv("SMOOLY_CURSOR_REFS") == "required";
+    int compared = 0, selfChecked = 0;
     const QString root = QStringLiteral(SMOOLY_SOURCE_DIR "/cursors");
     QTemporaryDir out;
     CHECK(out.isValid());
@@ -128,6 +191,18 @@ int main(int argc, char** argv) {
         CHECK(ok);
         if (!ok) { std::printf("  %s: %s\n", qPrintable(name), qPrintable(err)); continue; }
         CHECK(isBuilt(src, dst));
+        bool haveRefs = false;
+        for (auto* folder : kFolders)
+            if (!QDir(src + u'/' + QLatin1String(folder)).entryList(QDir::Files).isEmpty()) haveRefs = true;
+        if (!haveRefs) {
+            CHECK(!refsRequired);
+            const int files = selfCheck(src, dst);
+            selfChecked++;
+            std::printf("%-15s %3d files in %5lld ms; no reference files (cursorgen not run), checked against index.ini\n",
+                        qPrintable(name), files, (long long)ms);
+            continue;
+        }
+        compared++;
         Diff d;
         int files = 0;
         for (auto* folder : kFolders) {
@@ -183,6 +258,7 @@ int main(int argc, char** argv) {
         CHECK(d.worstCol < 12.0);
     }
     CHECK(themes >= 10);
+    std::printf("%d themes compared with cursorgen's files, %d checked on their own\n", compared, selfChecked);
     std::printf("%d themes: mean diff %.2f/255, %.2f%% edge pixels over 16; worst image: coverage %.2f%%, centre moved %.3f%%, colour %.1f/255\n", themes,
                 all.sum / std::max(1L, all.n), 100.0 * all.over16 / std::max(1L, all.n), 100.0 * all.worstCov, 100.0 * all.worstMove, all.worstCol);
 
