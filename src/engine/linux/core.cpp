@@ -32,7 +32,8 @@ const int kDblFallbackMs = 400;   // "Windows setting": GTK's and KDE's default 
 
 Core::Core(Host& h) : h_(h) { shapePts_.reserve(4000); }
 
-void Core::setSettings(Config cfg, std::vector<BtnMap> maps) {
+void Core::setSettings(Config cfg, std::vector<BtnMap> maps) { swapSettings(cfg, maps); }
+void Core::swapSettings(Config& cfg, std::vector<BtnMap>& maps) {
     const bool wasCurve = s_.curve != 0;
     std::swap(s_, cfg);
     std::swap(maps_, maps);
@@ -297,9 +298,11 @@ void Core::zoomKey(bool down) {
     h_.keyboard(k, 2);
     zoomCtrl_ = down;
 }
-bool Core::zoomReady(double now) {
+bool Core::zoomReady(double now, int& mods) {
     if (zoomCtrl_) return now - zoomCtrlAt_ >= kZoomLeadMs;
-    if (h_.mods() & 1) return true;                           // the user holds Ctrl already
+    if (mods == kModsAsk) mods = h_.mods();
+    if (mods == kModsUnknown) return false;                   // not sampled this frame: decide on the next
+    if (mods & 1) return true;                                // the user holds Ctrl already
     zoomKey(true); zoomCtrlAt_ = now;
     return false;
 }
@@ -379,7 +382,6 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
         capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capDev_ = devId; capMoved_ = 0; capWheeled_ = false;
         h_.captured(capCode_);
-        h_.seen();
         dev.swallowUp |= 1u << b;
         return true;
     }
@@ -400,7 +402,6 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     if (actTakesText(pHoldAct_)) pHoldText_ = pMap_.txt[T_HOLD]; else pHoldText_.clear();
     pHoldMs_ = holdMs(&pMap_); pHoldRep_ = pMap_.rep != 0 || actRepeats(pMap_.act[T_HOLD]);
     pPrecision_ = false; holdRepNext_ = 0;
-    h_.seen();
     // Fire a click as early as possible: when nothing else this
     // button could become (no double/triple, hold, release, drag or scroll), act on the press.
     bool pressFire = pMap_.act[T_CLICK] != 0 && !pMap_.act[T_DBL] && !pMap_.act[T_TRI] && !pMap_.act[T_HOLD]
@@ -715,7 +716,7 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     const Config& c = s_;
     auto clearPageWheel = [&]() { pageWheelAcc_ = 0; pageWheelMod_ = 0; };
     if (capBtn_) { clearPageWheel(); if (!capWheeled_) { capWheeled_ = true; h_.captured(capCode_ | kCapScroll); } return; }   // Click and Scroll
-    if (capture_ && horiz) { clearPageWheel(); h_.captured(delta > 0 ? 7 : 6); h_.seen(); return; }
+    if (capture_ && horiz) { clearPageWheel(); h_.captured(delta > 0 ? 7 : 6); return; }
     const int mods = h_.mods();
     const bool ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
     const int modAct = ctrl ? c.modCtrl : alt ? c.modAlt : 0;
@@ -893,7 +894,13 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
 }
 
 // ---- frame --------------------------------------------------------------------------
-double Core::tick(double now, double dtMs) {
+bool Core::tickNeedsMods() const {
+    const bool guards = glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0 || accV_ != 0.0 || accH_ != 0.0);
+    const bool zoomWait = !zoomCtrl_ && (zoomQ_ != 0 || (glideWheel_ && glideZoom_));
+    return guards || zoomWait;
+}
+
+double Core::tick(double now, double dtMs, int mods) {
     const Config& c = s_;
     auto runAct = [&](int a) { Cmd k; k.kind = Cmd::Act; k.a = a; h_.run(std::move(k)); };
 
@@ -954,8 +961,9 @@ double Core::tick(double now, double dtMs) {
     // Glide guards: a newly pressed modifier (or letting go of the Shift a Shift-scroll
     // needs) stops the glide, or its tail would turn into a zoom / sideways jump.
     if (glideWheel_ && (axV.rem != 0.0 || axH.rem != 0.0 || accV_ != 0.0 || accH_ != 0.0)) {
-        int m = h_.mods();
-        if ((m & ~glideMods_) != 0 || (glideKeep_ && (m & glideKeep_) != glideKeep_)) {
+        if (mods == kModsAsk) mods = h_.mods();
+        const int m = mods;
+        if (m >= 0 && ((m & ~glideMods_) != 0 || (glideKeep_ && (m & glideKeep_) != glideKeep_))) {
             stopGlide();
         }
     }
@@ -974,7 +982,7 @@ double Core::tick(double now, double dtMs) {
         emitV -= speed(autoY_) * dtMs;
         emitH += speed(autoX_) * dtMs;
     }
-    if (zoomQ_ && zoomReady(now)) {                           // Zoom drags, Button + Scroll zoom
+    if (zoomQ_ && zoomReady(now, mods)) {                     // Zoom drags, Button + Scroll zoom
         wheelOut(false, zoomQ_);
         zoomQ_ = 0;
         zoomCtrlUntil_ = now + kZoomHoldMs;
@@ -985,7 +993,7 @@ double Core::tick(double now, double dtMs) {
         if (w && zoomGlide) {
             // Smooth zoom (bound to Alt, the app needs Ctrl to read the wheel as zoom): hold
             // the glide back until Ctrl has been down a moment.
-            if (zoomReady(now)) zoomCtrlUntil_ = now + kZoomHoldMs;
+            if (zoomReady(now, mods)) zoomCtrlUntil_ = now + kZoomHoldMs;
             else w = 0;
         }
         accV_ -= w;
@@ -1009,7 +1017,7 @@ double Core::tick(double now, double dtMs) {
             outV = (int)std::lround(accV_);
             outH = (int)std::lround(accH_);
         }
-        if (outV && zoomGlide && !zoomReady(now)) {
+        if (outV && zoomGlide && !zoomReady(now, mods)) {
             zoomTailWait = true;
         } else {
             if (outV && zoomGlide) zoomCtrlUntil_ = now + kZoomHoldMs;

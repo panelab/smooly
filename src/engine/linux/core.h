@@ -12,6 +12,7 @@
 #include <linux/input.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 #include "config.h"
@@ -51,11 +52,47 @@ struct Host {
     virtual void pointer(const input_event* ev, int n) = 0;    // one write; the batch ends with its own SYN
     virtual void keyboard(const input_event* ev, int n) = 0;
     virtual void run(Cmd&& c) = 0;                 // hand to the action thread (never blocks)
-    virtual int  mods() = 0;                       // held modifiers: 1 Ctrl 2 Shift 4 Alt 8 Super
+    // Held modifiers: 1 Ctrl 2 Shift 4 Alt 8 Super. Asked from onReport (a press or a
+    // notch) and from tick() only when its caller passes kModsAsk.
+    virtual int  mods() = 0;
     virtual void shake(double holdMs) = 0;         // highlight the pointer for this long
     virtual void captured(int code) = 0;
-    virtual void seen() = 0;
     virtual void notify(const std::wstring& text) = 0;
+};
+
+// tick()'s modifier argument when it isn't a sampled state.
+static const int kModsAsk = -1;        // ask Host::mods() if this frame needs them (the tests)
+static const int kModsUnknown = -2;    // the caller didn't sample: a guard that needs them waits a frame
+
+// Everything one locked pass through Core writes, in order, so the engine can make the
+// uinput writes after letting go of its lock. Consecutive writes to the same device are
+// contiguous in `ev`, so they can go out as one write().
+struct OutBatch {
+    static const int kEvents = 512, kWrites = 64;
+    struct Write { bool kbd; int16_t off, n; };
+    input_event ev[kEvents];
+    Write w[kWrites];
+    int nev = 0, nw = 0;
+    // false: no room (the caller sends what it holds, clears, and adds again).
+    bool add(bool kbd, const input_event* e, int n) {
+        if (n <= 0) return true;
+        if (nw >= kWrites || nev + n > kEvents) return false;
+        std::memcpy(ev + nev, e, sizeof(input_event) * (size_t)n);
+        w[nw++] = { kbd, (int16_t)nev, (int16_t)n };
+        nev += n;
+        return true;
+    }
+    bool empty() const { return nw == 0; }
+    void clear() { nev = nw = 0; }
+    // f(kbd, events, count) per run of writes to one device, in order.
+    template <class F> void each(F&& f) const {
+        for (int i = 0; i < nw;) {
+            int j = i + 1, n = w[i].n;
+            while (j < nw && w[j].kbd == w[i].kbd) n += w[j++].n;
+            f(w[i].kbd, ev + w[i].off, n);
+            i = j;
+        }
+    }
 };
 
 // Shake to locate: direction reversals of horizontal travel inside a rolling window.
@@ -82,6 +119,9 @@ public:
     explicit Core(Host& h);
 
     void setSettings(Config cfg, std::vector<BtnMap> maps);   // a fresh snapshot of g_cfg / g_maps
+    // The same, swapping: cfg and maps come back holding the old settings, so the caller
+    // can free them after letting go of its lock.
+    void swapSettings(Config& cfg, std::vector<BtnMap>& maps);
     const Config& cfg() const { return s_; }
     void setExcl(int flags);       // the app in front: 1 ignore scrolling · 2 ignore buttons · 4 whole notches
     int  excl() const { return excl_; }
@@ -96,8 +136,12 @@ public:
     // A grabbed mouse disappeared: release any buttons held only by it and drop its state.
     void onDeviceRemoved(uint32_t devId);
     // One frame (or a timed wake-up). Returns how long until it wants the next tick:
-    // 0 = at the next frame, kIdle = nothing pending.
-    double tick(double now, double dtMs);
+    // 0 = at the next frame, kIdle = nothing pending. `mods`: the modifiers held now, sampled
+    // by the caller, or kModsAsk / kModsUnknown.
+    double tick(double now, double dtMs, int mods = kModsAsk);
+    // Does the next tick read the modifiers (the glide guards, or zoom waiting to see
+    // whether the user holds Ctrl)? The caller samples them only then.
+    bool tickNeedsMods() const;
     bool parked = true;            // the frame thread is not running frames (set by it)
 
     // Exposed for the tests.
@@ -167,7 +211,7 @@ private:
     bool   zoomCtrl_ = false;                      // our Ctrl is down
     double zoomCtrlAt_ = 0, zoomCtrlUntil_ = 0;
     void   zoomKey(bool down);
-    bool   zoomReady(double now);                  // Ctrl is down (ours, long enough, or the user's)
+    bool   zoomReady(double now, int& mods);       // Ctrl is down (ours, long enough, or the user's)
     int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; uint32_t capDev_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
     double dragWinT_ = 0, dragWinX_ = 0, dragWinY_ = 0;

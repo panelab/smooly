@@ -1,9 +1,10 @@
 // engine_mac.mm: smooly's macOS input engine.
 //
-//   input      two CGEventTaps on one thread with its own CFRunLoop. The main tap sees the
-//              wheel, button presses and modifier changes; the move tap sees pointer motion
-//              and is enabled only while something needs it (a held Click + Drag button, or
-//              "moving stops the glide" during a glide), so idle pointer motion never wakes us.
+//   input      CGEventTaps on one thread with its own CFRunLoop. The main tap sees the
+//              wheel, button presses and modifier changes. Pointer motion reaches us only
+//              while something needs it, so idle motion never wakes us: the move tap (which
+//              can change or swallow a move) while a held Click + Drag button needs it, the
+//              listen-only watch tap (which delays nothing) while moving should stop a glide.
 //   scrolling  real wheel notches are swallowed and replayed as pixel-based continuous scroll
 //              events, one per refresh of the display, by a frame loop that exists only
 //              while something moves (idle = no timer, no wakeups).
@@ -13,7 +14,10 @@
 //              from the tap callback, so a slow post can't time the tap out.
 //   rules      the app in front comes from NSWorkspace notifications (no polling); the app a
 //              wheel or button event goes to is the owner of the window under the pointer,
-//              asked of the window server when the pointer or the app in front has changed.
+//              asked of the window server when the pointer or the app in front has changed,
+//              and only while the Apps list has a rule. Each app's flags are kept by the main
+//              thread from launch and quit notifications; the tap thread never asks
+//              LaunchServices anything.
 //
 // Every synthetic event carries kTag in kCGEventSourceUserData and the taps pass those on.
 // Sign conventions are macOS's: axis 1 positive = scroll up, axis 2 positive = scroll left.
@@ -48,6 +52,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "engine.h"
@@ -57,6 +62,7 @@
 #include "mac_keys.h"
 #include "mac_logic.h"
 #include "draglock.h"
+#include "lookupcache.h"
 
 // A display link's target (macOS 14+): passes each vsync's time and period on. See "frames".
 @interface SmoolyVsyncTarget : NSObject {
@@ -67,7 +73,9 @@
 @end
 @implementation SmoolyVsyncTarget
 - (void)tick:(CADisplayLink*)l {
-    onTick(l.timestamp * 1000.0, (l.targetTimestamp - l.timestamp) * 1000.0);
+    @autoreleasepool {   // the vsync thread's CFRunLoop drains none by itself
+        onTick(l.timestamp * 1000.0, (l.targetTimestamp - l.timestamp) * 1000.0);
+    }
 }
 @end
 
@@ -115,8 +123,15 @@ static std::wstring toW(NSString* s) {
 }
 
 // ---- settings helpers (caller holds g_mutex) ---------------------------------------
+// The system's double-click interval, read on the main thread (start, settings, a change of
+// app in front), not by a release on the tap thread while it holds g_mutex.
+static std::atomic<int> s_sysDblMs{500};
+static void refreshSysDblClick() {   // main thread
+    const int ms = (int)([NSEvent doubleClickInterval] * 1000.0);
+    s_sysDblMs.store(ms < 100 ? 100 : ms > 2000 ? 2000 : ms);
+}
 static int dblMsIdx(int i) {   // kDblClickNames index; 3 = the system's double-click interval
-    if (i == 3) { int ms = (int)([NSEvent doubleClickInterval] * 1000.0); return ms < 100 ? 100 : ms > 2000 ? 2000 : ms; }
+    if (i == 3) return s_sysDblMs.load();
     return kDblClickMs[clampIdx(i, 3, 1)];
 }
 static int    dblMsOf(const Config& c)  { return dblMsIdx(clampIdx(c.dblSpeed, 4, 1)); }
@@ -296,10 +311,9 @@ static const CGEventField kEvFieldWindow   = (CGEventField)51;    // the window 
 // it filled in as the window server would have (AppKit drops a gesture it cannot place in
 // a window). The place has no public setter; without it the gesture goes to the app in front.
 struct GestTarget { pid_t pid = 0; long win = 0; double x = 0, y = 0; };   // x, y: the window's top left
-static GestTarget windowUnderPointer() {
+static GestTarget windowUnderPointer(CGPoint p) {
     GestTarget t;
     @autoreleasepool {
-        const CGPoint p = cursorPos();
         const double h = CGDisplayBounds(CGMainDisplayID()).size.height;
         const long win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, h)) belowWindowWithWindowNumber:0];
         if (win <= 0) return t;
@@ -318,7 +332,8 @@ static GestTarget windowUnderPointer() {
     }
     return t;
 }
-static void postGesture(int type, double value, int phase, const GestTarget& t) {
+// `p`: where the pointer is (cursorPos), read once per frame by the caller.
+static void postGesture(int type, double value, int phase, const GestTarget& t, CGPoint p) {
     using SetWinLoc = void (*)(CGEventRef, CGPoint);
     static const SetWinLoc setWinLoc = reinterpret_cast<SetWinLoc>(dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation"));
     CGEventRef e = CGEventCreate(evSource());
@@ -328,7 +343,6 @@ static void postGesture(int type, double value, int phase, const GestTarget& t) 
     CGEventSetIntegerValueField(e, kGestFieldPhase, phase);
     CGEventSetDoubleValueField(e, kGestFieldValue, value);
     CGEventSetIntegerValueField(e, kCGEventSourceUserData, kTag);
-    const CGPoint p = cursorPos();
     CGEventSetLocation(e, p);
     if (t.pid > 0 && t.pid != getpid() && setWinLoc) {
         CGEventSetIntegerValueField(e, kEvFieldWindow, t.win);
@@ -636,6 +650,70 @@ static void runMacro(const std::wstring& text) {
     }).detach();
 }
 
+// ---- Apps-list rules --------------------------------------------------------------------
+// The Apps-list entry for an app, or -1. `appSuffix` also matches "Name.app". g_mutex held.
+static int appRuleIndex(const std::wstring& bundle, const std::wstring& name, bool appSuffix) {
+    for (size_t i = 0; i < g_cfg.exclude.size(); i++) {
+        const std::wstring& e = g_cfg.exclude[i];
+        if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
+        if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))
+            || (appSuffix && !name.empty() && wildMatch(e.c_str(), (name + L".app").c_str()))) return (int)i;
+    }
+    return -1;
+}
+// The flags an entry gives (-1: no entry): 1 scrolling off, 2 buttons off (3 = all), 4 whole
+// notches. g_mutex held.
+static int appRuleFlags(int idx) {
+    if (idx < 0) return g_cfg.onlyListed ? 3 : 0;
+    const int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
+    return md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
+}
+// An event's app, by bundle id and name; a process that is no app gets 0. g_mutex held.
+static int appFlagsFor(const std::wstring& bundle, const std::wstring& name) {
+    if (bundle.empty() && name.empty()) return 0;
+    return appRuleFlags(appRuleIndex(bundle, name, true));
+}
+// Whether any app can get flags other than 0. Without that, which app an event goes to
+// doesn't matter and nobody asks. g_mutex held.
+static bool anyAppRule() {
+    if (g_cfg.onlyListed) return true;
+    for (const std::wstring& e : g_cfg.exclude) if (!isDeviceRule(e) && e.find(L':') == std::wstring::npos) return true;
+    return false;
+}
+// Every running app's flags, built on the main thread and handed to the tap thread whole.
+// Never changed once handed over: a change makes a new table.
+struct AppTable {
+    int  gen = -1;                          // MacEngine::rulesGen() it was built for
+    bool any = false;                       // anyAppRule(); false: every app is 0, the rest is empty
+    int  dflt = 0;                          // flags of an app no entry names
+    std::unordered_map<pid_t, int> flags;   // by process, while `any`
+};
+
+// The owner of the window at `p` (global display coordinates), 0 = none or not known.
+// `known` remembers which process owns each window seen lately, so a window met before costs
+// the hit test alone: about 0.06 ms of window server round trip, against 0.2 ms with the
+// window list query a new one needs. The hit test is the window server's own, so windows
+// that let the mouse through don't count. Any thread but the main one's events.
+static pid_t windowOwnerAt(CGPoint p, SmallCache<long, pid_t, 32>& known, double mainH) {
+    if (mainH <= 0.0) mainH = CGDisplayBounds(CGMainDisplayID()).size.height;
+    long win = 0;
+    @autoreleasepool {
+        win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, mainH)) belowWindowWithWindowNumber:0];
+    }
+    if (win <= 0) return 0;
+    if (const pid_t* c = known.find(win)) return *c;
+    pid_t pid = 0;
+    if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {   // Copy: ours to release
+        if (CFArrayGetCount(a) > 0) {
+            CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)CFArrayGetValueAtIndex(a, 0), kCGWindowOwnerPID);
+            if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);   // Get: borrowed from the array
+        }
+        CFRelease(a);
+    }
+    if (pid > 0) known.put(win, pid);   // window numbers aren't reused for a long time
+    return pid;
+}
+
 // ---- the engine ------------------------------------------------------------------------
 class MacEngine final : public Engine {
 public:
@@ -646,6 +724,10 @@ public:
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_axQ = dispatch_queue_create("com.smooly.windows",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        m_hoverQ = dispatch_queue_create("com.smooly.hover",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        m_hidQ = dispatch_queue_create("com.smooly.hid",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_slot = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);
         dispatch_source_set_timer(m_slot, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(m_slot, ^{ slotFired(); });
@@ -658,6 +740,8 @@ public:
         dispatch_source_cancel(m_slot);
         dispatch_sync(m_frameQ, ^{});
         dispatch_sync(m_axQ, ^{ axDrop(); });
+        dispatch_sync(m_hoverQ, ^{});
+        dispatch_sync(m_hidQ, ^{});
     }
 
     bool start(const EngineEvents& ev, std::wstring* error) override;
@@ -714,25 +798,30 @@ public:
     // tap thread
     CGEventRef onMain(CGEventType type, CGEventRef ev);
     CGEventRef onMove(CGEventType type, CGEventRef ev);
+    CGEventRef onWatch(CGEventType type, CGEventRef ev);
+    // m_hidQ
     void onHidValue(IOHIDValueRef v);
     void onHidDevice() { if (m_running.load() && nowMs() - m_startAt > 1500.0 && m_ev.devicesChanged) m_ev.devicesChanged(); }
     void onHidDeviceRemoved(IOHIDDeviceRef dev);
 
 private:
     // --- tap side
-    CGEventRef onWheel(CGEventRef ev, int mods, int excl);
-    CGEventRef onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase);
+    CGEventRef onWheel(CGEventRef ev, int mods, int excl, const Config& c);
+    CGEventRef onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase, const Config& c);
     CGEventRef onDown(int btn, int mods, CGEventRef ev, int excl);
     CGEventRef onUp(int btn, CGEventRef ev);
     int  exclFor(CGEventRef ev);               // Apps-list bits for the app an event goes to (8 = smooly itself)
     pid_t hoverPid(CGEventRef ev);             // owner of the window under the pointer (cached), 0 = not known
+    void hoverRefresh(CGPoint p, int gen);     // ask again on m_hoverQ, keep the cached answer meanwhile
     int  heldOther(int btn) const;
     void stopGlideLocked();                    // caller holds g_mutex
     void flushPendingClick();                  // tap thread
     void queueMediaSteps(bool bright, int n);  // coalesced volume / brightness steps
     void drainMediaSteps(bool bright);         // actQ
     void dropPressEffects();
-    void updateMoveTap();
+    void updateMoveTap();                      // tap thread, takes no lock
+    void requestMoveTapSync();                 // any thread: updateMoveTap on the tap thread soon
+    void glideMoved(int dx, int dy);           // tap thread: the pointer moved during a glide
     void freeze(bool on);
     bool tiltDue(int dir);
     // --- actions
@@ -779,11 +868,23 @@ private:
     void vsyncThreadStart();
     void vsyncThreadStop();
     void rebuildLinks();                       // main thread
+    void refreshDisplays();                    // main thread: m_rates, m_mainH
+    double refreshHz(CGDirectDisplayID* display);   // frameQ: from m_rates, no window server call
     // --- rules
     void onFront(NSRunningApplication* app);   // main thread
     void refreshFront();
+    int  rulesGen() const { return g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095); }
+    std::shared_ptr<const AppTable> buildApps();       // main thread: every running app again
+    std::shared_ptr<const AppTable> snapshotApps();    // main thread
+    void publishApps(std::shared_ptr<const AppTable> t);   // main thread: hand it to the tap thread
+    void appChanged(NSRunningApplication* app, bool launched);   // main thread
+    void appAsked(pid_t pid);                  // main thread: the tap thread met a process it has no flags for
+    void askMain(dispatch_block_t b);
     void applyRules();
-    void refreshHidWatch();                    // tap thread
+    void refreshHidWatch();                    // m_hidQ
+    void hidStart();                           // main thread
+    void hidStop();                            // main thread
+    void dropUnpluggedButtons();               // tap thread: a mouse went away holding a button
     bool hasDeviceRule();
     void writeLaunchAgent();
 
@@ -800,17 +901,26 @@ private:
     double m_startAt = 0.0;
 
     // taps (created in start, run on m_thread)
-    CFMachPortRef      m_tap = nullptr, m_moveTap = nullptr;
-    CFRunLoopSourceRef m_src = nullptr, m_moveSrc = nullptr;
-    CFRunLoopRef       m_rl = nullptr;
+    CFMachPortRef      m_tap = nullptr, m_moveTap = nullptr, m_watchTap = nullptr;
+    CFRunLoopSourceRef m_src = nullptr, m_moveSrc = nullptr, m_watchSrc = nullptr;
+    // The tap thread's run loop, retained: other threads queue blocks on it, and stop() lets
+    // go of it only once none of them can still be holding it.
+    std::atomic<CFRunLoopRef> m_rl{nullptr};
     std::thread        m_thread;
     bool               m_moveOn = false;     // tap thread
+    std::atomic<bool>  m_watchOn{false};     // written by the tap thread
+    std::atomic<bool>  m_tapSyncQueued{false};
     std::atomic<bool>  m_tapAlive{false};
+    std::atomic<unsigned> m_tapTimeouts{0};  // times macOS switched a tap off for answering too slowly
+    id                 m_activity = nil;     // the NSProcessInfo activity held while running
 
-    // HID (tap thread)
-    IOHIDManagerRef m_hid = nullptr;
-    bool            m_hidOpen = false;
-    IOHIDDeviceRef  m_lastDev = nullptr;
+    // HID: the manager delivers on m_hidQ, never on the tap thread's run loop. With a device
+    // rule it reports every input value of every mouse, hundreds a second.
+    IOHIDManagerRef   m_hid = nullptr;       // created and released on the main thread
+    dispatch_queue_t  m_hidQ = nil;
+    dispatch_semaphore_t m_hidGone = nil;    // signalled by the manager's cancel handler
+    std::atomic<bool> m_hidOpen{false};      // m_hidQ writes it
+    IOHIDDeviceRef    m_lastDev = nullptr;   // m_hidQ
 
     // queues
     dispatch_queue_t  m_frameQ = nil, m_actQ = nil;
@@ -820,7 +930,9 @@ private:
     enum : int { kSrcNone = 0, kSrcLink, kSrcCv, kSrcTimer };
     int        m_frameSrc = kSrcNone;        // frameQ: what drives the frames of this glide
     uint32_t   m_frameDisplay = 0;           // frameQ: the display whose link that is
-    FramePacer m_pacer;                      // frameQ
+    mac::FramePacer m_pacer;                 // frameQ (pacing.h has a FramePacer of its own)
+    double     m_framePeriod = 1000.0 / 60.0;   // frameQ: the display's own period (ms) for this glide
+    IdleGrace  m_grace;                      // frameQ: empty frames ridden out during a drag
     double     m_slotAt = 0.0, m_slotDt = 0.0;   // frameQ: the armed slot (0 = none) and its physics step
     double     m_watchAt = 0.0;              // frameQ: when the timer fires as the watchdog (no slot armed)
     double     m_lastPost = 0.0;             // frameQ: when the last frame ran (uptime ms)
@@ -836,6 +948,8 @@ private:
     NSMutableDictionary* m_links = nil;      // vsync thread: display id -> CADisplayLink
     std::mutex           m_linkMx;
     std::vector<uint32_t> m_linkIds;         // m_linkMx
+    std::vector<DisplayRate> m_rates;        // m_linkMx: each display's place and refresh rate (refreshDisplays)
+    std::atomic<double>  m_ptX{-1e9}, m_ptY{-1e9};   // where the taps last saw the pointer (-1e9: not yet)
     id                   m_screenObs = nil;  // main thread
     dispatch_source_t m_acTimer = nil;       // actQ: auto-click
     std::atomic<bool> m_frameOn{false};
@@ -877,7 +991,9 @@ private:
 
     // scroll physics (g_mutex)
     ScrollAxis   m_axV, m_axH;
-    bool         m_glideWheel = false;
+    // Changed under g_mutex; read without it where an answer a moment old does no harm (the
+    // move taps, and skipping the lock when there is no glide to stop).
+    std::atomic<bool> m_glideWheel{false};
     int          m_glideMods = 0;
     int          m_glideKeep = 0;
     CGEventFlags m_glideFlags = 0;
@@ -896,9 +1012,11 @@ private:
     // wheel bookkeeping (tap thread)
     double m_lastV = 0, m_lastH = 0, m_burstV = 0, m_burstH = 0;
     TrackpadShaper m_tp;                     // tap thread: trackpad gestures in flight
+    int    m_tpInverted = -1;                // tap thread: that gesture's isDirectionInvertedFromDevice (-1 = not read)
     double m_stopAt = 0; int m_stopDir = 0, m_stopAcc = 0;
     double m_tiltLastAt = 0, m_tiltNextAt = 0; int m_tiltDir = 0;
     double m_moveSinceNotch = 0;
+    double m_glideStopPx = kGlideLeavePx;    // tap thread: travel that stops a glide (kGlideNudgePx with stopMove)
     double m_seenAt = 0; int m_seenCode = 0;
 
     // the active press. m_pm guards the hand-over between the tap thread and the hold timer.
@@ -951,20 +1069,34 @@ private:
     std::mutex   m_frontMx;
     std::wstring m_front, m_frontName;       // m_frontMx
     std::atomic<int> m_fgFlags{0};
-    id           m_wsObs = nil;              // main thread
-    pid_t        m_pidCache = -1; int m_pidFlags = 0, m_pidGen = -1;   // tap thread
-    std::atomic<int> m_frontGen{0};          // bumped when another app comes to the front
+    id           m_wsObs = nil, m_launchObs = nil, m_quitObs = nil;   // main thread
+    std::atomic<int> m_frontGen{0};          // bumped when another app comes to the front (or one quits)
+    std::shared_ptr<const AppTable> m_apps;  // tap thread: the main thread replaces it, never changes it
+    int          m_appsAsked = -1;           // tap thread: the rules generation a new table was asked for
+    SmallCache<pid_t, double, 8> m_pidAsked; // tap thread: processes asked about, and when
+    std::unordered_map<pid_t, int> m_appsMain;   // main thread: what the next table holds
+    int          m_appsMainGen = -1, m_appsMainDflt = 0;   // main thread
+    bool         m_appsMainAny = false;      // main thread
     HoverCache   m_hover;                    // tap thread
-    long         m_hoverWin = 0; pid_t m_hoverWinPid = 0;   // tap thread: the last window asked about
+    SmallCache<long, pid_t, 32> m_winPid;    // tap thread: window -> owner
+    SmallCache<long, pid_t, 32> m_winPidQ;   // m_hoverQ: window -> owner
+    dispatch_queue_t  m_hoverQ = nil;        // background refreshes of the window under the pointer
+    std::atomic<bool> m_hoverBusy{false};    // one is queued
+    std::atomic<double> m_mainH{0.0};        // the main display's height (main thread keeps it)
     bool         m_trusted = false;
 };
 
 // ======================================================================= start / stop
+// A CFRunLoop on a thread of our own drains no autorelease pool, so anything autoreleased in
+// a callback would pile up until the thread ends. Each callback gets its own pool.
 static CGEventRef mainTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, void* ctx) {
-    return static_cast<MacEngine*>(ctx)->onMain(type, ev);
+    @autoreleasepool { return static_cast<MacEngine*>(ctx)->onMain(type, ev); }
 }
 static CGEventRef moveTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, void* ctx) {
-    return static_cast<MacEngine*>(ctx)->onMove(type, ev);
+    @autoreleasepool { return static_cast<MacEngine*>(ctx)->onMove(type, ev); }
+}
+static CGEventRef watchTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, void* ctx) {
+    @autoreleasepool { return static_cast<MacEngine*>(ctx)->onWatch(type, ev); }
 }
 static void hidValueCb(void* ctx, IOReturn, void*, IOHIDValueRef v) { static_cast<MacEngine*>(ctx)->onHidValue(v); }
 static void hidDeviceCb(void* ctx, IOReturn, void*, IOHIDDeviceRef) { static_cast<MacEngine*>(ctx)->onHidDevice(); }
@@ -1016,46 +1148,51 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         if (error) *error = L"macOS refused smooly's event tap. " "Turn on smooly in System Settings > Privacy & Security > Accessibility. If it is already on, macOS is remembering an older copy: select smooly there, remove it with the minus button, and allow it again.";
         return false;
     }
+    // Listen only: macOS hands it a copy and sends the event on without waiting for us. If
+    // macOS refuses it, the move tap watches glides instead, as it used to.
+    m_watchTap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap, kCGEventTapOptionListenOnly, moveMask, watchTapCb, this);
     m_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_tap, 0);
     m_moveSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_moveTap, 0);
+    m_watchSrc = m_watchTap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_watchTap, 0) : nullptr;
     CGEventTapEnable(m_moveTap, false);
-    m_moveOn = false;
+    if (m_watchTap) CGEventTapEnable(m_watchTap, false);
+    m_moveOn = false; m_watchOn.store(false); m_tapSyncQueued.store(false);
+    refreshDisplays();
+    refreshSysDblClick();
+    m_hover = HoverCache{}; m_winPid.clear(); m_pidAsked.clear(); m_appsAsked = -1;
+    m_apps = buildApps();   // in place before the tap sees its first event
     m_running.store(true);
     m_startAt = nowMs();
     vsyncThreadStart();
 
     std::promise<void> ready;
     std::future<void> readyF = ready.get_future();
+    // An LSUIElement app with no window open is what App Nap naps: timers coalesced, the
+    // process throttled, and the tap thread with it. Held until stop(). Idle system sleep
+    // stays allowed; the display link and timers keep their precision.
+    m_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                                                                reason:@"Smoothing scrolling and mouse buttons"];
     m_thread = std::thread([this, &ready]() {
         pthread_setname_np("smooly event tap");
-        m_rl = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(m_rl, m_src, kCFRunLoopCommonModes);
-        CFRunLoopAddSource(m_rl, m_moveSrc, kCFRunLoopCommonModes);
+        // Every event the taps see waits for this thread: never queue it behind work that can wait.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRetain(rl);
+        m_rl.store(rl);
+        CFRunLoopAddSource(rl, m_src, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, m_moveSrc, kCFRunLoopCommonModes);
+        if (m_watchSrc) CFRunLoopAddSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         CGEventTapEnable(m_tap, true);
         m_tapAlive.store(true);
-        // Mice coming and going, and (only while a device rule exists) which one is in use.
-        m_hid = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-        if (m_hid) {
-            NSDictionary* match = @{ @kIOHIDDeviceUsagePageKey : @1, @kIOHIDDeviceUsageKey : @2 };   // generic desktop / mouse
-            IOHIDManagerSetDeviceMatching(m_hid, (__bridge CFDictionaryRef)match);
-            IOHIDManagerRegisterDeviceMatchingCallback(m_hid, hidDeviceCb, this);
-            IOHIDManagerRegisterDeviceRemovalCallback(m_hid, hidDeviceRemoveCb, this);
-            IOHIDManagerRegisterInputValueCallback(m_hid, hidValueCb, this);
-            IOHIDManagerScheduleWithRunLoop(m_hid, m_rl, kCFRunLoopDefaultMode);
-            refreshHidWatch();
-        }
         ready.set_value();
         while (m_running.load()) CFRunLoopRun();
-        if (m_hid) {
-            if (m_hidOpen) IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
-            IOHIDManagerUnscheduleFromRunLoop(m_hid, m_rl, kCFRunLoopDefaultMode);
-            CFRelease(m_hid); m_hid = nullptr; m_hidOpen = false; m_lastDev = nullptr;
-        }
-        CFRunLoopRemoveSource(m_rl, m_src, kCFRunLoopCommonModes);
-        CFRunLoopRemoveSource(m_rl, m_moveSrc, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, m_src, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, m_moveSrc, kCFRunLoopCommonModes);
+        if (m_watchSrc) CFRunLoopRemoveSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         m_tapAlive.store(false);
     });
     readyF.wait();
+    hidStart();   // after the tap thread: an unplugged mouse's buttons are cleaned up there
 
     NSNotificationCenter* nc = [[NSWorkspace sharedWorkspace] notificationCenter];
     m_wsObs = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
@@ -1064,6 +1201,15 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         NSRunningApplication* app = n.userInfo[NSWorkspaceApplicationKey];
         m_frontGen++;   // windows changed order: what is under the pointer may have too
         onFront(app);
+    }];
+    m_launchObs = [nc addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil
+                                   queue:[NSOperationQueue mainQueue]
+                              usingBlock:^(NSNotification* n) { appChanged(n.userInfo[NSWorkspaceApplicationKey], true); }];
+    m_quitObs = [nc addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification* n) {
+        m_frontGen++;   // its windows are gone from under the pointer
+        appChanged(n.userInfo[NSWorkspaceApplicationKey], false);
     }];
     // Spaces are added and removed in Mission Control, which a Space change follows.
     m_spaceObs = [nc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
@@ -1087,16 +1233,22 @@ void MacEngine::stop() {
     if (!m_running.exchange(false)) return;
     if (m_wsObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_wsObs]; m_wsObs = nil; }
     if (m_spaceObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_spaceObs]; m_spaceObs = nil; }
-    if (m_rl) {   // queued, so it can't be lost if the loop hasn't started running yet
-        CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
-        CFRunLoopWakeUp(m_rl);
+    if (m_launchObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_launchObs]; m_launchObs = nil; }
+    if (m_quitObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_quitObs]; m_quitObs = nil; }
+    hidStop();   // before the tap thread: its callbacks queue work there
+    if (CFRunLoopRef rl = m_rl.load()) {   // queued, so it can't be lost if the loop hasn't started running yet
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
+        CFRunLoopWakeUp(rl);
     }
     if (m_thread.joinable()) m_thread.join();
-    m_rl = nullptr;
+    CFRunLoopRef oldRl = m_rl.exchange(nullptr);   // released at the end, once the queues are drained
     if (m_tap) { CGEventTapEnable(m_tap, false); CFMachPortInvalidate(m_tap); CFRelease(m_tap); m_tap = nullptr; }
     if (m_moveTap) { CGEventTapEnable(m_moveTap, false); CFMachPortInvalidate(m_moveTap); CFRelease(m_moveTap); m_moveTap = nullptr; }
+    if (m_watchTap) { CGEventTapEnable(m_watchTap, false); CFMachPortInvalidate(m_watchTap); CFRelease(m_watchTap); m_watchTap = nullptr; }
     if (m_src) { CFRelease(m_src); m_src = nullptr; }
     if (m_moveSrc) { CFRelease(m_moveSrc); m_moveSrc = nullptr; }
+    if (m_watchSrc) { CFRelease(m_watchSrc); m_watchSrc = nullptr; }
+    m_watchOn.store(false);
     // Let go of everything: the press, the glide, held keys and buttons, the pointer.
     { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false; m_glideKeep = 0; m_clearAcc = true; m_gestAdd = 0.0;
       m_swAdd = 0.0; m_swMotion = 0; m_swEnd = 0; }
@@ -1113,7 +1265,7 @@ void MacEngine::stop() {
     dispatch_sync(m_frameQ, ^{
         stopFrames(false);
         if (m_cv) { CVDisplayLinkRelease(m_cv); m_cv = nullptr; m_cvDisplay.store(0); }
-        if (m_gest.active) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+        if (m_gest.active) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo, cursorPos());
         if (m_sw.live) postDockSwipe(m_swLive, m_sw.prog, kPhaseCancelled, 0.0);   // the Dock springs back
         m_sw.reset(); m_swGen++;
         m_gest.reset(); m_out.reset(); m_nv = NotchOut{}; m_nh = NotchOut{};
@@ -1121,19 +1273,25 @@ void MacEngine::stop() {
     });
     dispatch_async(m_axQ, ^{ axDrop(); });
     vsyncThreadStop();
+    if (m_activity) { [[NSProcessInfo processInfo] endActivity:m_activity]; m_activity = nil; }
+    dispatch_sync(m_hoverQ, ^{});   // the last queue that may still hold the run loop
+    if (oldRl) CFRelease(oldRl);
 }
 
 // ======================================================================= taps
 CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
         if (m_running.load() && m_tap) CGEventTapEnable(m_tap, true);
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;   // our own
     const int mods = modsOf(CGEventGetFlags(ev));
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
 
     if (type == kCGEventFlagsChanged) {
         // A modifier pressed mid-glide (or releasing a Smooth Zoom modifier) stops the glide.
+        if (!m_glideWheel.load()) return ev;   // no glide: nothing to stop, no lock
         std::lock_guard<std::mutex> l(g_mutex);
         if (m_glideWheel && ((mods & ~m_glideMods) != 0 || (m_glideKeep && (mods & m_glideKeep) != m_glideKeep)))
             stopGlideLocked();
@@ -1187,17 +1345,30 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         // A plain left / right click is never ours: pass it before any lookup. Only the
         // modifier and chord variants (and the release of a press we took) go further.
         if (btn <= 2 && !m_pBtn.load()) {
-            if (down && !mods && !with) {
-                std::lock_guard<std::mutex> l(g_mutex);   // ...but it stops a wheel glide, like a tap on a trackpad
-                if (m_glideWheel) stopGlideLocked();
+            if (down && !mods && !with) {   // ...but it stops a wheel glide, like a tap on a trackpad
+                if (m_glideWheel.load()) { std::lock_guard<std::mutex> l(g_mutex); if (m_glideWheel) stopGlideLocked(); }
                 return ev;
             }
             if (!down && !(m_swallowUp & bit) && btn != m_pauseUp) return ev;
         }
     }
 
-    int enabled, debounce;
-    { std::lock_guard<std::mutex> l(g_mutex); enabled = g_cfg.enabled; debounce = g_cfg.debounce; }
+    // Everything this event reads from the settings, copied under one lock: a wheel notch used
+    // to take g_mutex six or seven times, a trackpad event three.
+    Config c;
+    {
+        std::lock_guard<std::mutex> l(g_mutex);
+        c.enabled = g_cfg.enabled; c.debounce = g_cfg.debounce;
+        if (type == kCGEventScrollWheel) {
+            c.tilt = g_cfg.tilt; c.reverse = g_cfg.reverse; c.reverseH = g_cfg.reverseH; c.reverseCS = g_cfg.reverseCS;
+            c.scrollOn = g_cfg.scrollOn; c.smoothness = g_cfg.smoothness; c.shiftHoriz = g_cfg.shiftHoriz;
+            c.modCtrl = g_cfg.modCtrl; c.modAlt = g_cfg.modAlt; c.modCmd = g_cfg.modCmd;
+            c.speedPx = g_cfg.speedPx; c.hspeed = g_cfg.hspeed; c.accelAmt = g_cfg.accelAmt; c.accelRamp = g_cfg.accelRamp;
+            c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
+            c.slowPrecise = g_cfg.slowPrecise; c.tpDir = g_cfg.tpDir; c.tpSpeed = g_cfg.tpSpeed; c.tpMods = g_cfg.tpMods;
+        }
+    }
+    const int enabled = c.enabled, debounce = c.debounce;
     // Master switch off: hands off, except a press already in flight gets its release, and
     // a button whose Click is "Pause smooly" can still resume.
     if (!enabled && !m_pBtn.load()) {
@@ -1219,7 +1390,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     }
 
     if (type == kCGEventScrollWheel) {
-        CGEventRef r = onWheel(ev, mods, excl);
+        CGEventRef r = onWheel(ev, mods, excl, c);
         updateMoveTap();
         return r;
     }
@@ -1240,70 +1411,70 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
 }
 
 // The process that owns the window under the pointer: where a wheel or button event goes,
-// whichever app is in front. One round trip to the window server (about 0.06 ms; 0.2 ms
-// when the window is a new one), and only when HoverCache says the last answer is stale,
-// so a scroll with the pointer at rest asks once a second. The hit test is the window
-// server's own, so windows that let the mouse through don't count. Tap thread.
+// whichever app is in front. Asked on the spot (windowOwnerAt) only when HoverCache has no
+// answer for about this point: the pointer moved, or another app came to the front. An
+// answer that is merely old is used while m_hoverQ asks again, so a scroll with the hand
+// resting on the mouse never waits for the window server. Tap thread.
 pid_t MacEngine::hoverPid(CGEventRef ev) {
     const CGPoint p = CGEventGetLocation(ev);
     const double now = nowMs();
     const int gen = m_frontGen.load();
     if (m_hover.fresh(p.x, p.y, now, gen)) return (pid_t)m_hover.pid;
-    pid_t pid = 0;
-    @autoreleasepool {
-        const double h = CGDisplayBounds(CGMainDisplayID()).size.height;
-        const long win = (long)[NSWindow windowNumberAtPoint:NSMakePoint(p.x, cgToAppKitY(p.y, h)) belowWindowWithWindowNumber:0];
-        if (win > 0 && win == m_hoverWin) pid = m_hoverWinPid;
-        else if (win > 0) {
-            if (CFArrayRef a = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win)) {
-                if (CFArrayGetCount(a) > 0) {
-                    CFNumberRef n = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)CFArrayGetValueAtIndex(a, 0), kCGWindowOwnerPID);
-                    if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);
-                }
-                CFRelease(a);
-            }
-            m_hoverWin = win; m_hoverWinPid = pid;
-        }
+    if (m_hover.reusable(p.x, p.y, now, gen)) {   // about here, and not new: use it, and past a second ask again
+        if (now - m_hover.at >= kHoverStillMs) hoverRefresh(p, gen);
+        return (pid_t)m_hover.pid;
     }
+    const pid_t pid = windowOwnerAt(p, m_winPid, m_mainH.load());
     m_hover.set(p.x, p.y, now, gen, pid);
     return pid;
+}
+void MacEngine::hoverRefresh(CGPoint p, int gen) {   // tap thread
+    if (m_hoverBusy.exchange(true)) return;
+    CFRunLoopRef rl = m_rl.load();
+    if (!rl) { m_hoverBusy.store(false); return; }
+    CFRetain(rl);   // the answer comes back on this run loop, which may be gone by then
+    const double ax = m_hover.x, ay = m_hover.y, h = m_mainH.load();
+    dispatch_async(m_hoverQ, ^{
+        const pid_t pid = windowOwnerAt(p, m_winPidQ, h);
+        m_hoverBusy.store(false);
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            // Only onto the answer it refreshes: a lookup on the spot since then is newer.
+            if (m_hover.valid && m_hover.gen == gen && m_hover.x == ax && m_hover.y == ay) m_hover.set(p.x, p.y, nowMs(), gen, pid);
+        });
+        CFRunLoopWakeUp(rl);
+        CFRelease(rl);
+    });
 }
 
 // Apps-list bits for the app an event is going to: 1 scrolling off, 2 buttons off (3 = all),
 // 4 whole notches. smooly's own window gets smooth scrolling and buttons like any app (the
 // Buttons page's "+" field sees its presses first, in capture mode, before any of this).
 // That app is the one under the pointer; the event's target process (the app in front) and
-// then the app in front's rules are the fallbacks. One lookup per change of app.
+// then the app in front's rules are the fallbacks. With no app rule at all nothing is looked
+// up. The flags come from the main thread's table; a process it lacks is asked about there
+// and gets the flags of an unlisted app until the answer comes. Tap thread.
 int MacEngine::exclFor(CGEventRef ev) {
+    const AppTable* t = m_apps.get();
+    if (!t) return 0;
+    const int gen = rulesGen();
+    if (t->gen != gen && m_appsAsked != gen) {   // the Apps list changed and no new table has come yet
+        m_appsAsked = gen;
+        askMain(^{ publishApps(buildApps()); });
+    }
+    if (!t->any) return 0;
     const pid_t me = getpid();
-    pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
+    const pid_t pid = (pid_t)rulePid(hoverPid(ev), (long)CGEventGetIntegerValueField(ev, kCGEventTargetUnixProcessID), me);
     if (pid <= 0) return m_fgFlags.load();
     if (pid == me) return 0;
-    int gen = g_exclGen.load() * 4096 + (m_cfgGen.load() & 4095);
-    if (pid == m_pidCache && gen == m_pidGen) return m_pidFlags;
-    std::wstring bundle, name;
-    @autoreleasepool {
-        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        bundle = toW(app.bundleIdentifier); name = toW(app.localizedName);
+    const auto it = t->flags.find(pid);
+    if (it != t->flags.end()) return it->second;
+    const double now = nowMs();
+    const double* asked = m_pidAsked.find(pid);
+    if (!asked || now - *asked > 1000.0) {
+        m_pidAsked.put(pid, now);
+        askMain(^{ appAsked(pid); });
     }
-    int flags = 0;
-    if (!bundle.empty() || !name.empty()) {
-        std::lock_guard<std::mutex> l(g_mutex);
-        int idx = -1;
-        for (size_t i = 0; i < g_cfg.exclude.size() && idx < 0; i++) {
-            const std::wstring& e = g_cfg.exclude[i];
-            if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
-            if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))
-                || (!name.empty() && wildMatch(e.c_str(), (name + L".app").c_str()))) idx = (int)i;
-        }
-        if (idx < 0) flags = g_cfg.onlyListed ? 3 : 0;
-        else {
-            int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
-            flags = md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
-        }
-    }
-    m_pidCache = pid; m_pidGen = gen; m_pidFlags = flags;
-    return flags;
+    return t->dflt;
 }
 
 int MacEngine::heldOther(int btn) const {
@@ -1312,18 +1483,52 @@ int MacEngine::heldOther(int btn) const {
     return 0;
 }
 
-// Pointer motion goes through the move tap only while it is wanted: a held button with a
-// Click + Drag action, or a wheel glide that moving the mouse should stop.
-void MacEngine::updateMoveTap() {
-    bool want = false;
-    if (m_capBtn.load()) want = true;   // watch a captured press for a drag
-    else if (m_pBtn.load() && m_pDragAct.load() != 0) want = true;
-    else if (m_pBtn.load() && m_pBtn.load() <= 2) want = true;   // retype the swallowed button's drags
-    else {
-        std::lock_guard<std::mutex> l(g_mutex);
-        want = m_glideWheel;            // moving away stops a glide (sooner with stopMove)
+// Pointer motion reaches us only while something needs it:
+//   m_moveTap   (filtering: every move waits for us) a captured press, or a managed press
+//               whose drags are changed or swallowed: Click + Drag, and a left or right
+//               button we took (its drags are retyped)
+//   m_watchTap  (listen only: macOS sends the move on without waiting) a wheel glide that
+//               moving the mouse should stop
+// Called after every event the taps handle, so it reads atomics only: a lock or a window
+// server call here would be paid per wheel notch. CGEventTapEnable runs only on a change.
+void MacEngine::updateMoveTap() {   // tap thread
+    const int pb = m_pBtn.load();
+    bool filter = m_capBtn.load() != 0 || (pb && (m_pDragAct.load() != 0 || pb <= 2));
+    bool watch = !filter && !pb && m_glideWheel.load();
+    if (!m_watchTap) { filter = filter || watch; watch = false; }   // no listening tap: the move tap watches
+    if (filter != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, filter); m_moveOn = filter; }
+    if (watch != m_watchOn.load() && m_watchTap) { CGEventTapEnable(m_watchTap, watch); m_watchOn.store(watch); }
+}
+// A glide that ended elsewhere (the frame loop, a click, another app in front) switches the
+// watch tap off now, not on the next move. Safe under g_mutex: it only queues a block.
+void MacEngine::requestMoveTapSync() {   // any thread
+    if (m_tapSyncQueued.exchange(true)) return;
+    CFRunLoopRef rl = m_rl.load();
+    if (!rl) { m_tapSyncQueued.store(false); return; }
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ m_tapSyncQueued.store(false); updateMoveTap(); });
+    CFRunLoopWakeUp(rl);
+}
+// "Moving the mouse stops the glide": after kGlideLeavePx of travel (kGlideNudgePx with
+// stopMove, read at the notch). The lock is taken once per glide, when it stops.
+void MacEngine::glideMoved(int dx, int dy) {   // tap thread
+    m_moveSinceNotch += std::abs(dx) + std::abs(dy);
+    if (m_moveSinceNotch <= m_glideStopPx) return;
+    m_moveSinceNotch = -1e12;   // once per glide
+    if (!m_glideWheel.load()) return;
+    std::lock_guard<std::mutex> l(g_mutex);
+    if (m_glideWheel) stopGlideLocked();
+}
+CGEventRef MacEngine::onWatch(CGEventType type, CGEventRef ev) {   // tap thread; the event has gone on already
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
+        if (m_running.load() && m_watchTap && m_watchOn.load()) CGEventTapEnable(m_watchTap, true);
+        return ev;
     }
-    if (want != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, want); m_moveOn = want; }
+    if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
+    if (!m_glideWheel.load() || m_pBtn.load() || m_capBtn.load()) { updateMoveTap(); return ev; }   // normally off already
+    glideMoved((int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX), (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY));
+    return ev;
 }
 
 // Every mode: 6 Precision warps the detached cursor, 11 / 12 go through the Accessibility
@@ -1338,10 +1543,12 @@ void MacEngine::freeze(bool on) {
 
 CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
         if (m_running.load() && m_moveTap && m_moveOn) CGEventTapEnable(m_moveTap, true);
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
+    { const CGPoint lp = CGEventGetLocation(ev); m_ptX.store(lp.x, std::memory_order_relaxed); m_ptY.store(lp.y, std::memory_order_relaxed); }
     int dx = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX);
     int dy = (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY);
     const int pb = m_pBtn.load();
@@ -1353,16 +1560,9 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         }
         return ev;
     }
-    if (!pb) {   // "Moving the mouse stops the glide"
-        m_moveSinceNotch += std::abs(dx) + std::abs(dy);
-        if (m_moveSinceNotch > kGlideNudgePx) {
-            std::lock_guard<std::mutex> l(g_mutex);
-            if (m_moveSinceNotch > (g_cfg.stopMove ? kGlideNudgePx : kGlideLeavePx)) {
-                m_moveSinceNotch = -1e12;   // once per glide
-                if (m_glideWheel) stopGlideLocked();
-            }
-        }
-        updateMoveTap();   // switches this tap off once the glide is over
+    if (!pb) {   // the watch tap's job, unless macOS refused it; or a press that just ended
+        if (!m_watchTap && m_glideWheel.load()) glideMoved(dx, dy);
+        updateMoveTap();   // switches this tap off once nothing needs it
         return ev;
     }
     // The app never saw the managed button go down, so its drags reach it as plain moves.
@@ -1703,27 +1903,30 @@ bool MacEngine::winFrame() {   // frameQ
     return true;
 }
 
-CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase) {
+CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phase, const Config& c) {
     if (excl & 1) return ev;   // the app opted out of smooly's scrolling
-    int tpDir, tpSpeed, tpMods, modCtrl, modAlt, modCmd, turbo, precise;
-    { std::lock_guard<std::mutex> l(g_mutex);
-      tpDir = g_cfg.tpDir; tpSpeed = g_cfg.tpSpeed; tpMods = g_cfg.tpMods; modCtrl = g_cfg.modCtrl; modAlt = g_cfg.modAlt;
-      modCmd = g_cfg.modCmd; turbo = g_cfg.turbo; precise = g_cfg.precise; }
+    const bool began = phase == 1 /* Began */ || phase == 128 /* MayBegin */;
+    if (began) { m_tpInverted = -1; m_tp.reset(); }   // a new gesture, maybe from another device: read its direction again
     const bool ctrl = mods & 1, alt = mods & 4, cmd = mods & 8;
-    const int modAct = tpMods ? (ctrl ? modCtrl : alt ? modAlt : cmd ? modCmd : 0) : 0;
+    // The usual case, 120 times a second while two fingers move: own direction, 100 %, and no
+    // modifier with an action held. Nothing to change.
+    if (c.tpDir == 0 && c.tpSpeed == 100 && (!c.tpMods || !(ctrl || alt || cmd))) return ev;
+    const int modAct = c.tpMods ? (ctrl ? c.modCtrl : alt ? c.modAlt : cmd ? c.modCmd : 0) : 0;
     // A modifier with no action here (or Page by page) keeps the system's meaning:
     // Control + trackpad scroll is macOS's own zoom, for one.
     if ((ctrl || alt || cmd) && (modAct == 0 || modAct == 4)) return ev;
-    if (phase == 1 /* Began */ || phase == 128 /* MayBegin */) m_tp.reset();
 
     bool flip = false;
-    if (tpDir != 0 && modAct != 5) {   // zoom keeps its own sense, as with the wheel
-        NSEvent* ne = [NSEvent eventWithCGEvent:ev];
-        flip = trackpadFlip(tpDir, ne.isDirectionInvertedFromDevice);
+    if (c.tpDir != 0 && modAct != 5) {   // zoom keeps its own sense, as with the wheel
+        if (m_tpInverted < 0) {   // AppKit is the only reader of it: one NSEvent per gesture, not per event
+            NSEvent* ne = [NSEvent eventWithCGEvent:ev];
+            m_tpInverted = ne.isDirectionInvertedFromDevice ? 1 : 0;
+        }
+        flip = trackpadFlip(c.tpDir, m_tpInverted == 1);
     }
-    double scale = tpSpeed / 100.0;
-    if (modAct == 1) scale *= turbo / 10.0;
-    else if (modAct == 2) scale *= precise / 100.0;
+    double scale = c.tpSpeed / 100.0;
+    if (modAct == 1) scale *= c.turbo / 10.0;
+    else if (modAct == 2) scale *= c.precise / 100.0;
     const bool swap = modAct == 3;
     if (!flip && scale == 1.0 && !swap && modAct != 5) return ev;
 
@@ -1759,21 +1962,20 @@ static void flipScroll(CGEventRef ev, bool v, bool h) {
     if (h) { flipI(kCGScrollWheelEventDeltaAxis2); flipD(kCGScrollWheelEventFixedPtDeltaAxis2); flipI(kCGScrollWheelEventPointDeltaAxis2); }
 }
 
-CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
+CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c) {
     if (excl & 8) return ev;   // smooly's own window scrolls natively
     // Trackpads and Magic Mice send phased gestures: already smooth, so never re-timed.
     // smooly reshapes each event instead: the trackpad's own direction and speed, and the
     // Control / Option + scroll actions.
     const int64_t phase = CGEventGetIntegerValueField(ev, kCGScrollWheelEventScrollPhase);
     const int64_t momentum = CGEventGetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase);
-    if (phase != 0 || momentum != 0) return onTrackpad(ev, mods, excl, phase);
+    if (phase != 0 || momentum != 0) return onTrackpad(ev, mods, excl, phase, c);
     // Continuous but unphased: a mouse whose wheel (free-spin, or its maker's software)
     // already sends smooth pixels, or another scroll tool in front of smooly. smooly doesn't
     // smooth it twice, but Reverse still applies, so the setting works on every mouse.
     if (CGEventGetIntegerValueField(ev, kCGScrollWheelEventIsContinuous) != 0) {
         if (excl & 1) return ev;
-        bool rv, rh;
-        { std::lock_guard<std::mutex> l(g_mutex); rv = g_cfg.reverse != 0; rh = g_cfg.reverseH != 0; }
+        const bool rv = c.reverse != 0, rh = c.reverseH != 0;
         const bool mod = mods & (1 | 4 | 8);   // Control / Option / Command + scroll keep the app's meaning
         if ((rv && !mod) || rh) flipScroll(ev, rv && !mod && !(mods & 2), rh);
         return ev;
@@ -1807,8 +2009,9 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
 
     // Click + Scroll: the active managed press, or a held left / right with a scroll variant.
     BtnMap sMap; bool sHasMap = false;
-    int sa = 0, sbtn = 0, rcs = 0;
-    {
+    int sa = 0, sbtn = 0;
+    const int rcs = c.reverseCS;
+    if (m_pBtn.load() || (m_held & 6)) {   // nothing held: no Click + Scroll, no lock
         std::lock_guard<std::mutex> l(g_mutex);
         if (int pb = m_pBtn.load()) {
             std::lock_guard<std::mutex> p(m_pm);
@@ -1819,7 +2022,6 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
                 if (const BtnMap* m = mapAt(pickBtn(pb2, mods, heldOther(pb2)))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
             }
         }
-        rcs = g_cfg.reverseCS;
     }
     if (!horizWheel && sa != 0) {
         m_pScrolled.store(true);
@@ -1883,14 +2085,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
         if (a) { if (tiltDue(tb == 7 ? 1 : -1)) fire(a, k, t); return NULL; }
     }
 
-    // Snapshot what the decision needs.
-    Config c;
-    { std::lock_guard<std::mutex> l(g_mutex);
-      c.tilt = g_cfg.tilt; c.reverse = g_cfg.reverse; c.reverseH = g_cfg.reverseH; c.scrollOn = g_cfg.scrollOn;
-      c.smoothness = g_cfg.smoothness; c.modCtrl = g_cfg.modCtrl; c.modAlt = g_cfg.modAlt; c.shiftHoriz = g_cfg.shiftHoriz;
-      c.speedPx = g_cfg.speedPx; c.hspeed = g_cfg.hspeed; c.accelAmt = g_cfg.accelAmt; c.accelRamp = g_cfg.accelRamp;
-      c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
-      c.modCmd = g_cfg.modCmd; c.slowPrecise = g_cfg.slowPrecise; }
+    m_glideStopPx = c.stopMove ? kGlideNudgePx : kGlideLeavePx;
 
     if (horizWheel && c.tilt >= 1) {   // tilt wheel used as buttons
         if (c.tilt == 1 || (excl & 3)) return ev;
@@ -1953,11 +2148,12 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
     else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
 
-    {   // A notch against a running glide stops it, like a finger on a trackpad.
-        if (m_stopDir && (sv != m_stopDir || now - m_stopAt > 250.0 || m_stopAcc >= 120)) m_stopDir = 0;
-        if (m_stopDir) { m_stopAcc += 120; return NULL; }
+    // A notch against a running glide stops it, like a finger on a trackpad.
+    if (m_stopDir && (sv != m_stopDir || now - m_stopAt > 250.0 || m_stopAcc >= 120)) m_stopDir = 0;
+    if (m_stopDir) { m_stopAcc += 120; return NULL; }
+    {
+        std::lock_guard<std::mutex> l(g_mutex);   // the check and the queueing under one lock
         if (c.stopRev) {
-            std::lock_guard<std::mutex> l(g_mutex);
             const ScrollAxis& ax = toHoriz ? m_axH : m_axV;
             if (m_glideWheel && std::fabs(ax.rem) > unit * 0.25 && ((ax.rem > 0.0) != (dir > 0))) {
                 stopGlideLocked();
@@ -1965,9 +2161,6 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
                 return NULL;
             }
         }
-    }
-    {
-        std::lock_guard<std::mutex> l(g_mutex);
         Curve pc = curveFor(1, 1.0);   // Precise: the snappiest curve, no long tail
         queueScroll(toHoriz ? m_axH : m_axV, dir * unit, cap, 0.0, (modAct == 2 || slow) ? &pc : nullptr);
         m_glideWheel = true;
@@ -1988,6 +2181,7 @@ void MacEngine::stopGlideLocked() {   // caller holds g_mutex
     stopAxis(m_axV); stopAxis(m_axH);
     m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false; m_glideKeep = 0;
     m_clearAcc = true;
+    if (m_watchOn.load()) requestMoveTapSync();
 }
 
 void MacEngine::flushPendingClick() {   // tap thread
@@ -2059,7 +2253,7 @@ void MacEngine::dropPressEffects() {   // tap thread: end what the active press 
 }
 
 CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
-    if (btn <= 2) {   // a click stops a wheel glide dead, the way a tap stops a trackpad fling
+    if (btn <= 2 && m_glideWheel.load()) {   // a click stops a wheel glide dead, the way a tap stops a trackpad fling
         std::lock_guard<std::mutex> l(g_mutex);
         if (m_glideWheel) stopGlideLocked();
     }
@@ -2406,7 +2600,7 @@ void MacEngine::performSystem(int a) {   // actQ
     case ACT_LOOKUP:   // Quick Look in Finder (Space), Look Up anywhere else (Ctrl+Cmd+D)
         if (frontApp() == L"com.apple.finder") chord(0, mk::Space); else chord(8 | 1, mk::D);
         break;
-    case ACT_SMARTZOOM: postGesture(kGestSmartZoom, 0.0, 0, windowUnderPointer()); break;   // one event, no phase
+    case ACT_SMARTZOOM: { const CGPoint p = cursorPos(); postGesture(kGestSmartZoom, 0.0, 0, windowUnderPointer(p), p); break; }   // one event, no phase
     case ACT_APPWINDOWS: dockNotify(CFSTR("com.apple.expose.front.awake"), "2"); break;   // App Exposé
     case 22: chord(1, mk::LeftArrow); break;             // Space to the left (Ctrl+Left)
     case 23: chord(1, mk::RightArrow); break;            // Space to the right (Ctrl+Right)
@@ -2458,6 +2652,8 @@ void MacEngine::performSystem(int a) {   // actQ
 //   macOS 12, 13   a CVDisplayLink, started and stopped per glide. Its first callback takes
 //                  5 to 13 ms and its timestamps wander by half a millisecond, so it is second.
 //   neither        the dispatch timer below, at the display's nominal rate, not locked to it.
+// The rate is worked out per display on the main thread when the screens change
+// (refreshDisplays): a ProMotion panel's display mode says 0 Hz, NSScreen says 120.
 // SMOOLY_FRAME_SOURCE=cv / timer picks the second or third by hand (to compare, and the only
 // way to run them on a newer macOS).
 //
@@ -2468,7 +2664,8 @@ void MacEngine::performSystem(int a) {   // actQ
 // frameQ arms a one-shot timer for the slot; the frame runs when it fires. The same timer,
 // armed further out, is the watchdog: a link that goes quiet mid-glide (its screen went
 // away or to sleep) hands the rest of the glide to the dispatch timer.
-static double refreshHz(CGDirectDisplayID* display) {
+// The slow way, for a display refreshDisplays hasn't seen yet: window server calls.
+static double refreshHzSlow(CGDirectDisplayID* display) {
     CGPoint p = cursorPos();
     CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
     CGGetDisplaysWithPoint(p, 1, &d, &n);
@@ -2478,6 +2675,36 @@ static double refreshHz(CGDirectDisplayID* display) {
     if (hz < 1.0) hz = 60.0;   // built-in panels report 0
     *display = d;
     return hz < 60.0 ? 60.0 : hz > 240.0 ? 240.0 : hz;
+}
+void MacEngine::refreshDisplays() {   // main thread
+    std::vector<DisplayRate> rs;
+    @autoreleasepool {
+        for (NSScreen* sc in [NSScreen screens]) {
+            NSNumber* n = sc.deviceDescription[@"NSScreenNumber"];
+            if (!n) continue;
+            DisplayRate r;
+            r.id = n.unsignedIntValue;
+            const CGRect b = CGDisplayBounds(r.id);
+            r.b = PxRect{ b.origin.x, b.origin.y, b.size.width, b.size.height };
+            double modeHz = 0.0;
+            if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(r.id)) { modeHz = CGDisplayModeGetRefreshRate(m); CGDisplayModeRelease(m); }   // Copy: released here
+            r.hz = screenHz((double)sc.maximumFramesPerSecond, modeHz);   // macOS 12+
+            rs.push_back(r);
+        }
+    }
+    m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
+    std::lock_guard<std::mutex> l(m_linkMx);
+    m_rates = std::move(rs);
+}
+// The display the pointer is on (where the taps last saw it) and its rate.
+double MacEngine::refreshHz(CGDirectDisplayID* display) {   // frameQ
+    double x = m_ptX.load(std::memory_order_relaxed), y = m_ptY.load(std::memory_order_relaxed);
+    if (x < -1e8) { const CGPoint p = cursorPos(); x = p.x; y = p.y; }
+    {
+        std::lock_guard<std::mutex> l(m_linkMx);
+        if (const DisplayRate* r = displayAt(m_rates, x, y)) { *display = r->id; return r->hz; }
+    }
+    return refreshHzSlow(display);
 }
 static int frameSourcePref() {   // 0 = the best there is, else a kSrc value forced by hand
     static const int v = [] {
@@ -2494,6 +2721,8 @@ void MacEngine::startFrames() {   // frameQ
     if (m_frameSrc != kSrcNone) return;
     CGDirectDisplayID d = 0;
     const double period = 1000.0 / refreshHz(&d);
+    m_framePeriod = period;
+    m_grace.reset();
     const double now = machMs();
     // A notch that came in as the last glide ended: its final frame is less than a frame
     // old, and a first frame now would be two in one.
@@ -2508,20 +2737,26 @@ void MacEngine::startFrames() {   // frameQ
     m_frameSrc = src;
     if (d != m_frameDisplay) { m_frameDisplay = d; m_pacer.forget(); }
     // The first frame moves at once, or waits a few ms for its slot (FramePacer says which).
-    double slot = 0.0;
+    // A frame that moved at once, or one less than a period ago (not fresh), is followed by
+    // the slot after it when a slot is known, instead of waiting for the link's first vsync
+    // after the resume, which can take a frame or more.
+    double slot = 0.0, dt = period;
     if (fresh && m_pacer.begin(now, period, &slot)) {
         m_lastPost = now;
         if (!frameStep(period)) { stopFrames(); return; }
+        slot = m_pacer.predict(now, period, &dt);
+    } else if (!fresh) {
+        slot = m_pacer.predict(now, period, &dt);
     }
     m_vsyncAt = now;
-    m_slotAt = slot; m_slotDt = period;
+    m_slotAt = slot; m_slotDt = slot != 0.0 ? std::min(dt, 100.0) : period;
     armSlot(slot);      // 0 = the watchdog, until the first vsync
 }
 void MacEngine::stopFrames(bool again) {   // frameQ
     if (m_frameSrc == kSrcLink) {
         const uint32_t d = m_frameDisplay;
         if (m_vsRl) {
-            CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{ if (@available(macOS 14.0, *)) [(CADisplayLink*)m_links[@(d)] setPaused:YES]; });
+            CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{ @autoreleasepool { if (@available(macOS 14.0, *)) [(CADisplayLink*)m_links[@(d)] setPaused:YES]; } });
             CFRunLoopWakeUp(m_vsRl);
         }
     } else if (m_frameSrc == kSrcCv) {
@@ -2572,8 +2807,10 @@ void MacEngine::vsyncThreadStop() {
     if (m_screenObs) { [[NSNotificationCenter defaultCenter] removeObserver:m_screenObs]; m_screenObs = nil; }
     { std::lock_guard<std::mutex> l(m_linkMx); m_linkIds.clear(); }
     CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{
-        if (@available(macOS 14.0, *)) for (CADisplayLink* l in m_links.allValues) [l invalidate];
-        m_links = nil;
+        @autoreleasepool {
+            if (@available(macOS 14.0, *)) for (CADisplayLink* l in m_links.allValues) [l invalidate];
+            m_links = nil;
+        }
         CFRunLoopStop(CFRunLoopGetCurrent());
     });
     CFRunLoopWakeUp(m_vsRl);
@@ -2584,6 +2821,7 @@ void MacEngine::vsyncThreadStop() {
 // the main thread; it then lives on the vsync thread's run loop.
 void MacEngine::rebuildLinks() {   // main thread
     if (!m_running.load() || !m_vsRl) return;
+    refreshDisplays();
     if (@available(macOS 14.0, *)) {
         NSMutableDictionary* fresh = [NSMutableDictionary dictionary];
         for (NSScreen* s in [NSScreen screens]) {
@@ -2599,7 +2837,7 @@ void MacEngine::rebuildLinks() {   // main thread
             l.paused = YES;
             fresh[n] = l;
         }
-        CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{
+        CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{ @autoreleasepool {
             for (CADisplayLink* l in m_links.allValues) [l invalidate];
             m_links = fresh;
             std::vector<uint32_t> ids;
@@ -2609,7 +2847,7 @@ void MacEngine::rebuildLinks() {   // main thread
             }
             std::lock_guard<std::mutex> lk(m_linkMx);
             m_linkIds = ids;
-        });
+        } });
         CFRunLoopWakeUp(m_vsRl);
     }
 }
@@ -2619,7 +2857,7 @@ bool MacEngine::linkResume(uint32_t d) {   // frameQ
         if (std::find(m_linkIds.begin(), m_linkIds.end(), d) == m_linkIds.end()) return false;
     }
     if (!m_vsRl) return false;
-    CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{ if (@available(macOS 14.0, *)) [(CADisplayLink*)m_links[@(d)] setPaused:NO]; });
+    CFRunLoopPerformBlock(m_vsRl, kCFRunLoopCommonModes, ^{ @autoreleasepool { if (@available(macOS 14.0, *)) [(CADisplayLink*)m_links[@(d)] setPaused:NO]; } });
     CFRunLoopWakeUp(m_vsRl);
     return true;
 }
@@ -2650,6 +2888,8 @@ void MacEngine::vsyncTick(uint32_t display, double g, double period) {   // fram
     if ((m_frameSrc != kSrcLink && m_frameSrc != kSrcCv) || display != m_frameDisplay) return;   // a straggler
     double dt = 0.0;
     const double now = machMs();
+    if (!(std::fabs(g - now) < 1000.0)) return;   // a vsync time nowhere near now is a bad timestamp: the watchdog decides
+    period = linkPeriod(period, m_framePeriod);   // a 0 or wild period (first tick after a resume) would misplace every slot
     m_vsyncAt = now;
     const double at = m_pacer.next(g, period, now, &dt);
     m_slotAt = at; m_slotDt = dt > 100.0 ? 100.0 : dt;   // clamp hiccups, as the timer does
@@ -2689,7 +2929,7 @@ void MacEngine::startTimer() {   // frameQ
     const double hz = refreshHz(&d);
     m_frameSrc = kSrcTimer;
     m_lastFrame = nowMs();
-    m_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, m_frameQ);
+    m_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, m_frameQ);   // no coalescing
     const uint64_t iv = (uint64_t)(NSEC_PER_SEC / hz);
     dispatch_source_set_timer(m_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)iv), iv, 0);
     dispatch_source_set_event_handler(m_timer, ^{ timerTick(); });
@@ -2721,6 +2961,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         if (swEnd) { m_swMotion = 0; m_swEnd = 0; }
         distMul = deskMulOf(g_cfg);
     }
+    if (!m_glideWheel.load() && m_watchOn.load()) requestMoveTapSync();   // the glide is over: stop watching moves
     if (clearAcc) { m_nv.acc = m_nh.acc = 0.0; m_out.reset(); }
     const bool autoOn = m_autoOn.load();
     const int ax = autoOn ? m_autoX.load() : 0, ay = autoOn ? m_autoY.load() : 0;
@@ -2748,19 +2989,20 @@ bool MacEngine::frameStep(double dt) {   // frameQ
     // Pinch / rotate: this frame's share of what the wheel or the drag has asked for.
     bool gesturing = false;
     if (gadd != 0.0 || m_gest.active) {
+        const CGPoint gp = cursorPos();               // once for every event this frame posts
         if (m_gest.active && gkind != m_gestLive) {   // the other kind takes over
-            postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+            postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo, gp);
             m_gest.reset();
         }
         const bool rot = gkind == kGestRotate;
         const GestureEase::Out g = m_gest.step(gadd, dt, ghold == kGestWheel ? kGestWheelTau : kGestDragTau, ghold == kGestHeld,
                                                ghold == kGestWheel ? kGestQuietMs : 0.0, rot ? 0.05 : 0.0005);
         if (g.begin) {
-            m_gestLive = gkind; m_gestTo = windowUnderPointer();   // one gesture stays with the window it began over
-            postGesture(m_gestLive, 0.0, kPhaseBegan, m_gestTo);
+            m_gestLive = gkind; m_gestTo = windowUnderPointer(gp);   // one gesture stays with the window it began over
+            postGesture(m_gestLive, 0.0, kPhaseBegan, m_gestTo, gp);
         }
-        if (g.value != 0.0) postGesture(m_gestLive, g.value, kPhaseChanged, m_gestTo);
-        if (g.end) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo);
+        if (g.value != 0.0) postGesture(m_gestLive, g.value, kPhaseChanged, m_gestTo, gp);
+        if (g.end) postGesture(m_gestLive, 0.0, kPhaseEnded, m_gestTo, gp);
         gesturing = g.going;
     }
     // Dock swipe: one event a frame carrying all the travel since the last, as a trackpad
@@ -2795,17 +3037,24 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         warped = true;
     }
     const bool windowing = winFrame();
-    return going || gesturing || swiping || warped || windowing;
+    const bool moved = going || gesturing || swiping || warped || windowing;
+    // A drag the frame loop serves rides out the frames where the hand sent nothing, so the
+    // display link isn't paused and resumed every few frames (IdleGrace).
+    const bool interactive = m_precOn.load() || m_winMode.load() != 0 || m_panActive.load() || m_sw.live || swMotion != 0
+                             || (m_gest.active && ghold == kGestHeld);
+    return m_grace.keep(moved, interactive, dt, kIdleGraceMs);
 }
 
 // ======================================================================= settings
 void MacEngine::settingsChanged() {
     m_cfgGen++;
     m_settingsGen.fetch_add(1);
+    if (m_running.load()) publishApps(buildApps());
+    refreshSysDblClick();
     bool on;
     { std::lock_guard<std::mutex> l(g_mutex); on = g_cfg.enabled != 0; }
     if (!on) setMaster(false);
-    if (m_rl) { CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ refreshHidWatch(); }); CFRunLoopWakeUp(m_rl); }
+    if (m_hid) dispatch_async(m_hidQ, ^{ refreshHidWatch(); });
     refreshFront();
 }
 void MacEngine::setMaster(bool on) {
@@ -2814,20 +3063,79 @@ void MacEngine::setMaster(bool on) {
     { std::lock_guard<std::mutex> l(m_mediaMx); m_volSteps.clear(); m_brightSteps.clear(); }
     m_autoClickLatch.store(false);
     m_appSwBtn.store(0);
-    if (m_rl) {   // the press state belongs to the tap thread
-        CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{
+    if (CFRunLoopRef rl = m_rl.load()) {   // the press state belongs to the tap thread
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{
             if (m_pBtn.load()) {
                 dropPressEffects();
                 { std::lock_guard<std::mutex> p(m_pm); m_swallowUp |= 1u << m_pBtn.load(); m_pBtn.store(0); m_pHasMap = false; m_pressGen++; }
                 m_pDragAct.store(0); updateMoveTap();
             }
         });
-        CFRunLoopWakeUp(m_rl);
+        CFRunLoopWakeUp(rl);
     }
     dispatch_async(m_actQ, ^{ releaseHeld(); });
 }
 
 // ======================================================================= rules
+std::shared_ptr<const AppTable> MacEngine::buildApps() {   // main thread
+    const int gen = rulesGen();   // read first: a change while this runs leaves it stale, and it is asked for again
+    bool any;
+    { std::lock_guard<std::mutex> l(g_mutex); any = anyAppRule(); m_appsMainDflt = appRuleFlags(-1); }
+    std::vector<std::pair<pid_t, std::pair<std::wstring, std::wstring>>> apps;
+    if (any) {
+        @autoreleasepool {
+            for (NSRunningApplication* a in [[NSWorkspace sharedWorkspace] runningApplications])
+                apps.push_back({ a.processIdentifier, { toW(a.bundleIdentifier), toW(a.localizedName) } });
+        }
+    }
+    m_appsMain.clear();
+    {
+        std::lock_guard<std::mutex> l(g_mutex);
+        for (const auto& a : apps) m_appsMain[a.first] = appFlagsFor(a.second.first, a.second.second);
+    }
+    m_appsMainAny = any;
+    m_appsMainGen = gen;
+    return snapshotApps();
+}
+std::shared_ptr<const AppTable> MacEngine::snapshotApps() {   // main thread
+    auto t = std::make_shared<AppTable>();
+    t->gen = m_appsMainGen; t->any = m_appsMainAny; t->dflt = m_appsMainDflt; t->flags = m_appsMain;
+    return t;
+}
+void MacEngine::publishApps(std::shared_ptr<const AppTable> t) {   // main thread
+    CFRunLoopRef rl = m_rl.load();
+    if (!rl) return;
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ m_apps = t; });
+    CFRunLoopWakeUp(rl);
+}
+void MacEngine::appChanged(NSRunningApplication* app, bool launched) {   // main thread
+    if (!app || !m_running.load()) return;
+    if (m_appsMainGen != rulesGen()) { publishApps(buildApps()); return; }
+    if (!m_appsMainAny) return;   // no app rules: the tap thread never looks
+    const pid_t pid = app.processIdentifier;
+    if (launched) {
+        const std::wstring b = toW(app.bundleIdentifier), n = toW(app.localizedName);
+        std::lock_guard<std::mutex> l(g_mutex);
+        m_appsMain[pid] = appFlagsFor(b, n);
+    } else if (!m_appsMain.erase(pid)) return;
+    publishApps(snapshotApps());
+}
+void MacEngine::appAsked(pid_t pid) {   // main thread
+    if (m_appsMainGen != rulesGen()) { publishApps(buildApps()); return; }
+    if (!m_appsMainAny || m_appsMain.count(pid)) return;   // nothing to look up, or already on its way
+    std::wstring b, n;
+    @autoreleasepool {
+        NSRunningApplication* a = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        b = toW(a.bundleIdentifier); n = toW(a.localizedName);
+    }
+    { std::lock_guard<std::mutex> l(g_mutex); m_appsMain[pid] = appFlagsFor(b, n); }   // not an app: 0, remembered
+    publishApps(snapshotApps());
+}
+void MacEngine::askMain(dispatch_block_t b) {   // any thread
+    auto alive = m_alive;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (alive->load() && m_running.load()) b(); });
+}
+
 static int profileIndexForId(int pid) {   // g_mutex held
     for (size_t k = 0; k < g_profiles.size(); k++) if (g_profiles[k].id == pid) return (int)k;
     return -1;
@@ -2839,21 +3147,16 @@ void MacEngine::refreshFront() {
 }
 
 void MacEngine::onFront(NSRunningApplication* app) {   // main thread
+    refreshSysDblClick();   // cheap, and a change in System Settings comes with a change of app
     if (!app || app.processIdentifier == getpid()) return;   // smooly's own window: the app sets uiFront
     std::wstring bundle = toW(app.bundleIdentifier), name = toW(app.localizedName);
     int flags = 0, prof = -1;
     {
         std::lock_guard<std::mutex> l(g_mutex);
-        int idx = -1;
-        for (size_t i = 0; i < g_cfg.exclude.size() && idx < 0; i++) {
-            const std::wstring& e = g_cfg.exclude[i];
-            if (isDeviceRule(e) || e.find(L':') != std::wstring::npos) continue;
-            if ((!bundle.empty() && wildMatch(e.c_str(), bundle.c_str())) || (!name.empty() && wildMatch(e.c_str(), name.c_str()))) idx = (int)i;
-        }
-        if (idx < 0) flags = g_cfg.onlyListed ? 3 : 0;
-        else {
-            int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
-            flags = md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
+        const int idx = appRuleIndex(bundle, name, false);
+        flags = appRuleFlags(idx);
+        if (idx >= 0) {
+            const int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
             if (md == kExclUseProfile) prof = profileIndexForId(idx < (int)g_cfg.exclProf.size() ? g_cfg.exclProf[idx] : 0);
         }
         g_rules.fg = prof;
@@ -2910,21 +3213,54 @@ static std::wstring hidName(IOHIDDeviceRef d) {
     return L"Mouse";
 }
 
+// Mice coming and going, and (only while a device rule exists) which one is in use. The
+// manager runs on m_hidQ: Activate once, Open while a device rule exists, Close when it goes,
+// and Cancel at the end, waiting for the cancel handler before the manager is released.
+void MacEngine::hidStart() {   // main thread
+    m_hid = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);   // Create: ours, released in hidStop
+    if (!m_hid) return;
+    @autoreleasepool {
+        NSDictionary* match = @{ @kIOHIDDeviceUsagePageKey : @1, @kIOHIDDeviceUsageKey : @2 };   // generic desktop / mouse
+        IOHIDManagerSetDeviceMatching(m_hid, (__bridge CFDictionaryRef)match);   // copies the dictionary
+    }
+    IOHIDManagerRegisterDeviceMatchingCallback(m_hid, hidDeviceCb, this);
+    IOHIDManagerRegisterDeviceRemovalCallback(m_hid, hidDeviceRemoveCb, this);
+    IOHIDManagerRegisterInputValueCallback(m_hid, hidValueCb, this);
+    IOHIDManagerSetDispatchQueue(m_hid, m_hidQ);
+    dispatch_semaphore_t gone = dispatch_semaphore_create(0);
+    m_hidGone = gone;
+    IOHIDManagerSetCancelHandler(m_hid, ^{ dispatch_semaphore_signal(gone); });
+    IOHIDManagerActivate(m_hid);
+    dispatch_async(m_hidQ, ^{ refreshHidWatch(); });
+}
+void MacEngine::hidStop() {   // main thread
+    if (!m_hid) return;
+    dispatch_sync(m_hidQ, ^{
+        if (m_hidOpen.load()) IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
+        m_hidOpen.store(false); m_lastDev = nullptr;
+    });
+    IOHIDManagerCancel(m_hid);
+    dispatch_semaphore_wait(m_hidGone, DISPATCH_TIME_FOREVER);   // no callback runs after this
+    m_hidGone = nil;
+    CFRelease(m_hid);
+    m_hid = nullptr;
+}
+
 // Which mouse is in use: HID input values, only listened to while a device rule exists
 // (they arrive for every report of every mouse).
-void MacEngine::refreshHidWatch() {   // tap thread
+void MacEngine::refreshHidWatch() {   // m_hidQ
     if (!m_hid) return;
     bool want = hasDeviceRule();
-    if (want && !m_hidOpen) m_hidOpen = IOHIDManagerOpen(m_hid, kIOHIDOptionsTypeNone) == kIOReturnSuccess;
-    else if (!want && m_hidOpen) {
+    if (want && !m_hidOpen.load()) m_hidOpen.store(IOHIDManagerOpen(m_hid, kIOHIDOptionsTypeNone) == kIOReturnSuccess);
+    else if (!want && m_hidOpen.load()) {
         IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
-        m_hidOpen = false; m_lastDev = nullptr;
+        m_hidOpen.store(false); m_lastDev = nullptr;
         bool had;
         { std::lock_guard<std::mutex> l(g_mutex); had = g_rules.dev >= 0; g_rules.dev = -1; }
-        if (had) applyRules();
+        if (had) dispatch_async(dispatch_get_main_queue(), ^{ applyRules(); });
     }
 }
-void MacEngine::onHidValue(IOHIDValueRef v) {   // tap thread
+void MacEngine::onHidValue(IOHIDValueRef v) {   // m_hidQ
     IOHIDElementRef el = IOHIDValueGetElement(v);
     IOHIDDeviceRef d = el ? IOHIDElementGetDevice(el) : nullptr;
     if (!d || d == m_lastDev) return;   // the common case: same mouse as last time
@@ -2948,8 +3284,15 @@ void MacEngine::onHidValue(IOHIDValueRef v) {   // tap thread
     if (want != cur) dispatch_async(dispatch_get_main_queue(), ^{ applyRules(); });
 }
 
-void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // tap thread
+void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // m_hidQ
     if (dev && dev == m_lastDev) m_lastDev = nullptr;
+    if (CFRunLoopRef rl = m_rl.load()) {   // the press state is the tap thread's
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ dropUnpluggedButtons(); });
+        CFRunLoopWakeUp(rl);
+    }
+    onHidDevice();
+}
+void MacEngine::dropUnpluggedButtons() {   // tap thread
     // If a mouse was unplugged while holding a button, CGEventTap will never see its Up event:
     // check physical HID button state and clean up any orphaned held button / press / Switch apps.
     for (int b = 1; b <= 5; b++) {
@@ -2973,7 +3316,6 @@ void MacEngine::onHidDeviceRemoved(IOHIDDeviceRef dev) {   // tap thread
         }
     }
     updateMoveTap();
-    onHidDevice();
 }
 
 std::vector<DeviceInfo> MacEngine::mice() {
@@ -3055,7 +3397,9 @@ std::wstring MacEngine::status() {
     { std::lock_guard<std::mutex> l(g_mutex);
       if (!g_cfg.enabled) s += L". Paused";
       else if (!g_cfg.scrollOn || !g_cfg.smoothness) s += L". Smooth scrolling off"; }
-    if (m_hidOpen) s += L". Watching which mouse is in use";
+    if (m_hidOpen.load()) s += L". Watching which mouse is in use";
+    if (const unsigned n = m_tapTimeouts.load())
+        s += L". macOS switched the event tap off " + std::to_wstring(n) + (n == 1 ? L" time" : L" times") + L" for answering too slowly";
     s += L".";
     const std::wstring others = otherScrollTools();
     if (!others.empty())

@@ -61,6 +61,9 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "ease.h"
 #include "pixscale.h"
 #include "draglock.h"
+#include "pacing.h"
+#include "lookupcache.h"
+#include "cursorreq.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -202,6 +205,7 @@ static bool     g_glideWheel = false;               // current glide came from t
 #define WM_HOOK_REHOOK (WM_APP + 20)                // to the hook thread: reinstall the hooks now
 #define WM_HOOK_RESET  (WM_APP + 21)                // to the hook thread: drop any half-finished press
 #define WM_HOOK_HIDBTN (WM_APP + 22)                // to the hook thread: Logitech button 8 / 9 (wParam) went down / up (lParam)
+#define WM_HOOK_KBSYNC (WM_APP + 23)                // to the hook thread: install or remove the keyboard hook to match the settings
 // Copy-on-select: hold the C key and drag-select with the left button -> auto Ctrl+C on release.
 static std::atomic<bool>      g_cHeld{false};       // physical C key currently held (set by the keyboard hook)
 static bool                   g_cCopyArmed = false; // a C+left-drag is in progress (hook thread only)
@@ -209,7 +213,8 @@ static bool                   g_cCopyDragged = false;
 static std::atomic<bool>      g_cModifierActive{false}; // C is acting as the copy modifier -> suppress 'c' until released
 static LONG                   g_cDownX = 0, g_cDownY = 0;
 static std::atomic<ULONGLONG> g_copyDeadline{0};    // GetTickCount64() at which to fire the deferred Ctrl+C (0 = none)
-static HHOOK    g_kbHook     = nullptr;             // persistent low-level keyboard hook (C-key tracking)
+static HHOOK    g_kbHook     = nullptr;             // low-level keyboard hook (C-key tracking), only while copy-on-select is on (hook thread)
+static std::atomic<bool> g_kbHooked{false};         // g_kbHook is installed (status)
 
 // shake-to-locate state (touched only by the pointer-effects thread, except g_bigUntil / g_findReq)
 static std::atomic<LONGLONG> g_bigUntil{0};    // keep cursor big until this tick
@@ -220,7 +225,7 @@ static bool   g_othersBig  = false;            // have the non-arrow cursors bee
 static HANDLE g_fxWake     = nullptr;          // pokes the pointer-effects thread (shake, grab hand)
 static std::atomic<int> g_themeGen{0};         // bumped whenever the scheme or its size is (re)applied
 static void wakeFx() { if (g_fxWake) SetEvent(g_fxWake); }
-static long long g_lastShakeKey = 0;           // last applied arrow (size, trail): throttles re-applies
+static smooly::CursorRedraw g_shakeDrawn;      // last applied arrow (size, trail): throttles re-applies
 static POINT  g_trailLast  = {};               // pointer position last frame, for the motion trail
 static bool   g_trailHave  = false;
 static double g_trailVX = 0.0, g_trailVY = 0.0;   // smoothed pointer velocity, px/s
@@ -267,7 +272,6 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 // To the control window.
 #define WM_APP_NOTIFY   (WM_APP + 4)   // lParam = new std::wstring: a notification
 #define WM_APP_SPEEDCYC (WM_APP + 5)   // "Cycle pointer speed" fired
-#define WM_APP_SEEN     (WM_APP + 6)   // the hook saw a button (live tester)
 #define WM_APP_OVERLAY  (WM_APP + 7)   // overlay: wParam 0 hide · 1 trail · 2 autoscroll anchor · 3 hold ring · 4 refresh
 #define WM_APP_CAPTURED (WM_APP + 8)   // capture mode: wParam = button | mods<<4 | with<<8
 #define WM_APP_WHOLE    (WM_APP + 9)   // lParam = top-level window that moves a full notch per wheel message
@@ -280,13 +284,6 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 #define WM_ENG_RULES    (WM_APP + 33)  // Engine::applyProfileRules
 #define WM_ENG_PREVIEW  (WM_APP + 34)  // Engine::previewPointerSpeed(wParam)
 #define WM_ENG_STOP     (WM_APP + 35)  // Engine::stop: tear the control thread down
-
-// A top-level window of this process (the Qt settings window, its popups, the overlay).
-static bool isOwnWindow(HWND root) {
-    if (!root) return false;
-    DWORD pid = 0; GetWindowThreadProcessId(root, &pid);
-    return pid == GetCurrentProcessId();
-}
 
 static int P(int v) { return (int)(v * S + 0.5); }   // scale a base-96 coordinate
 
@@ -310,6 +307,8 @@ static int modMask() {
     if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) m |= 8;
     return m;
 }
+// modMask at most once per hook event: `cache` starts at -1.
+static int modsOnce(int& cache) { if (cache < 0) cache = modMask(); return cache; }
 
 // ------------------------------------------------------------------ autostart
 // Autostart has exactly ONE owner: the HKCU\...\Run value below. Installers up to
@@ -580,23 +579,31 @@ static std::wstring exeNameOf(HWND w) {
 
 // What a rule on the Apps list can match a window by.
 struct AppId { std::wstring exe, path, cls, title; };
-static AppId appIdOf(HWND w) {
+// An AppId from what the caller already has: an open process handle (or null) and the
+// window's class name.
+static AppId appIdFrom(HWND w, HANDLE proc, const wchar_t* cls) {
     AppId a;
-    if (!w) return a;
-    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
-    if (HANDLE h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+    if (proc) {
         wchar_t buf[MAX_PATH]; DWORD n = MAX_PATH;
-        if (QueryFullProcessImageNameW(h, 0, buf, &n)) {
+        if (QueryFullProcessImageNameW(proc, 0, buf, &n)) {
             a.path.assign(buf, n);
             size_t sl = a.path.find_last_of(L"\\/");
             a.exe = (sl == std::wstring::npos) ? a.path : a.path.substr(sl + 1);
         }
-        CloseHandle(h);
     }
-    wchar_t cls[128] = {}; GetClassNameW(w, cls, 127); a.cls = cls;
+    a.cls = cls;
     // Another process's window: GetWindowText reads the stored caption without sending
     // it a message, so a hung app can't stall the hook.
     wchar_t t[256] = {}; GetWindowTextW(w, t, 255); a.title = t;
+    return a;
+}
+static AppId appIdOf(HWND w) {
+    if (!w) return AppId();
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    HANDLE h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    wchar_t cls[128] = {}; GetClassNameW(w, cls, 127);
+    AppId a = appIdFrom(w, h, cls);
+    if (h) CloseHandle(h);
     return a;
 }
 static bool ruleMatches(const std::wstring& e, const AppId& a) {
@@ -970,8 +977,9 @@ static void DetectShake(const MSLLHOOKSTRUCT* ms) {
         for (LONGLONG t : sRev)
             if (t != 0 && ticksToMs(now - t) <= kShakeWindowMs) cnt++;
         if (cnt >= kShakeSensRev[clampIdx(g_cfg.shakeSens, 3, 1)]) {
-            g_bigUntil.store(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000);
-            wakeFx();                          // unpark the pointer-effects thread to run the zoom
+            // Unpark the pointer-effects thread to run the zoom. While the zoom is already
+            // held it is running frames and reads g_bigUntil itself: no wake per reversal.
+            if (g_bigUntil.exchange(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000) <= now) wakeFx();
         }
     }
     sSign = sign;
@@ -1336,48 +1344,72 @@ static void launchInertia(ScrollAxis& ax, double vel /*units/ms*/, double cap) {
 
 // Everything the hook needs to know about the window under the cursor, resolved once
 // per top-level window. Hook thread only.
-//   prot  — elevated / protected process: injected wheel events can't reach it (UIPI),
-//           so swallowing its notches would kill scrolling (Task Manager, regedit,
-//           admin terminals). Pass raw input through instead.
-//   own   — smooly's own settings window.
-//   popup — a combo-box drop-down or a menu. Both move one item per wheel MESSAGE, not
-//           per 120 units, so a smoothed notch (a dozen small messages) jumped ~30 rows.
-//   excl  — exclusion bits for the app (1 scrolling, 2 buttons).
-struct RootInfo { HWND root = nullptr; bool prot = false, own = false, popup = false; int excl = 0; };
+//   prot:  elevated / protected process: injected wheel events can't reach it (UIPI),
+//          so swallowing its notches would kill scrolling (Task Manager, regedit,
+//          admin terminals). Pass raw input through instead.
+//   own:   smooly's own settings window.
+//   popup: a combo-box drop-down or a menu. Both move one item per wheel MESSAGE, not
+//          per 120 units, so a smoothed notch (a dozen small messages) jumped ~30 rows.
+//   shell: the taskbar (primary or secondary): clicks there always stay native.
+//   desk:  the desktop (Progman / WorkerW): never dragged as a window.
+//   excl:  exclusion bits for the app (1 scrolling, 2 buttons).
+struct RootInfo { HWND root = nullptr; DWORD pid = 0; bool prot = false, own = false, popup = false, shell = false, desk = false; int excl = 0; };
+
+// The expensive part: one class name, one OpenProcess (it answers both "protected?"
+// and "which exe?") and the Apps-list match.
+static RootInfo describeRoot(HWND root) {
+    RootInfo ri; ri.root = root;
+    GetWindowThreadProcessId(root, &ri.pid);
+    ri.own = ri.pid == GetCurrentProcessId();
+    wchar_t cls[128] = {}; GetClassNameW(root, cls, 127);
+    ri.popup = !lstrcmpW(cls, L"ComboLBox") || !lstrcmpW(cls, L"#32768");
+    ri.shell = !lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd");
+    ri.desk  = !lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW");
+    if (ri.pid && !ri.own) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ri.pid);
+        if (!h) ri.prot = (GetLastError() == ERROR_ACCESS_DENIED);
+        if (!ri.prot) ri.excl = exclFlagsFor(appIdFrom(root, h, cls));
+        if (h) CloseHandle(h);
+    }
+    return ri;
+}
+
 static RootInfo rootUnder(POINT pt) {
-    static RootInfo last; static int lastGen = 0;
-    static POINT    lastPt = { LONG_MIN, LONG_MIN };
-    static LONGLONG lastAt = 0;
     // WindowFromPoint is a desktop-wide hit test and by far the most expensive thing
     // on this hook's hot path — and a low-level hook that overruns LowLevelHooksTimeout
     // gets silently dropped by Windows (the "scrolling randomly went native" failure
     // the HookThread watchdog exists to paper over). Scrolling happens with a
-    // stationary cursor, so caching on the point removes the call from nearly every
-    // notch of a burst; the short expiry keeps us honest if the window under a parked
+    // near-stationary cursor, so a point within a couple of pixels of the last lookup
+    // reuses its answer; the short expiry keeps us honest if the window under a parked
     // cursor changes (a dialog opening, say).
-    LONGLONG now = nowTicks();
-    int gen = g_exclGen.load();
-    if (gen == lastGen && pt.x == lastPt.x && pt.y == lastPt.y && lastAt && ticksToMs(now - lastAt) < 200.0)
-        return last;
-    lastPt = pt; lastAt = now;
+    static smooly::PointMemo memo;
+    static RootInfo memoInfo;
+    // What each recently seen top-level window turned out to be. Moving between a few
+    // windows (editor, browser, terminal) no longer repeats the class name, OpenProcess
+    // and Apps-list match on every switch.
+    static smooly::SmallCache<HWND, RootInfo, 16> known;
+    static int knownGen = -1;
+    const double nowMs = ticksToMs(nowTicks());
+    const int gen = g_exclGen.load();
+    if (gen != knownGen) { known.clear(); memo.reset(); knownGen = gen; }   // the Apps list changed
+    if (memo.hit(pt.x, pt.y, nowMs, 2, 200.0)) return memoInfo;
     HWND w = WindowFromPoint(pt);
     HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-    if (root == last.root && gen == lastGen) return last;
-    lastGen = gen;
-    RootInfo ri; ri.root = root;
+    RootInfo ri;
     if (root) {
-        ri.own = isOwnWindow(root);
-        wchar_t cls[32] = {}; GetClassNameW(root, cls, 31);
-        ri.popup = !lstrcmpW(cls, L"ComboLBox") || !lstrcmpW(cls, L"#32768");
-        DWORD pid = 0; GetWindowThreadProcessId(root, &pid);
-        if (pid && pid != GetCurrentProcessId()) {
-            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (h) CloseHandle(h);
-            else ri.prot = (GetLastError() == ERROR_ACCESS_DENIED);
-            if (!ri.prot) ri.excl = exclFlagsFor(appIdOf(root));
+        RootInfo* c = known.find(root);
+        // A destroyed window answers pid 0, and a recycled handle almost always belongs
+        // to another process: either way the entry is stale.
+        DWORD pid = 0;
+        if (c) GetWindowThreadProcessId(root, &pid);
+        if (c && pid && pid == c->pid) ri = *c;
+        else {
+            ri = describeRoot(root);
+            if (ri.pid) known.put(root, ri); else known.erase(root);
         }
     }
-    last = ri;
+    memo.set(pt.x, pt.y, nowMs);
+    memoInfo = ri;
     return ri;
 }
 
@@ -1394,14 +1426,7 @@ static int btnFromMsg(WPARAM w, const MSLLHOOKSTRUCT* ms) {
 // Safety net for remapping the PRIMARY (left/right) buttons: a click over smooly's own
 // window or the shell (taskbar/tray) is never swallowed, so you can always reach the UI
 // (or the tray) to undo a mapping — plus the Ctrl+Alt+S hotkey always opens settings.
-static bool clickPassNative(POINT pt) {
-    HWND w = WindowFromPoint(pt);
-    if (!w) return false;
-    HWND root = GetAncestor(w, GA_ROOT);
-    if (isOwnWindow(root)) return true;     // the settings window (any of our own windows)
-    wchar_t cls[64] = {}; GetClassNameW(root, cls, 63);
-    return !lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd");
-}
+static bool clickPassNative(const RootInfo& ri) { return ri.own || ri.shell; }
 
 static void EmitWheel(bool horiz, int amount);   // defined with the other emitters
 static std::atomic<int> g_displayGen{0};          // bumped on WM_DISPLAYCHANGE (refresh-rate cache)
@@ -1436,7 +1461,6 @@ static bool              g_appSwAlt = false;       // anim: Alt is held for the 
 static std::atomic<int>  g_custSteps{0};           // Click + Scroll custom actions: + down / - up
 static int               g_custAct[2] = {}, g_custKey[2] = {}; std::wstring g_custTxt[2];   // snapshotted T_SUP/T_SDN (g_mutex)
 static std::atomic<bool> g_maskKey{false};         // tap a no-op key so a released Alt doesn't open the menu bar
-static std::atomic<int>  g_seen{0};                // live tester: button | mods<<4 (6/7 = tilt left/right)
 static std::atomic<int>  g_ovlX{0}, g_ovlY{0};     // overlay anchor, screen px
 static std::atomic<ULONGLONG> g_hookBeat{0};       // GetTickCount64 of the last event the hook saw
 static LONG     g_pressX = 0, g_pressY = 0;        // where the active press went down (hook only)
@@ -1458,9 +1482,11 @@ static std::atomic<LONG> g_rotCX{0}, g_rotCY{0};   // ...around this point
 static std::atomic<bool> g_glideWhole{false};      // the running wheel glide goes out in whole notches
 static double   g_moveSinceNotch = 0.0;            // hook: pointer travel since the last wheel message
 // Custom pointer curve. The hook works out where the pointer should be and a helper
-// thread puts it there: moving the cursor from inside the hook could stall it.
-static const long long kNoCur = LLONG_MIN;
-static std::atomic<long long> g_curT{kNoCur};      // packed (x << 32) | y, or kNoCur when nothing is pending
+// thread puts it there: moving the cursor from inside the hook could stall it. Targets
+// carry a sequence number (cursorreq.h) so the hook can tell a target still in flight
+// from one the pointer has reached.
+static std::atomic<uint64_t> g_curReq{0};          // newest target the hook asked for (packed CursorReq)
+static std::atomic<uint32_t> g_curDone{0};         // seq of the newest target CursorThread has placed
 static HANDLE   g_curEv = nullptr;
 static bool     g_curveApplied = false;            // GUI: Windows' speed / precision are set for the curve
 static std::atomic<bool> g_capMode{false};         // Buttons page open: divert the wheel-mode button so it can be added
@@ -1474,14 +1500,6 @@ static int dblMsFor(const BtnMap* m) {
     return i == 3 ? (int)GetDoubleClickTime() : kDblClickMs[i];
 }
 static void overlay(int mode) { if (g_wnd) PostMessageW(g_wnd, WM_APP_OVERLAY, mode, 0); }
-static void noteSeen(int code) {
-    static LONGLONG last = 0; static int lastCode = 0;
-    if (!g_wnd) return;
-    LONGLONG now = nowTicks();
-    if (code == lastCode && ticksToMs(now - last) < 120.0) return;   // a held tilt streams messages
-    last = now; lastCode = code;
-    g_seen.store(code); PostMessageW(g_wnd, WM_APP_SEEN, 0, 0);
-}
 
 // Capture mode (the app's "+" capture area is hovered, Engine::setCapture): the next
 // press of a button smooly can manage is reported through EngineEvents::captured and
@@ -1494,7 +1512,7 @@ static unsigned g_capUp = 0;           // bit b: button b's press was captured, 
 static int  g_capBtn = 0, g_capCode = 0, g_capMoved = 0;   // the captured press, watched for drag / wheel / release
 static bool g_capWheeled = false;
 static POINT g_capPt = {};
-static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp) {
+static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp, int& modsCache) {
     if (g_capBtn) {
         if (wParam == WM_MOUSEMOVE) {             // travels far enough: Click and Drag (the pointer still moves)
             if (g_capMoved >= 0 && std::abs(ms->pt.x - g_capPt.x) + std::abs(ms->pt.y - g_capPt.y) >= kCapDragPx) {
@@ -1517,8 +1535,7 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
     if (wParam == WM_MOUSEHWHEEL) {
         short delta = (short)HIWORD(ms->mouseData);
         if (!delta) return -1;
-        int code = (delta > 0 ? 7 : 6) | (modMask() << 4);
-        noteSeen(code);
+        int code = (delta > 0 ? 7 : 6) | (modsOnce(modsCache) << 4);
         // A held tilt streams messages: report it once, then again only after a pause.
         static LONGLONG last = 0; static int lastCode = 0;
         LONGLONG now = nowTicks();
@@ -1528,7 +1545,7 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
         return 1;
     }
     if (!isDown || !btn) return -1;
-    const int mods = modMask();
+    const int mods = modsOnce(modsCache);
     int with = 0;
     int pb = g_pBtn.load();
     if (pb && pb != btn && pb <= 5) with = pb;
@@ -1558,15 +1575,10 @@ static int heldOther(int btn) {
 }
 // Move / resize the top-level window under `pt` (Alt + left drag, or a Move / Resize
 // drag action). Never the desktop, the taskbar, smooly itself or a maximized window.
-static bool wdBegin(POINT pt, int mode) {
-    HWND w = WindowFromPoint(pt);
-    HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-    if (!root || isOwnWindow(root) || IsZoomed(root)) return false;
-    wchar_t cls[64] = {}; GetClassNameW(root, cls, 63);
-    if (!lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Shell_TrayWnd")
-        || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd")) return false;
-    g_wd.w = root; g_wd.p = pt; g_wd.mode = mode;
-    GetWindowRect(root, &g_wd.r);
+static bool wdBegin(const RootInfo& ri, POINT pt, int mode) {
+    if (!ri.root || ri.own || ri.shell || ri.desk || IsZoomed(ri.root)) return false;
+    g_wd.w = ri.root; g_wd.p = pt; g_wd.mode = mode;
+    GetWindowRect(ri.root, &g_wd.r);
     return true;
 }
 static void wdMove(POINT pt) {
@@ -1620,7 +1632,7 @@ static void flushPendingClick() {   // hook thread: fire a deferred single click
 // grab, precision...) without firing anything. Hook thread.
 static void dropPressEffects() {
     if (int hb = g_holdHeldBtn.exchange(0)) { g_btnRelease.store(hb); }
-    g_modWant.store(0); g_autoOn.store(false); g_grabWant.store(false); wakeFx(); g_autoClickHeld.store(false);
+    g_modWant.store(0); g_autoOn.store(false); if (g_grabWant.exchange(false)) wakeFx(); g_autoClickHeld.store(false);
     g_panActive.store(false);
     int pb = g_pBtn.load();
     if (pb && g_appSwBtn.load() == pb) {
@@ -1647,37 +1659,75 @@ static int shapeSlot(const BtnMap* m, const std::vector<ShapePt>& pts) {
 // Custom acceleration curve: Windows is set to 1:1 (speed 10, no "enhance pointer
 // precision"), so a move's delta is the mouse's own counts. Scale it by a gain that grows
 // with hand speed and move the pointer there. false = let Windows move it as it is.
+//
+// The target goes to CursorThread, which places the pointer a few microseconds later.
+// Until it has, the pointer is still where it was, so a move arriving meanwhile must
+// chain onto the target in flight, not start from the pointer. The old code cleared the
+// pending target before SetPhysicalCursorPos ran, so a move landing in that gap started
+// from the stale position: the previous step was lost and the pointer stepped back.
 static bool curveMove(const MSLLHOOKSTRUCT* ms) {
     static RateSpeed curve;
+    static uint32_t reqSeq = 0;        // newest target this hook asked for (CursorThread's g_curDone catches up)
+    static POINT    reqPt = {};
+    static int      scrGen = -1;       // virtual screen, re-read only when the displays change
+    static RECT     scr = {};
+    static double   gateAt = -1.0;     // last time the hidden / clipped checks ran
+    static bool     hidden = false, clipped = false;
     if (g_curveReset.exchange(false)) curve.reset();
+    const double nowMs = ticksToMs(nowTicks());
+    if (const int gen = g_displayGen.load(); gen != scrGen) {
+        scrGen = gen;
+        scr.left = GetSystemMetrics(SM_XVIRTUALSCREEN); scr.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        scr.right = scr.left + GetSystemMetrics(SM_CXVIRTUALSCREEN); scr.bottom = scr.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        gateAt = -1.0;
+    }
+    // A game hid the pointer or locked it to its window: it reads raw input, hands off.
+    // Two queries into win32k, so they run every 50 ms rather than on every move.
+    if (gateAt < 0.0 || nowMs - gateAt >= 50.0 || nowMs < gateAt) {
+        gateAt = nowMs;
+        CURSORINFO ci = { sizeof(ci) };
+        hidden = GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
+        RECT clip;
+        clipped = GetClipCursor(&clip) && (clip.right - clip.left < scr.right - scr.left - 2
+                                           || clip.bottom - clip.top < scr.bottom - scr.top - 2);
+    }
+    if (hidden) { curve.reset(); return false; }
+    if (clipped) return false;
     POINT cur; if (!GetPhysicalCursorPos(&cur)) return false;
     const int dx = ms->pt.x - cur.x, dy = ms->pt.y - cur.y;
     if (!dx && !dy) return false;
-    // A game hid the pointer or locked it to its window: it reads raw input, hands off.
-    CURSORINFO ci = { sizeof(ci) };
-    if (GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING)) { curve.reset(); return false; }
-    RECT clip;
-    if (GetClipCursor(&clip) && (clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) - 2
-                                 || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN) - 2)) return false;
-    const double vel = curve.feed((double)dx, (double)dy, ticksToMs(nowTicks()));   // rate-independent counts/ms
+    const double vel = curve.feed((double)dx, (double)dy, nowMs);   // rate-independent counts/ms
     const double sens = g_cfg.curveSens / 10.0, cap = g_cfg.curveCap / 10.0;
     double g = curveGain(vel, sens, g_cfg.curveAccel / 100.0, cap, g_cfg.curveOffset);
     double fx = dx * g + curve.remX, fy = dy * g + curve.remY;
     int ix = (int)fx, iy = (int)fy; curve.remX = fx - ix; curve.remY = fy - iy;
-    long long pend = g_curT.load();
-    if (pend == kNoCur && ix == dx && iy == dy) return false;           // what Windows would do anyway
-    LONG bx = cur.x, by = cur.y;                                        // the last target if it hasn't landed yet
-    if (pend != kNoCur) { bx = (LONG)(pend >> 32); by = (LONG)(int)(pend & 0xFFFFFFFF); }
-    long long t = ((long long)(bx + ix) << 32) | (unsigned int)(by + iy);
-    g_curT.store(t); SetEvent(g_curEv);
+    const bool inFlight = g_curDone.load() != reqSeq;
+    if (!inFlight && ix == dx && iy == dy) return false;               // what Windows would do anyway
+    const POINT base = inFlight ? reqPt : cur;
+    reqPt.x = std::clamp<LONG>(base.x + ix, scr.left, scr.right - 1);
+    reqPt.y = std::clamp<LONG>(base.y + iy, scr.top, scr.bottom - 1);
+    const uint32_t prev = reqSeq;
+    reqSeq = smooly::nextCursorSeq(reqSeq);
+    smooly::CursorReq r; r.seq = reqSeq; r.x = reqPt.x; r.y = reqPt.y;
+    g_curReq.store(smooly::packCursorReq(r));
+    // Wake the helper only if it had caught up (it may be parked). A helper still busy
+    // re-reads g_curReq after publishing g_curDone and picks this target up itself; with
+    // both sides storing before they load, one of them always sees the other.
+    if (g_curDone.load() == prev) SetEvent(g_curEv);
     return true;
 }
 static void CursorThread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    uint32_t done = g_curDone.load();
     while (g_running.load()) {
-        WaitForSingleObject(g_curEv, 250);
-        long long t = g_curT.exchange(kNoCur);
-        if (t != kNoCur) SetPhysicalCursorPos((int)(t >> 32), (int)(t & 0xFFFFFFFF));
+        const smooly::CursorReq r = smooly::unpackCursorReq(g_curReq.load());
+        if (r.seq != done) {                 // only the newest target matters: older ones are skipped
+            SetPhysicalCursorPos(r.x, r.y);
+            done = r.seq;
+            g_curDone.store(done);           // from now on the hook measures from the pointer itself
+            continue;
+        }
+        WaitForSingleObject(g_curEv, INFINITE);   // curveMove and stop() signal it
     }
 }
 
@@ -1705,11 +1755,13 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     const bool isDown = wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN;
     const bool isUp   = wParam == WM_LBUTTONUP || wParam == WM_RBUTTONUP || wParam == WM_MBUTTONUP || wParam == WM_XBUTTONUP;
     const int  btn    = (isDown || isUp) ? (g_virtBtn ? g_virtBtn : btnFromMsg(wParam, ms)) : 0;
-    if (isDown) noteSeen(btn | (modMask() << 4));
+    // Held modifiers (five GetAsyncKeyState calls), read at most once per event and only
+    // by the paths that look at them.
+    int evMods = -1;
     // Capture mode first: it has to see presses even while smooly is paused or the
     // button is remapped, like the old capture box did.
     if (isDown || isUp || wParam == WM_MOUSEHWHEEL || (g_capBtn && (wParam == WM_MOUSEMOVE || wParam == WM_MOUSEWHEEL))) {
-        int c = captureHook(wParam, ms, btn, isDown, isUp);
+        int c = captureHook(wParam, ms, btn, isDown, isUp, evMods);
         if (c == 1) { if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) { g_pageWheelAcc = 0; g_pageWheelMod = 0; } return 1; }
         if (c == 0) return PASS;
     }
@@ -1894,7 +1946,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                     else if (da == 11 || da == 12) {  // Move / Resize window: the window follows the pointer
-                        if (first) { POINT pp = { g_pressX, g_pressY }; if (wdBegin(pp, da == 11 ? 1 : 2)) wdMove(ms->pt); }
+                        if (first) { POINT pp = { g_pressX, g_pressY }; if (wdBegin(rootUnder(pp), pp, da == 11 ? 1 : 2)) wdMove(ms->pt); }
                         break;
                     }
                     if (follows) {
@@ -1930,24 +1982,34 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_glideWheel) stopGlideLocked();
         }
+        const int mods = modsOnce(evMods);
+        const bool altDrag = btn == 1 && g_cfg.altDrag && mods == 4 && !g_pBtn.load();
+        const int with = heldOther(btn);
+        // Only a press something could act on pays for the window under the cursor: a
+        // mapping that captures it, Alt + drag, or a click-selection gesture. A plain
+        // left or right click goes straight through without a hit test.
+        bool hasMap = false, captures = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            for (auto& m : g_maps) if (m.button == btn) { hasMap = true; break; }
+            if (BtnMap* m = hasMap ? mapAt(pickMap(btn, mods, with)) : nullptr)
+                captures = m->act[T_CLICK] || m->act[T_DBL] || m->act[T_TRI] || m->act[T_HOLD] || m->act[T_REL] || m->drag || m->scroll;
+        }
+        const bool gesture = wParam == WM_LBUTTONDOWN && g_cfg.gestures && (g_cHeld.load() || (mods & 4));
+        if (!captures && !altDrag && !gesture) break;
+        const RootInfo ri = rootUnder(ms->pt);
         // Safety: never swallow a click over our own UI or the shell. That keeps the
         // settings reachable whatever is mapped, and lets the capture box see every button.
-        if (clickPassNative(ms->pt)) break;
-        const int mods = modMask();
-        const bool altDrag = btn == 1 && g_cfg.altDrag && mods == 4 && !g_pBtn.load();
-        bool hasMap = false;
-        { std::lock_guard<std::mutex> lock(g_mutex); for (auto& m : g_maps) if (m.button == btn) { hasMap = true; break; } }
+        if (clickPassNative(ri)) break;
         // The app under the cursor opted out of button remaps (CAD, Blender, games...):
-        // the press stays native, and so does its release (g_pBtn is never set). Only
-        // looked up when something could act on this press: it costs a window hit test.
-        const bool exclBtns = (hasMap || altDrag) && (rootUnder(ms->pt).excl & 2) != 0;
+        // the press stays native, and so does its release (g_pBtn is never set).
+        const bool exclBtns = (hasMap || altDrag) && (ri.excl & 2) != 0;
         // Alt + left drag moves (or resizes) the window under the pointer, from anywhere
         // in it, the way Linux desktops do.
         if (altDrag && !exclBtns) {
-            if (wdBegin(ms->pt, g_cfg.altDrag)) { g_wdAlt = true; g_maskKey.store(true); wakeAnim(); return 1; }
+            if (wdBegin(ri, ms->pt, g_cfg.altDrag)) { g_wdAlt = true; g_maskKey.store(true); wakeAnim(); return 1; }
         }
         if (exclBtns) break;
-        const int with = heldOther(btn);
         bool managed = false, pressFire = false, needFlush = false;
         int  pressAct = 0, pressCombo = 0; std::wstring pressText;
         {
@@ -2144,8 +2206,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         short delta      = (short)HIWORD(ms->mouseData);
         if (!delta) break;
         g_moveSinceNotch = 0.0;
-        if (horizWheel) noteSeen(delta > 0 ? 7 : 6);
-        const int mods   = modMask();
+        const int mods   = modsOnce(evMods);
         bool  ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
         // Modifier Keys page. Ctrl wins over Alt when both are down; 0 = leave the
         // modifier's native meaning alone (so Ctrl+wheel still zooms by default).
@@ -2163,12 +2224,10 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         int sa = 0, sbtn = 0;
         if (int pb = g_pBtn.load()) {
             if (g_pHasMap) { sMap = g_pMapSnap; sHasMap = true; sa = sMap.scroll; sbtn = pb; }
-        } else {
+        } else if (int pb2 = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0) {
+            const int with2 = heldOther(pb2);              // key-state reads stay outside the lock
             std::lock_guard<std::mutex> lock(g_mutex);
-            int pb2 = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0;
-            if (pb2) {
-                if (BtnMap* m = mapAt(pickMap(pb2, mods, heldOther(pb2)))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
-            }
+            if (BtnMap* m = mapAt(pickMap(pb2, mods, with2))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
         }
         if (!horizWheel && sa != 0) {
             clearPageWheel();
@@ -2757,25 +2816,70 @@ static void fireAct(int action, int combo, const std::wstring& text) {
     wakeAnim();
 }
 
-// Refresh rate of the monitor under the cursor, clamped to [60, 240] Hz. Cached per
-// monitor; asked once per glide (when the loop wakes from idle), never per frame.
-static int RefreshHzUnderCursor() {
-    static HMONITOR lastMon = nullptr; static int lastHz = kFrameHz, lastGen = -1;
-    POINT pt; GetCursorPos(&pt);
+// Exact refresh rate of the display whose GDI name is `gdiName` (\\.\DISPLAY1), from
+// the active display paths. A 59.94 Hz panel reports 60000/1001 here, where
+// dmDisplayFrequency says 59 or 60, and pacing 0.1% off the panel beats against it every
+// few seconds. 0 = not found (the caller falls back to dmDisplayFrequency).
+static double ExactRefreshHz(const wchar_t* gdiName) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG r = ERROR_INSUFFICIENT_BUFFER;
+    for (int tries = 0; tries < 3 && r == ERROR_INSUFFICIENT_BUFFER; tries++) {   // the topology can change between the two calls
+        UINT32 np = 0, nm = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np) return 0.0;
+        paths.resize(np); modes.resize(nm);
+        r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+        if (r == ERROR_SUCCESS) paths.resize(np);
+    }
+    if (r != ERROR_SUCCESS) return 0.0;
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = path.sourceInfo.adapterId;
+        src.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || lstrcmpiW(src.viewGdiDeviceName, gdiName)) continue;
+        double hz = smooly::rationalHz(path.targetInfo.refreshRate.Numerator, path.targetInfo.refreshRate.Denominator);
+        if (hz > 1.0) return hz;
+    }
+    return 0.0;
+}
+
+// Refresh rate of the monitor under the cursor, clamped to [60, 240] Hz. Each pacing
+// thread owns one RefreshProbe: the anim and pointer-effects loops both ask, and one
+// set of shared statics was a data race between them. A probe answers from its cache
+// until the cursor reaches another monitor or the displays change, so asking every
+// frame costs a GetCursorPos and a MonitorFromPoint.
+struct RefreshProbe {
+    HMONITOR mon = nullptr;
+    int gen = -1;
+    double hz = kFrameHz;
+    struct Seen { HMONITOR mon; double hz; } seen[8] = {};   // per-monitor answers for display generation `gen`
+    int nSeen = 0;
+};
+static double RefreshHzUnderCursor(RefreshProbe& p) {
+    POINT pt;
+    if (!GetCursorPos(&pt)) return p.hz;
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    int gen = g_displayGen.load();
-    if (mon == lastMon && gen == lastGen) return lastHz;
-    lastGen = gen;
-    int hz = kFrameHz;
+    const int gen = g_displayGen.load();
+    if (mon == p.mon && gen == p.gen) return p.hz;
+    if (gen != p.gen) { p.gen = gen; p.nSeen = 0; }
+    p.mon = mon;
+    for (int i = 0; i < p.nSeen; i++)
+        if (p.seen[i].mon == mon) return p.hz = p.seen[i].hz;
+    double hz = 0.0;
     MONITORINFOEXW mi; mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(mon, &mi)) {
-        DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-            hz = (int)dm.dmDisplayFrequency;             // 0 / 1 mean "hardware default": keep 120
+        hz = ExactRefreshHz(mi.szDevice);
+        if (!(hz > 1.0)) {
+            DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                hz = (double)dm.dmDisplayFrequency;      // 0 / 1 mean "hardware default": keep 120
+        }
     }
-    if (hz < 60) hz = 60; else if (hz > 240) hz = 240;
-    lastMon = mon; lastHz = hz;
-    return hz;
+    hz = smooly::frameHz(hz, kFrameHz);
+    if (p.nSeen < 8) p.seen[p.nSeen++] = { mon, hz };
+    return p.hz = hz;
 }
 
 // Whole-notch detection. Some apps (old Java, VB6, many hand-rolled Win32 controls) move
@@ -2828,15 +2932,23 @@ static void AnimationLoop() {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
     HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
+    // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
+    // just makes the app repaint twice per frame for nothing.
+    RefreshProbe probe;
+    double paceHz = RefreshHzUnderCursor(probe);
+    smooly::FramePacer pace;
+    pace.setRate((double)g_qpcFreq, paceHz);
     LONGLONG prev = nowTicks();
-    LONGLONG frameTicks = (LONGLONG)(g_qpcFreq / (double)kFrameHz);
-    LONGLONG nextDue = 0;   // absolute QPC deadline of the next frame (0 = re-anchor)
+    // A frame pass integrates the glide and sends wheel output. A pass woken between
+    // frames (a click, a shortcut, a button let go while a glide runs) only runs what was
+    // queued, so actions never wait for the next frame and wheel output stays on the
+    // frame deadlines.
+    bool frame = true;
+    int  guardN = 0;        // glide guards hit-test every 4th frame
 
     while (g_running.load()) {
         LONGLONG cur = nowTicks();
-        double dt = ticksToMs(cur - prev) / 1000.0;
-        prev = cur;
-        if (dt > 0.1) dt = 0.1;   // clamp scheduler hiccups
 
         if (int g = g_gesture.exchange(0)) PerformGesture(g);        // click selection gesture
         if (g_actReady.exchange(false)) {                            // queued button actions (FIFO)
@@ -2956,7 +3068,7 @@ static void AnimationLoop() {
             // a click arriving in between have its action fired before its own window had
             // elapsed, because the hook supersedes and re-arms as one non-atomic pair.
             int pa = 0, pc = 0; std::wstring t;
-            {
+            if (g_pendAction.load()) {      // only lock when something is pending
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (g_pendAction.load() && cur >= g_pendDeadline.load()) {
                     pa = g_pendAction.exchange(0); pc = g_pendCombo.exchange(0);
@@ -2966,177 +3078,202 @@ static void AnimationLoop() {
             if (pa) performAct(pa, pc, t);
         }
 
-        double emitV = 0.0, emitH = 0.0;
-        bool scrollBusy, whole = false, plain = false, zoomGlide = false;
-        if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            double dtMs = dt * 1000.0;
+        // Between frames nothing moves: motion waits for its deadline (wait below).
+        if (frame) {
+            double dt = ticksToMs(cur - prev) / 1000.0;
+            prev = cur;
+            if (dt > 0.1) dt = 0.1;   // clamp scheduler hiccups
+            double emitV = 0.0, emitH = 0.0;
+            bool scrollBusy, whole = false, plain = false, zoomGlide = false;
+            if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
             // Glide guards:
             //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
             //   · moving onto another window stops both wheel glides and released drag inertia.
-            const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
-            const bool checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
-            const bool checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
-            if (checkWheel || checkCoast) {
-                bool stop = false;
-                if (checkWheel) {
-                    int m = modMask();
-                    stop = (m & ~g_glideMods) != 0 || (g_glideKeep && (m & g_glideKeep) != g_glideKeep);
+            // The glide is snapshotted under g_mutex and the Win32 calls (GetAsyncKeyState, the
+            // hit test, window lookups) run without it: the hook thread waits on this lock at
+            // TIME_CRITICAL and std::mutex has no priority inheritance, so a slow WindowFromPoint
+            // here used to stall the next mouse event. The stop then applies only if the glide
+            // is still the one that was checked.
+            bool checkWheel, checkCoast, stop = false;
+            int  gMods, gKeep; HWND gRoot;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                const bool hasScroll = g_axV.rem != 0.0 || g_axH.rem != 0.0;
+                checkWheel = g_glideWheel && (hasScroll || g_accV != 0.0 || g_accH != 0.0);
+                checkCoast = !g_glideWheel && hasScroll && !g_panActive.load() && !g_autoOn.load() && g_glideRoot != nullptr;
+                gMods = g_glideMods; gKeep = g_glideKeep; gRoot = g_glideRoot;
+            }
+            if (checkWheel) {
+                int m = modMask();
+                stop = (m & ~gMods) != 0 || (gKeep && (m & gKeep) != gKeep);
+            }
+            if ((checkWheel || checkCoast) && !stop && ++guardN >= 4) {   // a hit test every 4th frame (~30 Hz) is plenty
+                guardN = 0;
+                POINT pt; GetCursorPos(&pt);
+                HWND w = WindowFromPoint(pt);
+                HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
+                if (gRoot && root && root != gRoot) {
+                    // A tooltip, hover card or menu popping up under a parked cursor
+                    // is not "moving to another window": only a different app, or
+                    // a regular (activatable) window of the same app, stops it.
+                    DWORD pa = 0, pb = 0;
+                    GetWindowThreadProcessId(gRoot, &pa); GetWindowThreadProcessId(root, &pb);
+                    LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+                    bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
+                    stop = (pa != pb) || !transient;
                 }
-                if (!stop) {
-                    static int n = 0;
-                    if (++n >= 4) {                    // a hit test every 4th frame (~30 Hz) is plenty
-                        n = 0;
-                        POINT pt; GetCursorPos(&pt);
-                        HWND w = WindowFromPoint(pt);
-                        HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-                        if (g_glideRoot && root && root != g_glideRoot) {
-                            // A tooltip, hover card or menu popping up under a parked cursor
-                            // is not "moving to another window": only a different app, or
-                            // a regular (activatable) window of the same app, stops it.
-                            DWORD pa = 0, pb = 0;
-                            GetWindowThreadProcessId(g_glideRoot, &pa); GetWindowThreadProcessId(root, &pb);
-                            LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
-                            bool transient = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0;
-                            stop = (pa != pb) || !transient;
-                        }
-                    }
-                }
-                if (stop) {
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                double dtMs = dt * 1000.0;
+                // A notch queued meanwhile (another window, other modifiers, or a wheel glide
+                // replacing a coast) is a new glide the checks above never saw: leave it be.
+                if (stop && g_glideWheel == checkWheel && g_glideRoot == gRoot && g_glideMods == gMods && g_glideKeep == gKeep) {
                     stopGlideLocked();
                     g_accV = g_accH = 0.0;
                 }
+                emitV = stepAxis(g_axV, dtMs);
+                emitH = stepAxis(g_axH, dtMs);
+                scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);
+                whole = g_glideWheel && g_glideWhole.load();
+                zoomGlide = g_glideWheel && g_glideZoom;
+                plain = g_glideWheel && !g_glideZoom && !g_glideKeep && !whole;
+                if (!scrollBusy && g_glideWheel) {
+                    g_glideWheel = false; g_glideZoom = false; g_glideWhole.store(false); g_glideKeep = 0;
+                }
+                if (!scrollBusy && !g_panActive.load()) g_glideRoot = nullptr;
             }
-            emitV = stepAxis(g_axV, dtMs);
-            emitH = stepAxis(g_axH, dtMs);
-            scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);
-            whole = g_glideWheel && g_glideWhole.load();
-            zoomGlide = g_glideWheel && g_glideZoom;
-            plain = g_glideWheel && !g_glideZoom && !g_glideKeep && !whole;
-            if (!scrollBusy && g_glideWheel) {
-                g_glideWheel = false; g_glideZoom = false; g_glideWhole.store(false); g_glideKeep = 0;
+            // Autoscroll: constant speed proportional to how far the (frozen) pointer has been
+            // pushed past a small dead zone, like the middle-click autoscroll in browsers but
+            // in every app. Down/right of the anchor scrolls down/right.
+            if (g_autoOn.load()) {
+                auto speed = [](int off) -> double {
+                    double a = std::fabs((double)off) - kAutoDeadPx;
+                    if (a <= 0.0) return 0.0;
+                    const double m = kAutoSpeedMul[clampIdx(g_cfg.autoSpeed, 3, 1)];
+                    double v = a * kAutoGain * m; if (v > kAutoMaxVel * m) v = kAutoMaxVel * m;
+                    return off > 0 ? v : -v;
+                };
+                double dtMs = dt * 1000.0;
+                emitV -= speed(g_autoY.load()) * dtMs;
+                emitH += speed(g_autoX.load()) * dtMs;
             }
-            if (!scrollBusy && !g_panActive.load()) g_glideRoot = nullptr;
-        }
-        // Autoscroll: constant speed proportional to how far the (frozen) pointer has been
-        // pushed past a small dead zone, like the middle-click autoscroll in browsers but
-        // in every app. Down/right of the anchor scrolls down/right.
-        if (g_autoOn.load()) {
-            auto speed = [](int off) -> double {
-                double a = std::fabs((double)off) - kAutoDeadPx;
-                if (a <= 0.0) return 0.0;
-                const double m = kAutoSpeedMul[clampIdx(g_cfg.autoSpeed, 3, 1)];
-                double v = a * kAutoGain * m; if (v > kAutoMaxVel * m) v = kAutoMaxVel * m;
-                return off > 0 ? v : -v;
-            };
-            double dtMs = dt * 1000.0;
-            emitV -= speed(g_autoY.load()) * dtMs;
-            emitH += speed(g_autoX.load()) * dtMs;
-        }
-        if (emitV != 0.0) {
-            g_accV += emitV;
-            int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accV;   // whole-notch apps: 120s only
-            g_accV -= w;
-            if (w && plain && !g_autoOn.load()) {              // watch for apps that take every message as a notch
-                if (!g_probe.on) probeStart();
-                g_probe.msgs++; g_probe.units += std::fabs((double)w);
-            }
-            if (w) {
-                // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
-                bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
-                if (wrap) SendKey(VK_CONTROL, false);
-                EmitWheel(false, w);
-                if (wrap) SendKey(VK_CONTROL, true);
-            }
-        }
-        if (emitH != 0.0) {
-            g_accH += emitH;
-            int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accH;
-            g_accH -= w;
-            if (w) EmitWheel(true, w);
-        }
-        if (!scrollBusy) {
-            if (g_probe.on) probeEnd();
-            if (whole) {                                       // the glide ended between notches: round it
-                if (std::fabs(g_accV) >= WHEEL_DELTA / 2) {
+            if (emitV != 0.0) {
+                g_accV += emitV;
+                int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accV;   // whole-notch apps: 120s only
+                g_accV -= w;
+                if (w && plain && !g_autoOn.load()) {              // watch for apps that take every message as a notch
+                    if (!g_probe.on) probeStart();
+                    g_probe.msgs++; g_probe.units += std::fabs((double)w);
+                }
+                if (w) {
+                    // Smooth zoom bound to Alt: the app needs Ctrl to read the wheel as zoom.
                     bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
                     if (wrap) SendKey(VK_CONTROL, false);
-                    EmitWheel(false, g_accV > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                    EmitWheel(false, w);
                     if (wrap) SendKey(VK_CONTROL, true);
                 }
-                if (std::fabs(g_accH) >= WHEEL_DELTA / 2) EmitWheel(true,  g_accH > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
-                g_accV = g_accH = 0.0;
-            } else if (!g_autoOn.load()) {
-                g_accV = g_accH = 0.0;
             }
-        } else if (!plain && g_probe.on) g_probe = NotchProbe{};
-
-        {   // Rotate: two touch contacts around the press point, turned toward the target
-            // angle a few degrees per frame, lifted once nothing new has come for a moment.
-            static bool on = false; static double ang = 0.0, target = 0.0;
-            static LONGLONG lastAt = 0; static POINT c = {}, saved = {};
-            static bool warned = false;
-            if (int q = g_rotQ.exchange(0)) {
-                if (!on) {
-                    c = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&saved);
-                    ang = target = 0.0;
-                    on = touch::Down(c, 0.0);
-                    if (!on && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
+            if (emitH != 0.0) {
+                g_accH += emitH;
+                int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accH;
+                g_accH -= w;
+                if (w) EmitWheel(true, w);
+            }
+            if (!scrollBusy) {
+                if (g_probe.on) probeEnd();
+                if (whole) {                                       // the glide ended between notches: round it
+                    if (std::fabs(g_accV) >= WHEEL_DELTA / 2) {
+                        bool wrap = zoomGlide && !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                        if (wrap) SendKey(VK_CONTROL, false);
+                        EmitWheel(false, g_accV > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                        if (wrap) SendKey(VK_CONTROL, true);
+                    }
+                    if (std::fabs(g_accH) >= WHEEL_DELTA / 2) EmitWheel(true,  g_accH > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+                    g_accV = g_accH = 0.0;
+                } else if (!g_autoOn.load()) {
+                    g_accV = g_accH = 0.0;
                 }
-                target += q / 100.0; lastAt = cur;
-            }
-            if (on) {
-                double step = target - ang;
-                if (step > 6.0) step = 6.0; else if (step < -6.0) step = -6.0;
-                ang += step;
-                touch::Move(c, ang);
-                bool held = g_pBtn.load() && g_pDragAction.load() == 13;
-                if (std::fabs(target - ang) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
-                    touch::Up(c, ang); on = false;
-                    SetPhysicalCursorPos(saved.x, saved.y);            // touch input moves the pointer: put it back
+            } else if (!plain && g_probe.on) g_probe = NotchProbe{};
+
+            {   // Rotate: two touch contacts around the press point, turned toward the target
+                // angle a few degrees per frame, lifted once nothing new has come for a moment.
+                static bool on = false; static double ang = 0.0, target = 0.0;
+                static LONGLONG lastAt = 0; static POINT c = {}, saved = {};
+                static bool warned = false;
+                if (int q = g_rotQ.exchange(0)) {
+                    if (!on) {
+                        c = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&saved);
+                        ang = target = 0.0;
+                        on = touch::Down(c, 0.0);
+                        if (!on && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
+                    }
+                    target += q / 100.0; lastAt = cur;
                 }
+                if (on) {
+                    double step = target - ang;
+                    if (step > 6.0) step = 6.0; else if (step < -6.0) step = -6.0;
+                    ang += step;
+                    touch::Move(c, ang);
+                    bool held = g_pBtn.load() && g_pDragAction.load() == 13;
+                    if (std::fabs(target - ang) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
+                        touch::Up(c, ang); on = false;
+                        SetPhysicalCursorPos(saved.x, saved.y);            // touch input moves the pointer: put it back
+                    }
+                }
+                g_rotOn = on;
             }
-            g_rotOn = on;
-        }
 
-        // Idle park: nothing moving and nothing timed pending -> block on the wake
-        // event (the hook signals it) instead of burning 120 frames/s forever.
-        const bool holdPending = g_pBtn.load() && !g_pHoldFired.load() && !g_pScrolled.load() && !g_pDragged.load() && g_pHoldAction.load() != 0;
-        bool busy = scrollBusy
-                 || holdPending || g_pendAction.load() || g_gesture.load() || g_actReady.load()
-                 || g_zoomDelta.load() || g_dragCmd.load() || g_copyDeadline.load()
-                 || g_rawV.load() || g_rawH.load() || g_btnRelease.load() || g_maskKey.load() || g_brightQ.load()
-                 || g_undoSteps.load() || g_custSteps.load() || g_appSwHasEvs.load()
-                 || g_autoClickHeld.load() || g_autoClickLatch.load() || g_holdRepNext
-                 || g_tiltCmd.load() || g_volSteps.load() || g_tabSteps.load() || g_deskSteps.load() || g_pageSteps.load()
-                 || autoMoving() || g_modWant.load() != g_modApplied
-                 || g_rotQ.load() || g_rotOn;
-        if (!busy) {
-            nextDue = 0;
-            WaitForSingleObjectEx(g_wake, 100, FALSE);
-            prev = nowTicks();   // don't count the park as animation time
-            continue;
-        }
-
-        // Pace to an *absolute* frame deadline so events go out evenly spaced —
-        // sleeping a fixed amount after variable work makes the period drift.
-        // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
-        // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
-        // just makes the app repaint twice per frame for nothing.
-        if (nextDue == 0) frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor());
-        if (nextDue == 0) nextDue = cur + frameTicks;
-        else { nextDue += frameTicks; if (nextDue < cur) nextDue = cur + frameTicks; }  // re-anchor after a stall
-        LONGLONG wait = nextDue - nowTicks();
-        if (wait > 0) {
-            if (hrTimer) {
-                LARGE_INTEGER due; due.QuadPart = -((wait * 10000000LL) / g_qpcFreq);   // relative, 100ns units
-                SetWaitableTimer(hrTimer, &due, 0, nullptr, nullptr, FALSE);
-                WaitForSingleObjectEx(hrTimer, 50, FALSE);
-            } else {
-                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ticksToMs(wait)));
+            // Idle park: nothing moving and nothing timed pending -> block on the wake
+            // event instead of burning frames forever. No timeout: every producer of the
+            // work above signals g_wake (wakeAnim), and so does stop().
+            const bool holdPending = g_pBtn.load() && !g_pHoldFired.load() && !g_pScrolled.load() && !g_pDragged.load() && g_pHoldAction.load() != 0;
+            bool busy = scrollBusy
+                     || holdPending || g_pendAction.load() || g_gesture.load() || g_actReady.load()
+                     || g_zoomDelta.load() || g_dragCmd.load() || g_copyDeadline.load()
+                     || g_rawV.load() || g_rawH.load() || g_btnRelease.load() || g_maskKey.load() || g_brightQ.load()
+                     || g_undoSteps.load() || g_custSteps.load() || g_appSwHasEvs.load()
+                     || g_autoClickHeld.load() || g_autoClickLatch.load() || g_holdRepNext
+                     || g_tiltCmd.load() || g_volSteps.load() || g_tabSteps.load() || g_deskSteps.load() || g_pageSteps.load()
+                     || autoMoving() || g_modWant.load() != g_modApplied
+                     || g_rotQ.load() || g_rotOn;
+            if (!busy) {
+                pace.reset();
+                WaitForSingleObjectEx(g_wake, INFINITE, FALSE);
+                // Whatever woke us runs now, as a frame. Its glide integrates one period
+                // from here, so the first wheel event goes out on the wake instead of a
+                // near-zero step that emits nothing and then waits out a whole frame.
+                const LONGLONG now = nowTicks();
+                const double hz = RefreshHzUnderCursor(probe);
+                if (hz != paceHz) { paceHz = hz; pace.setRate((double)g_qpcFreq, hz); }
+                prev = pace.primedPrev(now);
+                frame = true;
+                continue;
             }
+
+            // Pace to an *absolute* frame deadline so events go out evenly spaced:
+            // sleeping a fixed amount after variable work makes the period drift. The
+            // cursor can cross to a screen with another rate mid-glide, so the rate is
+            // checked every frame (from the probe's cache unless the monitor changed).
+            const double hz = RefreshHzUnderCursor(probe);
+            if (hz != paceHz) { paceHz = hz; pace.setRate((double)g_qpcFreq, hz); }
+            pace.advance(cur);
+        }   // frame
+
+        LONGLONG wait = pace.wait(nowTicks());
+        if (wait <= 0) { frame = true; continue; }
+        DWORD r;
+        if (hrTimer) {
+            LARGE_INTEGER due; due.QuadPart = -((wait * 10000000LL) / g_qpcFreq);   // relative, 100ns units
+            SetWaitableTimer(hrTimer, &due, 0, nullptr, nullptr, FALSE);
+            HANDLE hs[2] = { hrTimer, g_wake };
+            r = WaitForMultipleObjectsEx(2, hs, FALSE, 50, FALSE);
+            r = (r == WAIT_OBJECT_0 + 1) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;   // woken early, or the frame is due
+        } else {
+            r = WaitForSingleObjectEx(g_wake, (DWORD)(ticksToMs(wait) + 1.0), FALSE);
         }
+        // Woken by g_wake before the deadline: run the queue, then wait out the rest.
+        frame = r != WAIT_OBJECT_0 || pace.wait(nowTicks()) <= 0;
     }
     if (int hb = g_holdHeldBtn.exchange(0)) MouseBtnUp(hb);   // don't leave a mouse button stuck down
     if (g_modApplied) { SendKey((WORD)g_modApplied, true); g_modApplied = 0; }   // ...or a modifier key
@@ -3183,6 +3320,7 @@ static void PointerFxLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     smooly::EasedValue zoom; zoom.reset(1.0);
+    RefreshProbe probe;   // this thread's own: the anim loop has another
     LONGLONG prev = nowTicks(), nextDue = 0, frameTicks = (LONGLONG)(g_qpcFreq / 60.0);
     while (g_running.load()) {
         const LONGLONG cur = nowTicks();
@@ -3203,30 +3341,41 @@ static void PointerFxLoop() {
         if (g_shakeScale <= 1.0) {
             if (g_cursorBig) {
                 RestoreRoles(); FreeShakeBase();
-                g_cursorBig = false; g_othersBig = false; g_lastShakeKey = 0; g_trailHave = false; g_trailVX = g_trailVY = 0.0;
+                g_cursorBig = false; g_othersBig = false; g_shakeDrawn.reset(); g_trailHave = false; g_trailVX = g_trailVY = 0.0;
             }
         } else {
-            POINT pt; GetCursorPos(&pt);                     // pointer velocity (px/s), smoothed
-            if (g_trailHave && dt > 0) {
-                double k = 1.0 - std::exp(-dt * 30.0);
-                g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
-                g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+            // Pointer velocity (px/s), smoothed. It only feeds the blur, so with the blur
+            // off the loop skips it and the cursor read, and the arrow is drawn plain.
+            const bool blur = g_cfg.shakeBlur != 0;
+            if (blur) {
+                POINT pt; GetCursorPos(&pt);
+                if (g_trailHave && dt > 0) {
+                    double k = 1.0 - std::exp(-dt * 30.0);
+                    g_trailVX += ((pt.x - g_trailLast.x) / dt - g_trailVX) * k;
+                    g_trailVY += ((pt.y - g_trailLast.y) / dt - g_trailVY) * k;
+                }
+                g_trailLast = pt; g_trailHave = true;
+            } else {
+                g_trailHave = false; g_trailVX = g_trailVY = 0.0;
             }
-            g_trailLast = pt; g_trailHave = true;
 
             if (!g_cursorBig) { SaveRoles(); CaptureShakeBase(); g_cursorBig = true; }   // stable base, captured once
             int px = (int)(g_shakeShown[0] * g_shakeScale + 0.5);
             // Trail: as long as the arrow travels in ~25 ms, at most its own width,
             // pointing back where it came from. Quantised (3 px, 15 degrees) so a
             // steady shake doesn't rebuild the cursor for every pixel.
-            double speed = std::hypot(g_trailVX, g_trailVY);
+            double speed = blur ? std::hypot(g_trailVX, g_trailVY) : 0.0;
             int len = (int)std::min(speed * 0.025, px * 0.9) / 3 * 3;
             int ang = 0;
             if (len >= 6) ang = ((int)std::lround(std::atan2(g_trailVY, g_trailVX) * 180.0 / 3.14159265 / 15.0) * 15 + 360) % 360;
             else len = 0;
-            long long key = (long long)px * 1000000 + len * 1000 + ang;
-            if (key != g_lastShakeKey && g_shakeArt[0].ok()) {
-                g_lastShakeKey = key;
+            // At most 60 redraws a second, and no 1 px steps until the zoom settles: each
+            // one rebuilds the image and swaps the system cursor, and at 144 or 240 Hz
+            // that was a few ms of work every frame for steps too small to see. The loop
+            // keeps running frames while the cursor is big, so a skipped change lands on a
+            // later frame and the final size is always drawn exactly.
+            if (g_shakeArt[0].ok() && g_shakeDrawn.want(px, len, ang, nowMs, zoom.done(nowMs))) {
+                g_shakeDrawn.drew(px, len, ang, nowMs);
                 if (g_shakeScaledPx != px) { g_shakeScaled = ScaleArt(g_shakeArt[0], px); g_shakeScaledPx = px; }
                 double rad = ang * 3.14159265 / 180.0;
                 HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))
@@ -3257,12 +3406,14 @@ static void PointerFxLoop() {
 
         const bool busy = g_cursorBig || wantBig || !zoom.done(nowMs) || g_grabWant.load() != g_grabApplied.load();
         if (!busy) {
+            // No timeout: everything that starts an effect signals g_fxWake (a shake,
+            // Find cursor, a grab starting or ending), and so does stop().
             nextDue = 0;
-            WaitForSingleObjectEx(g_fxWake, 250, FALSE);
+            WaitForSingleObjectEx(g_fxWake, INFINITE, FALSE);
             prev = nowTicks();
             continue;
         }
-        if (nextDue == 0) { frameTicks = (LONGLONG)(g_qpcFreq / (double)RefreshHzUnderCursor()); nextDue = cur + frameTicks; }
+        if (nextDue == 0) { frameTicks = (LONGLONG)(g_qpcFreq / RefreshHzUnderCursor(probe)); nextDue = cur + frameTicks; }
         else { nextDue += frameTicks; if (nextDue < cur) nextDue = cur + frameTicks; }
         LONGLONG wait = nextDue - nowTicks();
         if (wait > 0) {
@@ -3290,8 +3441,10 @@ static void PointerFxLoop() {
 // watchdog timer also re-installs the hook every 2 minutes.
 static HANDLE g_hookReady = nullptr;   // signaled once the install attempt finished
 static std::atomic<bool> g_hooked{false};   // the mouse hook is installed (status)
-// Persistent keyboard hook: track the C key so a C+drag-select can auto-copy, and swallow
-// the 'c' character while it's acting as that modifier (left button physically held).
+// Keyboard hook: track the C key so a C+drag-select can auto-copy, and swallow the 'c'
+// character while it's acting as that modifier (left button physically held). Copy on
+// select is its only user, so it is installed only while that setting (and smooly) is on:
+// otherwise every key press on the machine would detour through this thread for nothing.
 LRESULT CALLBACK KbProc(int nc, WPARAM wp, LPARAM lp) {
     if (nc == HC_ACTION) {
         KBDLLHOOKSTRUCT* k = (KBDLLHOOKSTRUCT*)lp;
@@ -3332,11 +3485,21 @@ static void ResetPress() {
     { std::lock_guard<std::mutex> lock(g_mutex); g_pendAction.store(0); g_pendDeadline.store(0); g_pendText.clear(); }
     wakeAnim();
 }
+static bool kbHookWanted() { return g_cfg.enabled && g_cfg.gestures; }
+static void SyncKbHook(HINSTANCE hInst) {   // hook thread
+    const bool want = kbHookWanted();
+    if (want && !g_kbHook) g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0);
+    else if (!want && g_kbHook) {
+        UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr;
+        g_cHeld.store(false); g_cModifierActive.store(false);   // no key-up will arrive to clear them
+    }
+    g_kbHooked.store(g_kbHook != nullptr);
+}
 static void HookThread(HINSTANCE hInst) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     g_hookTid = GetCurrentThreadId();
     g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, hInst, 0);
-    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0);
+    SyncKbHook(hInst);
     g_hooked.store(g_hook != nullptr);
     SetEvent(g_hookReady);
     if (!g_hook) return;
@@ -3344,6 +3507,7 @@ static void HookThread(HINSTANCE hInst) {
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
         if (m.message == WM_HOOK_RESET) { ResetPress(); continue; }
+        if (m.message == WM_HOOK_KBSYNC) { SyncKbHook(hInst); continue; }
         if (m.message == WM_HOOK_HIDBTN) {          // a Logitech button: run it through MouseProc like any other
             MSLLHOOKSTRUCT ms = {};
             GetPhysicalCursorPos(&ms.pt); ms.time = GetTickCount();
@@ -3356,14 +3520,15 @@ static void HookThread(HINSTANCE hInst) {
             // Install the new hook BEFORE dropping the old one, so there is no gap in
             // which a notch slips through unsmoothed (or a remapped press goes native).
             if (HHOOK nh = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, hInst, 0)) { if (g_hook) UnhookWindowsHookEx(g_hook); g_hook = nh; }
-            if (HHOOK nk = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0)) { if (g_kbHook) UnhookWindowsHookEx(g_kbHook); g_kbHook = nk; }
+            if (g_kbHook)
+                if (HHOOK nk = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0)) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nk; }
             continue;
         }
         TranslateMessage(&m); DispatchMessageW(&m);
     }
     if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
     if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr; }
-    g_hooked.store(false);
+    g_hooked.store(false); g_kbHooked.store(false);
 }
 // ---- minimal SVG path renderer (HugeIcons: stroke, circular arcs only) ----
 static const char* svgNum(const char* s, double& out) {
@@ -3585,6 +3750,7 @@ static void SetMaster(bool on, bool save) {
     }
     if (g_cfg.curve || g_curveApplied) ApplyPointerAll();   // paused: Windows' own pointer feel comes back
     g_applied.enabled = on ? 1 : 0;
+    PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);    // copy on select only listens while smooly is on
 }
 
 // Re-apply the cursor theme when it isn't the plain Windows one at the regular size.
@@ -3722,15 +3888,11 @@ static void OnOverlay(HWND hwnd, int mode) {
 }
 
 // ---------------------------------------------------------------- notifications
-// "Have we told the user about this already?" flags live in config.ini (store.h). FlagSet
-// writes the file; it runs under g_mutex because the app's saves build from the same
-// in-memory ini. These fire at most once per app / program, ever.
-static bool flagOnce(const wchar_t* sec, const std::wstring& key) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (FlagGet(sec, key)) return false;
-    FlagSet(sec, key);
-    return true;
-}
+// "Have we told the user about this already?" flags live in config.ini (store.h). These
+// fire at most once per app / program, ever. FlagSetOnce sets the flag under g_mutex (the
+// app's saves build from the same in-memory ini) and writes the file after letting go, so
+// the hook never waits on the disk. Must not be called with g_mutex held.
+static bool flagOnce(const wchar_t* sec, const std::wstring& key) { return FlagSetOnce(sec, key); }
 static void notifyNow(const std::wstring& text) { if (g_ev.notify) g_ev.notify(text); }
 static void suggestNow(const std::wstring& text, const std::wstring& pattern, int mode) {
     if (g_ev.suggest) g_ev.suggest(text, pattern, mode);
@@ -3977,6 +4139,26 @@ static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// Windows 11 can run a background process under EcoQoS (efficient cores, lower clocks)
+// and, once none of its windows is visible (smooly's normal state in the tray), stop
+// honouring its timeBeginPeriod(1), so timed waits round up to the default 15.6 ms
+// tick. Both land on the hook and the frame loop. Opt the process out of both. SetProcessInformation is
+// Windows 8+, and ProcessPowerThrottling 1709+ (IGNORE_TIMER_RESOLUTION Windows 11), so
+// it is looked up at run time and an older Windows simply keeps its default.
+static void OptOutOfPowerThrottling() {
+    struct ThrottleState { ULONG Version, ControlMask, StateMask; };   // PROCESS_POWER_THROTTLING_STATE
+    const int kProcessPowerThrottling = 4;                            // PROCESS_INFORMATION_CLASS
+    const ULONG kExecutionSpeed = 0x1, kIgnoreTimerResolution = 0x4;
+    typedef BOOL (WINAPI *SetInfoFn)(HANDLE, int, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto set = k32 ? (SetInfoFn)(void*)GetProcAddress(k32, "SetProcessInformation") : nullptr;
+    if (!set) return;
+    ThrottleState st = { 1, kExecutionSpeed | kIgnoreTimerResolution, 0 };   // StateMask 0: never throttle
+    if (set(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st))) return;
+    st.ControlMask = kExecutionSpeed;   // Windows 10 rejects the Windows 11 flag: keep what it knows
+    set(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st));
+}
+
 // ---------------------------------------------------------------- control thread
 static std::atomic<int> g_previewSpeed{0};   // latest previewPointerSpeed value not yet applied (0 = none)
 static HMODULE g_wtsLib = nullptr;
@@ -3997,6 +4179,7 @@ static void OnSettingsChanged() {
     g_settingsGen.fetch_add(1);
     if (was.curve && !cur.curve) g_curveReset.store(true);
     if (cur.enabled != was.enabled) SetMaster(cur.enabled != 0, false);
+    if (cur.gestures != was.gestures) PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);
     if (cur.curve != was.curve || cur.noAccel != was.noAccel) ApplyPointerAll();
     else if (cur.pointerSpeed != was.pointerSpeed && !g_curveApplied)
         ApplyPointerSpeed(cur.pointerSpeed > 0 ? cur.pointerSpeed : g_sysSpeed);
@@ -4029,6 +4212,7 @@ static void OnReload() {
     RestoreCursors();
     ReapplyTheme();
     ApplyPointerAll();
+    PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);
     g_settingsGen.fetch_add(1);
     g_curveReset.store(true);
     g_exclGen.fetch_add(1);
@@ -4087,7 +4271,6 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_APP_SPEEDCYC: OnSpeedCycle(); return 0;
-    case WM_APP_SEEN: if (g_ev.seen) g_ev.seen(); return 0;          // live tester (g_seen holds the code)
     case WM_APP_CAPTURED: if (g_ev.captured) g_ev.captured((int)wParam); return 0;
     case WM_APP_LEFTHINT: notifyNow(L"The left button can only be added with a modifier or another button held"); return 0;
     case WM_APP_TOGGLE: ToggleMaster(); return 0;
@@ -4256,6 +4439,7 @@ public:
         g_capture.store(false); g_capMode.store(false);
         g_updQuietDone.store(false); g_settingsPending.store(false); g_previewSpeed.store(0);
         LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart;
+        OptOutOfPowerThrottling();
         HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
         S = g_dpi / 96.0;
 
@@ -4285,6 +4469,7 @@ public:
         g_wake      = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset anim wake
         g_hookReady = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
         g_curEv     = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_curDone.store(smooly::unpackCursorReq(g_curReq.load()).seq);   // nothing left over from a previous run
         g_fxWake    = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset pointer-effects wake
         m_hook = std::thread(HookThread, GetModuleHandleW(nullptr));   // input on its own time-critical pump
         WaitForSingleObject(g_hookReady, 3000);
@@ -4357,7 +4542,7 @@ public:
     std::vector<int> unavailableScrollActions() const override { return { 12, 13, 15 }; }   // Pinch zoom, Resize window, Desktop & Launchpad: macOS only
     smooly::Capabilities caps() const override {
         smooly::Capabilities c;
-        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.logitech = true;
+        c.pointerSpeed = c.pointerCurve = c.cursorThemes = c.shake = c.shakeBlur = c.logitech = true;
         c.touchRotate = c.windowRules = c.deviceRules = c.autoUpdate = c.wholeNotch = true;
         c.appRuleHint = L"program.exe";
         c.trackpadDir = tp::available();   // a precision touchpad on Windows 11 22H2+
@@ -4406,7 +4591,7 @@ public:
         if (!g_hooked.load()) t = L"The mouse hook isn't installed, so smooly can't see the mouse.";
         else if (!enabled) t = L"Paused: the master switch is off, so the mouse is left alone (Ctrl+Alt+Shift+S turns it back on).";
         else {
-            t = L"Running: the mouse and keyboard hooks are installed";
+            t = g_kbHooked.load() ? L"Running: the mouse and keyboard hooks are installed" : L"Running: the mouse hook is installed";
             if (beat) t += L" (last mouse event " + std::to_wstring((now - beat) / 1000) + L" s ago)";
             t += L".";
             int ff = g_fgFlags.load();

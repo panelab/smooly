@@ -41,13 +41,23 @@ std::wstring profileName(int id);
 void copyGlobals(Config& dst, const Config& src);
 
 // Load / save everything. LoadConfig replaces g_cfg, g_maps and g_profiles and resets the
-// active profile to Main. Call under g_mutex when an engine is running.
+// active profile to Main. It reads the disk, so it belongs before the engine starts (or
+// under g_mutex before any engine thread exists, as WinEngine::start does).
 void LoadConfig();
 void SaveConfig();                          // = WriteSave(BuildSave()); keeps config.ini.bak
-// Saving in two halves, so the disk write never happens while g_mutex is held (the input
-// hooks wait on that lock): BuildSave() serialises in memory and must run under g_mutex,
-// WriteSave() does the file I/O and must run without it (from any thread).
-struct PendingSave { std::vector<std::pair<std::wstring, Ini>> files; };
+// Saving in two halves, so the disk is never touched while g_mutex is held (the input
+// hooks wait on that lock): BuildSave() snapshots in memory and must run under g_mutex,
+// WriteSave() does the file I/O and must run without it (from any thread). Writes are
+// serialised, and a snapshot that reaches a file after a newer one is dropped, so the
+// newest settings always win.
+struct PendingSave {
+    struct ProfileFile { std::wstring path; Config cfg; std::vector<BtnMap> maps; };
+    std::vector<std::pair<std::wstring, Ini>> files;   // written as they are
+    std::vector<ProfileFile> profiles;                 // merged into the file on disk (keeps keys smooly doesn't model)
+    std::vector<std::wstring> remove;                  // files to delete
+    bool backup = true;                                // keep the previous config.ini as config.ini.bak
+    unsigned long long seq = 0;                        // snapshot order, set under g_mutex
+};
 PendingSave BuildSave();
 void WriteSave(const PendingSave& ps);
 // The buttons a new install (or Restore Defaults) starts with: Back as is; Forward held:
@@ -59,24 +69,28 @@ void SaveProfile(const std::wstring& path, const Config& c, const std::vector<Bt
 
 // Swap the live settings for profile k (under g_mutex). Returns false when k is already live.
 bool SwapProfile(int k);
-// Profile edits. They save immediately.
+// Profile edits. They save immediately: g_mutex is taken for the change in memory and let
+// go before the disk is written, so call them without it.
 int  CreateProfile(const std::wstring& name);        // a copy of the active one; returns its index
 void RenameProfile(int k, const std::wstring& name);
 bool DeleteProfile(int k);                           // k > 0; apps using it fall back to Main
 
 // One-shot flags kept in config.ini ([suggested], [warned], [logitech] "seen ..."):
-// "have we already told the user about this?".
+// "have we already told the user about this?". FlagGet runs under g_mutex. FlagSetOnce
+// sets the flag and saves it, returning false if it was set already; it takes g_mutex
+// itself and writes config.ini after letting go, so call it without the lock.
 bool FlagGet(const wchar_t* sec, const std::wstring& key);
-void FlagSet(const wchar_t* sec, const std::wstring& key);
+bool FlagSetOnce(const wchar_t* sec, const std::wstring& key);
 
 // Backup / restore: the backup is config.ini itself; extra profiles travel next to it as
-// <name>-profile-<id>.ini. Import refuses a file that isn't a smooly config.
+// <name>-profile-<id>.ini. Import refuses a file that isn't a smooly config. Export,
+// import and reset take g_mutex only to snapshot or swap the settings in memory, never
+// across file I/O, so call them without it.
 bool ExportSettings(const std::wstring& file);
 bool ImportSettings(const std::wstring& file, std::wstring* err);
 // Every setting back to how a fresh install starts: scrolling, buttons, pointer, cursor
 // theme, the Apps list and all profiles. Kept: whether smooly starts at login (the OS's
 // own login item, not a setting). The previous config.ini stays as config.ini.bak.
-// Caller holds g_mutex.
 bool ResetSettings(std::wstring* err);
 
 // Which profile should be live: a tray pin, else the settings window's own choice while

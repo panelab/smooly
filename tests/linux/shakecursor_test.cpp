@@ -5,6 +5,7 @@
 #include "check.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
@@ -86,6 +87,50 @@ int main() {
         CHECK(snap(s, 41) == 40 || snap(s, 41) == 42);
         CHECK(snap(s, 1000) == 58);
         CHECK(sizesFor(24, 0.5, { 1 }).size() == 1);      // a factor under 1 never shrinks
+    }
+
+    // ---- setcursor pacing: what the zoom sends, and when
+    {
+        // Smooth: at most 60 a second, steps of 2 px or more, the exact size once settled.
+        ShakeSteps st; st.reset(ShakeSteps::Smooth, 24, {});
+        int sends = 0, px = 0;
+        double t = 0;
+        for (int i = 0; i < 1000; i++, t += 1.0) {          // a 1 kHz request stream over 1 s
+            const int want = 24 + (i * 40) / 1000;           // 24 -> 63 px, 1 px every 25 ms
+            if (int p = st.step(want, t, false)) {
+                CHECK(sends == 0 || std::abs(p - px) >= 2);
+                px = p; sends++;
+            }
+        }
+        std::printf("smooth: %d setcursor calls for a 1 s zoom asked 1000 times\n", sends);
+        CHECK(sends <= 61 && sends >= 15);
+        CHECK(st.step(64, t, true) == 64);                   // settled: exact, though only 1 px off
+        CHECK(st.step(64, t + 100, true) == 0);              // nothing new: nothing sent
+        CHECK(st.step(70, t + 5, false) == 0);               // inside the 60 Hz cap
+        CHECK(st.periodMs(240) > 16.0 && st.periodMs(240) < 17.0);   // never faster than 60 Hz
+        CHECK(st.periodMs(30) > 33.0);                       // nor faster than the display
+
+        // Smooth with XCursor sizes: only sizes the theme holds go out.
+        st.reset(ShakeSteps::Smooth, 24, { 24, 30, 36, 42 });
+        CHECK(st.step(31, 0, false) == 30);
+        CHECK(st.step(32, 20, false) == 0);                  // snaps to 30 again: nothing new
+        CHECK(st.step(40, 40, false) == 42);
+
+        // FullTheme: base / 8 steps, one every 45 ms at most, exact when settled.
+        st.reset(ShakeSteps::FullTheme, 24, {});
+        sends = 0;
+        double lastT = -1e9;
+        for (int i = 0; i < 1000; i++) {
+            const int want = 24 + (i * 40) / 1000;
+            if (int p = st.step(want, (double)i, false)) {
+                CHECK(p % 3 == 0);                           // 24 / 8 = 3 px quantum
+                CHECK(i - lastT >= ShakeSteps::kFullThemeStepMs);
+                lastT = i; sends++;
+            }
+        }
+        std::printf("full theme: %d setcursor calls for the same zoom\n", sends);
+        CHECK(sends <= 23 && sends >= 5);
+        CHECK(st.step(64, 2000, true) == 64);
     }
 
     // ---- lookup: cursors/default, then Inherits=
@@ -260,6 +305,32 @@ int main() {
         auto restore = [](const char* k, const char* orig, const std::string& val) {
             if (orig) setenv(k, val.c_str(), 1); else unsetenv(k);
         };
+        // ~/.icons/smooly-shake: linked once, then left alone on every later build (a
+        // relink per shake made a window with the theme missing from ~/.icons).
+        {
+            const std::string arrowFile = root + "/arrow";
+            put(arrowFile, encode({ arrow(48) }));
+            const std::string link = fakeHome + "/.icons/smooly-shake";
+            CHECK(build(userIconsDir(), "smooly-shake", arrowFile, { 24, 32 }));
+            struct stat a{}, b{};
+            CHECK(lstat(link.c_str(), &a) == 0 && S_ISLNK(a.st_mode));
+            char buf[4096];
+            const ssize_t n = readlink(link.c_str(), buf, sizeof buf - 1);
+            CHECK(n > 0 && std::string(buf, (size_t)n) == userIconsDir() + "/smooly-shake");
+            CHECK(build(userIconsDir(), "smooly-shake", arrowFile, { 24, 40 }));
+            CHECK(lstat(link.c_str(), &b) == 0 && b.st_ino == a.st_ino);
+            // A stale link is fixed; a real directory of the user's is never touched.
+            unlink(link.c_str());
+            CHECK(symlink("/nowhere", link.c_str()) == 0);
+            CHECK(build(userIconsDir(), "smooly-shake", arrowFile, { 24 }));
+            const ssize_t n2 = readlink(link.c_str(), buf, sizeof buf - 1);
+            CHECK(n2 > 0 && std::string(buf, (size_t)n2) == userIconsDir() + "/smooly-shake");
+            unlink(link.c_str());
+            mkdir(link.c_str(), 0755);
+            CHECK(build(userIconsDir(), "smooly-shake", arrowFile, { 24 }));
+            CHECK(lstat(link.c_str(), &b) == 0 && S_ISDIR(b.st_mode));
+        }
+
         restore("HOME", oldHome, sHome); restore("XDG_CONFIG_HOME", oldCfg, sCfg); restore("XDG_DATA_HOME", oldData, sData);
         restore("HYPRCURSOR_THEME", oldHT, sHT); restore("HYPRCURSOR_SIZE", oldHS, sHS);
         restore("XCURSOR_THEME", oldXT, sXT); restore("XCURSOR_SIZE", oldXS, sXS);

@@ -2,14 +2,20 @@
 // works the same under X11 and every Wayland compositor.
 //
 // Threads, each blocked in the kernel while there is nothing to do (0 wakeups at idle):
-//   input   epoll over the grabbed mice + inotify on /dev/input + a stop eventfd. Reads a
-//           report, runs it through Core (motion goes straight back out), done.
+//   input   epoll over the grabbed mice + a hotplug eventfd + a stop eventfd. Reads a
+//           report, runs it through Core (motion goes straight back out), done. Hotplug
+//           work reaches it ready to use: it only grabs a new mouse and adds it to epoll.
 //   frame   the wheel glide / hold timers. Parked on an eventfd while nothing is in
 //           flight; runs at the display's frame rate only while an axis is moving.
 //   action  everything slow: key combos, Hyprland IPC, starting programs, settings writes.
 //   hypr    Hyprland's event socket (which window is in front). Blocking reads.
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
 //   effect  shake to locate: grows the pointer along a bezier curve (Hyprland only), parked until a shake.
+//   aux     normal priority helper for what the real-time threads must never wait on: the
+//           rtkit request that makes them real-time (busctl), hotplug (inotify on
+//           /dev/input: opening and probing new nodes, the access problem report), and the
+//           refresh rate frames are paced at (display.h). Parked in poll() on inotify, the
+//           display connection and an eventfd.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -24,6 +30,9 @@
 #include "ease.h"
 #include "shakecursor.h"
 #include "rt.h"
+#include "pimutex.h"
+#include "pacing.h"
+#include "display.h"
 
 #include <algorithm>
 #include <cctype>
@@ -48,8 +57,10 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 namespace smooly {
@@ -58,6 +69,16 @@ namespace lnx {
 static double monoMs() {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static int64_t monoNs() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+// Arm `tfd` to fire at an absolute CLOCK_MONOTONIC time (0 disarms).
+static void armAt(int tfd, int64_t ns) {
+    itimerspec it{};
+    if (ns > 0) { int64_t sec; long nsec; splitNs(ns, &sec, &nsec); it.it_value.tv_sec = (time_t)sec; it.it_value.tv_nsec = nsec; }
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &it, nullptr);
 }
 static void signalFd(int fd) { if (fd >= 0) { uint64_t one = 1; ssize_t r = ::write(fd, &one, sizeof one); (void)r; } }
 static void drainFd(int fd) { uint64_t v; ssize_t r = ::read(fd, &v, sizeof v); (void)r; }
@@ -69,6 +90,7 @@ struct Dev {
     int fd = -1;
     bool grabbed = false;
     bool monoClock = false;
+    bool want = false;             // a mouse to grab (wantMouse), decided when it was probed
     ReportReader rd;
     std::atomic<int> prof{-1};     // profile its device: rule asks for (-1 none)
 };
@@ -90,14 +112,13 @@ public:
     void setMaster(bool on) override {
         (void)on;                  // the app has already set g_cfg.enabled
         refreshSnapshot();
-        std::lock_guard<std::mutex> lk(coreMx_);
-        core_.reset();
+        Pass p; CoreLock(*this, p)->reset();
     }
     void reloadAll() override {
-        { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }
+        { Pass p; CoreLock(*this, p)->reset(); }
         refreshSnapshot(); reapplyFront();
     }
-    void setCapture(bool on) override { std::lock_guard<std::mutex> lk(coreMx_); core_.setCapture(on); }
+    void setCapture(bool on) override { Pass p; CoreLock(*this, p)->setCapture(on); }
     void applyProfileRules() override {
         bool swapped;
         { std::lock_guard<std::mutex> lk(g_mutex); swapped = SwapProfile(g_rules.wanted()); }
@@ -112,51 +133,95 @@ public:
     void setStartup(bool on) override;
 
 private:
-    // ---- Host (called by Core under coreMx_) ----
-    void pointer(const input_event* ev, int n) override { out_->pointer(ev, n); }
-    void keyboard(const input_event* ev, int n) override { out_->keyboard(ev, n); }
-    void run(Cmd&& c) override {
-        {
-            std::lock_guard<std::mutex> lk(qMx_);
-            if (q_.size() >= 256 && c.kind == Cmd::Act) return;   // a runaway spin: drop, never block
-            q_.push_back(std::move(c));
-        }
-        qCv_.notify_one();
-    }
+    // ---- Host: called by Core, always inside a CoreLock ----
+    // Nothing here writes, posts or wakes anything while coreMx_ is held: it all lands in
+    // the lock holder's Pass and goes out once the lock is released (CoreLock's end).
+    void pointer(const input_event* ev, int n) override { emit(false, ev, n); }
+    void keyboard(const input_event* ev, int n) override { emit(true, ev, n); }
+    void run(Cmd&& c) override { pass_->cmds.push_back(std::move(c)); }
+    // Only onReport asks (a press or a notch), so only on the input thread, which is the
+    // one thread that changes kbds_: it reads the list without a lock. The frame thread
+    // samples with sampleMods() before taking coreMx_ and passes the result to tick().
     int mods() override {
         int m = actions_ ? actions_->heldMods() : 0;
-        std::lock_guard<std::mutex> lk(devMx_);
         for (int fd : kbds_) m |= keyboardMods(fd);
         return m;
     }
-    void shake(double holdMs) override {
-        if (!effect_.joinable()) return;
-        { std::lock_guard<std::mutex> lk(fxMx_); fxUntil_ = std::max(fxUntil_, monoMs() + holdMs); }
-        fxCv_.notify_one();
-    }
-    void captured(int code) override { if (ev_.captured) ev_.captured(code); }
-    void seen() override { if (ev_.seen) ev_.seen(); }
-    void notify(const std::wstring& t) override { if (ev_.notify) ev_.notify(t); }
+    void shake(double holdMs) override { pass_->shakeMs = std::max(pass_->shakeMs, holdMs); }
+    void captured(int code) override { if (pass_->ncap < 8) pass_->captured[pass_->ncap++] = code; }
+    void notify(const std::wstring& t) override { pass_->note = t; pass_->hasNote = true; }
+
+    // What one locked pass through Core produced (Host calls), delivered after the lock.
+    struct Pass {
+        OutBatch out;
+        std::vector<Cmd> cmds;
+        int captured[8]; int ncap = 0;
+        std::wstring note; bool hasNote = false;
+        double shakeMs = 0.0;
+        Pass() { cmds.reserve(16); }
+        void clear() { out.clear(); cmds.clear(); ncap = 0; hasNote = false; shakeMs = 0.0; }
+    };
+    // Holds coreMx_ for one pass. On the way out it takes outMx_ before letting go of
+    // coreMx_ and makes the uinput writes after: the other real-time thread can run Core
+    // while this one writes, and writes still leave in the order Core made them.
+    class CoreLock {
+    public:
+        CoreLock(LinuxEngine& e, Pass& p) : e_(e), p_(p), lk_(e.coreMx_) { p_.clear(); e_.pass_ = &p_; }
+        ~CoreLock() { e_.pass_ = nullptr; e_.deliver(lk_, p_); }
+        Core* operator->() { return &e_.core_; }
+        CoreLock(const CoreLock&) = delete;
+        CoreLock& operator=(const CoreLock&) = delete;
+    private:
+        LinuxEngine& e_; Pass& p_; std::unique_lock<PiMutex> lk_;
+    };
+    Pass* pass_ = nullptr;                      // the coreMx_ holder's
+    Pass inPass_, framePass_;                   // the input and frame threads' own, reused
+    std::atomic<bool> frameWantsMods_{false};   // the next tick reads the modifiers
+    // Write order between passes. PI: mostly the two real-time threads, but the app and the
+    // event threads deliver their (rare) passes through it too.
+    PiMutex outMx_;
+    void emit(bool kbd, const input_event* ev, int n);
+    void deliver(std::unique_lock<PiMutex>& core, Pass& p);
+    void enqueue(Cmd&& c);
+    void shakeNow(double holdMs);
+    int sampleMods();
 
     // ---- state ----
     EngineEvents ev_;
     std::shared_ptr<VirtualDevices> out_ = std::make_shared<VirtualDevices>();
     std::shared_ptr<Actions> actions_;
-    std::mutex coreMx_;
+    // Core's state. PI: the real-time input and frame threads share it with the app,
+    // Hyprland's and X11's event threads and the action thread (settings, the app in
+    // front, capture, status), any of which can be preempted while holding it.
+    PiMutex coreMx_;
     Core core_;
     std::atomic<bool> running_{false};
     bool hyprland_ = false;
-    std::atomic<int> frameHz_{kFrameHz};
+    // The rate frames are paced at: the monitor under the pointer where that is known
+    // (display.h). Written by the aux thread, read by the frame and effect threads.
+    std::atomic<double> frameHz_{kDefaultRefreshHz};
+    std::unique_ptr<Display> display_;          // aux thread
+    std::vector<Monitor> mons_;                 // aux thread
+    std::atomic<bool> multiRate_{false};        // monitors differ: a glide asks where the pointer is
+    std::atomic<bool> ratePoke_{false};         // aux: pick the rate for where the pointer is now
+    std::atomic<bool> monsStale_{false};        // aux: the monitors changed, ask again
+    void refreshRate(bool requery);
 
-    std::mutex devMx_;                          // devs_ / kbds_ structure (the input thread is the only writer)
+    // devs_ structure. The input thread is the only writer (start() before it runs); the
+    // app reads it for mice() and status(). PI: the input thread takes it on a hotplug,
+    // and a preempted app thread holding it would otherwise freeze the pointer.
+    PiMutex devMx_;
     std::vector<std::unique_ptr<Dev>> devs_;
-    std::vector<int> kbds_;                     // nodes asked for modifier state
-    uint32_t nextDevId_ = 1;                    // monotonic id per opened device (start / input thread)
+    // Keyboard nodes asked for modifier state. Written by the input thread under kbMx_;
+    // both real-time threads read it, so no priority inheritance is needed.
+    std::mutex kbMx_;
+    std::vector<int> kbds_;
+    std::atomic<uint32_t> nextDevId_{1};        // monotonic id per opened device
     double lastReportMs_ = 0.0;                 // input thread: monotonic floor for kernel event timestamps
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
 
     // Why mice aren't driven (access.h): nodes we may not open, mice another program holds,
-    // and what the app is told about it. Written by start() and the input thread.
+    // and what the app is told about it. Written by start() and the aux thread.
     std::mutex accMx_;
     std::map<std::string, std::string> deniedMice_, busyMice_;   // path -> name
     std::set<std::string> deniedKbds_;
@@ -166,17 +231,53 @@ private:
     void forgetAccess(const std::string& path);
     void noteDenied(const std::string& path, int err);
     void updateProblem();
+    double problemDue_ = 0;                     // aux thread: when to recompute it after a hotplug burst
 
-    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1;
-    char stopTag_ = 0, inoTag_ = 0;
-    std::thread input_, frame_, worker_, hyprThr_, effect_, x11_;
+    // Hotplug, across threads. The aux thread opens and probes a new node (discover) and
+    // queues it; the input thread grabs it and adds it to epoll (attach), or takes one out
+    // (detach), and queues back what happened for the aux thread to report.
+    struct HpReq { std::unique_ptr<Dev> dev; std::string gone; };    // a device to attach, or a path that went away
+    // closeFd: a node the input thread is done with. close() on an evdev fd waits out an RCU
+    // grace period in the kernel (evdev_detach_client -> synchronize_rcu, often several ms),
+    // so the aux thread closes it.
+    struct HpRes { std::string path, name; bool mouse = false, grabbed = false, busy = false, removed = false; int closeFd = -1; };
+    PiMutex hpMx_;                               // aux (normal) <-> input (real-time)
+    std::vector<HpReq> hpIn_;
+    std::vector<HpRes> hpOut_;
+    std::unique_ptr<Dev> discover(const std::string& path);
+    HpRes attach(std::unique_ptr<Dev> d);
+    HpRes detach(Dev* d);
+    void takeHotplug();
+    void postResults(std::vector<HpRes>& res);
+    void reportResults(std::vector<HpRes>& res);
 
-    std::mutex qMx_; std::condition_variable qCv_; std::deque<Cmd> q_;
+    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1, auxfd_ = -1, hpfd_ = -1;
+    char stopTag_ = 0, hpTag_ = 0;
+    std::thread input_, frame_, worker_, hyprThr_, effect_, x11_, aux_;
+    // The real-time threads, and whether they still want the aux thread to ask rtkit.
+    std::atomic<pid_t> inputTid_{0}, frameTid_{0};
+    std::atomic<bool> inputWantsRt_{false}, frameWantsRt_{false};
+    void raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name);
+    void auxLoop();
+
+    // The action thread's queue. PI: the real-time threads push, the normal action thread
+    // pops. It waits on qfd_ (an eventfd), so a push never waits for it to wake.
+    PiMutex qMx_; std::deque<Cmd> q_; int qfd_ = -1;
+    std::atomic<bool> workerStop_{false};       // set once everything left to release is queued
     std::mutex stopMx_; std::condition_variable stopCv_;
     std::atomic<int> hyprFd_{-1};
     std::unique_ptr<X11Focus> x11focus_;
 
-    std::mutex fxMx_; std::condition_variable fxCv_; double fxUntil_ = 0; std::atomic<double> fxFactor_{2.9};
+    // Shake to locate (Hyprland). fxUntil_: stay big until then (monotonic ms, 0: not
+    // shaking). fxParked_: the effect thread waits on fxCv_ and needs a notify to see a
+    // change. fxGen_: bumped when what a shake draws must be worked out again.
+    std::mutex fxMx_; std::condition_variable fxCv_;
+    std::atomic<double> fxUntil_{0.0}, fxFactor_{2.9};
+    std::atomic<bool> fxParked_{false};
+    std::atomic<uint64_t> fxGen_{0};
+    std::mutex fxScalesMx_; std::vector<int> fxScales_{ 1 };   // ceil(monitor scale)s in use (Hyprland asks size x scale)
+    std::wstring fxKey_;            // the settings the zoom was last prepared from (under fxScalesMx_)
+    void fxInvalidate();
 
     std::mutex appMx_;
     std::string frontCls_, frontTitle_;          // what is in front now (UTF-8)
@@ -189,17 +290,14 @@ private:
     void applyTrackpad(bool force = false);
 
     // ---- pieces ----
-    bool addDevice(const std::string& path);
-    void removeDevice(Dev* d);
     void inputLoop();
-    void handleInotify(Dev** gone, int* ng);
+    void handleInotify();
     bool readDevice(Dev* d);
     void frameLoop();
     void workerLoop();
     void execute(Cmd& c, bool stopping);
     void hyprLoop();
     void effectLoop();
-    void queryRefresh();
     void refreshSnapshot();
     void applyFront(const std::string& cls, const std::string& title);
     void reapplyFront() { std::string c, t; { std::lock_guard<std::mutex> lk(appMx_); c = frontCls_; t = frontTitle_; } applyFront(c, t); }
@@ -208,6 +306,38 @@ private:
         return stopCv_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !running_.load(); });
     }
 };
+
+// ---- Core passes ----------------------------------------------------------------------
+void LinuxEngine::emit(bool kbd, const input_event* ev, int n) {
+    if (pass_->out.add(kbd, ev, n)) return;
+    // Full (a long burst in one read): send what is queued first, so the order holds.
+    pass_->out.each([&](bool k, const input_event* e, int m) { k ? out_->keyboard(e, m) : out_->pointer(e, m); });
+    pass_->out.clear();
+    if (!pass_->out.add(kbd, ev, n)) kbd ? out_->keyboard(ev, n) : out_->pointer(ev, n);
+}
+
+void LinuxEngine::deliver(std::unique_lock<PiMutex>& core, Pass& p) {
+    if (!p.out.empty()) {
+        std::lock_guard<PiMutex> order(outMx_);
+        core.unlock();
+        p.out.each([&](bool k, const input_event* e, int m) { k ? out_->keyboard(e, m) : out_->pointer(e, m); });
+    } else {
+        core.unlock();
+    }
+    for (Cmd& c : p.cmds) enqueue(std::move(c));
+    for (int i = 0; i < p.ncap; i++) if (ev_.captured) ev_.captured(p.captured[i]);
+    if (p.hasNote && ev_.notify) ev_.notify(p.note);
+    if (p.shakeMs > 0.0) shakeNow(p.shakeMs);
+}
+
+// Frame thread, outside coreMx_. kbMx_ keeps a keyboard the input thread is detaching
+// from being asked after it closed.
+int LinuxEngine::sampleMods() {
+    int m = actions_ ? actions_->heldMods() : 0;
+    std::lock_guard<std::mutex> lk(kbMx_);
+    for (int fd : kbds_) m |= keyboardMods(fd);
+    return m;
+}
 
 // ---- start / stop ---------------------------------------------------------------------
 static const wchar_t* kAccessHelp =
@@ -231,6 +361,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     }
     { std::lock_guard<std::mutex> lk(accMx_); uinputDenied_ = false; uinputErr_.clear(); }
     hyprland_ = hypr::available();
+    fxUntil_ = 0.0;                         // a shake from before a restart is stale
     const char* xdgDesk = std::getenv("XDG_CURRENT_DESKTOP");
     desktop_ = hyprland_ ? "Hyprland" : xdgDesk && *xdgDesk ? xdgDesk : std::getenv("WAYLAND_DISPLAY") ? "Wayland" : std::getenv("DISPLAY") ? "X11" : "unknown";
     actions_ = std::make_shared<Actions>(out_, hyprland_);
@@ -238,11 +369,14 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     epfd_ = epoll_create1(EPOLL_CLOEXEC);
     stopfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     framefd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    qfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    auxfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    hpfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     inofd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inofd_ >= 0) inotify_add_watch(inofd_, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
     epoll_event e{}; e.events = EPOLLIN;
     e.data.ptr = &stopTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, stopfd_, &e);
-    if (inofd_ >= 0) { e.data.ptr = &inoTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, inofd_, &e); }
+    e.data.ptr = &hpTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, hpfd_, &e);
 
     refreshSnapshot();
     // Nodes we may not open are not an error here: updateProblem() says which mice they
@@ -250,7 +384,11 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     DIR* dir = opendir("/dev/input");
     if (dir) {
         while (dirent* de = readdir(dir))
-            if (!std::strncmp(de->d_name, "event", 5)) addDevice(std::string("/dev/input/") + de->d_name);
+            if (!std::strncmp(de->d_name, "event", 5))
+                if (auto d = discover(std::string("/dev/input/") + de->d_name)) {   // no input thread yet: attach here
+                    std::vector<HpRes> res{ attach(std::move(d)) };
+                    reportResults(res);
+                }
         closedir(dir);
     }
     updateProblem();
@@ -262,6 +400,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     }
     running_ = true;
     applyTrackpad(true);
+    aux_ = std::thread([this] { auxLoop(); });
     worker_ = std::thread([this] { workerLoop(); });
     frame_ = std::thread([this] { frameLoop(); });
     input_ = std::thread([this] { inputLoop(); });
@@ -279,13 +418,17 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
 
 void LinuxEngine::stop() {
     if (!running_.exchange(false)) return;
+    signalFd(auxfd_);                       // first, so no rtkit request is in flight for a thread that is exiting
+    if (aux_.joinable()) aux_.join();
     signalFd(stopfd_);
     if (input_.joinable()) input_.join();
-    { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }      // queues the release of anything held
+    { Pass p; CoreLock(*this, p)->reset(); }      // queues the release of anything held
     signalFd(framefd_);
     if (frame_.joinable()) frame_.join();
-    { std::lock_guard<std::mutex> lk(qMx_); } qCv_.notify_all();
+    workerStop_ = true;                     // everything to release is queued now
+    signalFd(qfd_);
     if (worker_.joinable()) worker_.join();
+    workerStop_ = false;
     if (actions_) actions_->releaseHeld();
     { std::lock_guard<std::mutex> lk(stopMx_); } stopCv_.notify_all();
     if (int fd = hyprFd_.load(); fd >= 0) ::shutdown(fd, SHUT_RDWR);
@@ -296,13 +439,23 @@ void LinuxEngine::stop() {
     if (x11_.joinable()) x11_.join();
     x11focus_.reset();
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
-        devs_.clear(); kbds_.clear();
+        devs_.clear();
     }
+    { std::lock_guard<std::mutex> lk(kbMx_); kbds_.clear(); }
+    {
+        std::lock_guard<PiMutex> lk(hpMx_);                // discovered but never attached
+        for (auto& r : hpIn_) if (r.dev && r.dev->fd >= 0) ::close(r.dev->fd);
+        for (auto& r : hpOut_) if (r.closeFd >= 0) ::close(r.closeFd);
+        hpIn_.clear(); hpOut_.clear();
+    }
+    problemDue_ = 0;
     { std::lock_guard<std::mutex> lk(accMx_); deniedMice_.clear(); busyMice_.clear(); deniedKbds_.clear(); }
     out_->close();
-    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+    rt::forget(inputTid_.exchange(0)); rt::forget(frameTid_.exchange(0));
+    inputWantsRt_ = false; frameWantsRt_ = false;
+    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_, &hpfd_, &qfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
     lastReportMs_ = 0.0;
 }
@@ -361,23 +514,41 @@ Capabilities LinuxEngine::caps() const {
 }
 
 // ---- devices --------------------------------------------------------------------------
-bool LinuxEngine::addDevice(const std::string& path) {
+// Aux thread (or start()): open and classify a node, everything that may block or take a
+// lock the app holds. nullptr when there is nothing to attach.
+std::unique_ptr<Dev> LinuxEngine::discover(const std::string& path) {
     {
-        std::lock_guard<std::mutex> lk(devMx_);
-        for (auto& d : devs_) if (d->path == path) return true;
+        std::lock_guard<PiMutex> lk(devMx_);
+        for (auto& d : devs_) if (d->path == path) return nullptr;
     }
     forgetAccess(path);
     int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) { noteDenied(path, errno); return false; }
+    if (fd < 0) { noteDenied(path, errno); return nullptr; }
     auto d = std::make_unique<Dev>();
     d->id = nextDevId_++;
     d->path = path;
-    if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return true; }
+    if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return nullptr; }
     d->fd = fd;
     d->rd.hiresV = d->caps.hiresV; d->rd.hiresH = d->caps.hiresH;
+    d->want = d->caps.mouse && wantMouse(d->caps);
+    if (!d->want && !d->caps.keyboard) { ::close(fd); d->fd = -1; }   // a mouse we leave alone: listed, never opened again
+    if (d->caps.mouse) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        d->prof.store(deviceProfileFor(g_cfg, fromUtf8(d->caps.name)));
+    }
+    return d;
+}
+
+// Input thread (or start()): grab it and start reading. Only syscalls on the fd, and the
+// device lists' own locks.
+LinuxEngine::HpRes LinuxEngine::attach(std::unique_ptr<Dev> d) {
+    HpRes r; r.path = d->path; r.name = d->caps.name; r.mouse = d->caps.mouse;
+    // The input thread is devs_'s only writer, so it reads it without the lock. The same
+    // node can be queued twice (IN_CREATE, then IN_ATTRIB before this ran).
+    for (auto& x : devs_) if (x->path == d->path) { r.closeFd = d->fd; r.mouse = false; return r; }
+    const int fd = d->fd;
     epoll_event e{}; e.data.ptr = d.get();
-    const bool want = d->caps.mouse && wantMouse(d->caps);
-    if (want && ioctl(fd, EVIOCGRAB, 1) == 0) {
+    if (d->want && ioctl(fd, EVIOCGRAB, 1) == 0) {
         d->grabbed = true;
         int clk = CLOCK_MONOTONIC;
         d->monoClock = (ioctl(fd, EVIOCSCLOCKID, &clk) == 0);
@@ -388,26 +559,71 @@ bool LinuxEngine::addDevice(const std::string& path) {
         // epoll still reports its unplug (EPOLLHUP) while typing wakes nothing.
         e.events = 0;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
-    } else {
-        if (want && errno == EBUSY) {   // another program grabbed it first: say so, don't just pass it by
-            std::lock_guard<std::mutex> lk(accMx_);
-            busyMice_[path] = d->caps.name;
-            std::fprintf(stderr, "smooly: %s (%s) is grabbed by another program\n", path.c_str(), d->caps.name.c_str());
-        }
-        ::close(fd); d->fd = -1;      // a mouse we leave alone: listed, not driven
+    } else if (fd >= 0) {
+        r.busy = errno == EBUSY;              // another program grabbed it first: say so, don't just pass it by
+        r.closeFd = fd; d->fd = -1;           // a mouse we leave alone: listed, not driven
     }
-    if (d->caps.mouse) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        d->prof.store(deviceProfileFor(g_cfg, fromUtf8(d->caps.name)));
-    }
-    bool mouse = d->caps.mouse;
+    r.grabbed = d->grabbed;
+    if (d->caps.keyboard && d->fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.push_back(d->fd); }
+    std::lock_guard<PiMutex> lk(devMx_);
+    devs_.push_back(std::move(d));
+    return r;
+}
+
+// Input thread: take a device out (unplugged, or its node went away).
+LinuxEngine::HpRes LinuxEngine::detach(Dev* d) {
+    HpRes r; r.path = d->path; r.name = d->caps.name; r.mouse = d->caps.mouse; r.grabbed = d->grabbed; r.removed = true;
+    const uint32_t devId = d->id;
+    const int fd = d->fd;
+    if (fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end()); }
     {
-        std::lock_guard<std::mutex> lk(devMx_);
-        if (d->caps.keyboard && d->fd >= 0) kbds_.push_back(d->fd);
-        devs_.push_back(std::move(d));
+        std::lock_guard<PiMutex> lk(devMx_);           // out of the lists first, so nobody asks a closed fd
+        devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
     }
-    if (mouse && running_ && ev_.devicesChanged) ev_.devicesChanged();
-    return true;
+    if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); r.closeFd = fd; }
+    if (r.grabbed) CoreLock(*this, inPass_)->onDeviceRemoved(devId);   // its release will never come
+    return r;
+}
+
+// Input thread: the aux thread queued new devices or gone nodes.
+void LinuxEngine::takeHotplug() {
+    drainFd(hpfd_);
+    std::vector<HpReq> reqs;
+    { std::lock_guard<PiMutex> lk(hpMx_); reqs.swap(hpIn_); }
+    std::vector<HpRes> res;
+    for (auto& q : reqs) {
+        if (q.dev) { res.push_back(attach(std::move(q.dev))); continue; }
+        Dev* gone = nullptr;
+        for (auto& d : devs_) if (d->path == q.gone) gone = d.get();
+        if (gone) res.push_back(detach(gone));
+    }
+    postResults(res);
+}
+
+// Input thread: hand what happened to the aux thread, which reports it.
+void LinuxEngine::postResults(std::vector<HpRes>& res) {
+    if (res.empty()) return;
+    {
+        std::lock_guard<PiMutex> lk(hpMx_);
+        for (auto& r : res) hpOut_.push_back(std::move(r));
+    }
+    signalFd(auxfd_);
+}
+
+// Aux thread (or start()): log and announce attach / detach results.
+void LinuxEngine::reportResults(std::vector<HpRes>& res) {
+    bool mice = false;
+    for (auto& r : res) {
+        if (r.closeFd >= 0) ::close(r.closeFd);
+        if (r.busy) {
+            std::lock_guard<std::mutex> lk(accMx_);
+            busyMice_[r.path] = r.name;
+            std::fprintf(stderr, "smooly: %s (%s) is grabbed by another program\n", r.path.c_str(), r.name.c_str());
+        }
+        if (r.removed) forgetAccess(r.path);
+        if (r.mouse) mice = true;
+    }
+    if (mice && running_ && ev_.devicesChanged) ev_.devicesChanged();
 }
 
 void LinuxEngine::forgetAccess(const std::string& path) {
@@ -433,7 +649,7 @@ void LinuxEngine::noteDenied(const std::string& path, int err) {
 void LinuxEngine::updateProblem() {
     AccessFacts f;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->grabbed) f.drivenMice++;
     }
     {
@@ -462,65 +678,142 @@ void LinuxEngine::updateProblem() {
     if (ev_.problemChanged) ev_.problemChanged();
 }
 
-void LinuxEngine::removeDevice(Dev* d) {
-    bool mouse = d->caps.mouse, grabbed = d->grabbed;
-    uint32_t devId = d->id;
-    int fd = d->fd;
-    const std::string path = d->path;              // d is freed below
-    {
-        std::lock_guard<std::mutex> lk(devMx_);      // out of the lists first, so nobody asks a closed fd
-        kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end());
-        devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
+// Real-time the direct way when that works (instant), else through rtkit on the aux thread:
+// the caller goes straight on to its loop instead of waiting on busctl.
+void LinuxEngine::raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name) {
+    tid = rt::selfTid();
+    if (rt::raiseSelfDirect(prio)) {
+        if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: %s thread: SCHED_RR\n", name);
+        return;
     }
-    if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); ::close(fd); }
-    if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.onDeviceRemoved(devId); }   // its release will never come
-    forgetAccess(path);
-    if (mouse) updateProblem();
-    if (mouse && ev_.devicesChanged) ev_.devicesChanged();
+    wants = true;
+    signalFd(auxfd_);
+}
+
+// A hotplug burst (udev adds a node, then fixes its permissions; a receiver brings up
+// several nodes) is reported once it settles, so a node that is briefly unreadable
+// between IN_CREATE and udev's chmod doesn't flash an access problem.
+static const double kProblemSettleMs = 500.0;
+
+void LinuxEngine::auxLoop() {
+    display_ = Display::create(hyprland_);
+    refreshRate(true);
+    while (running_) {
+        if (inputWantsRt_.exchange(false)) {
+            const std::string how = rt::raiseOther(inputTid_, 11, "input");
+            if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: input thread: %s\n", how.c_str());
+        }
+        if (frameWantsRt_.exchange(false)) {
+            const std::string how = rt::raiseOther(frameTid_, 10, "scroll frame");
+            if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
+        }
+        std::vector<HpRes> res;
+        { std::lock_guard<PiMutex> lk(hpMx_); res.swap(hpOut_); }
+        if (!res.empty()) {
+            reportResults(res);
+            if (problemDue_ == 0) problemDue_ = monoMs() + kProblemSettleMs;
+        }
+        if (problemDue_ != 0 && monoMs() >= problemDue_) { problemDue_ = 0; updateProblem(); }
+        if (monsStale_.exchange(false)) { ratePoke_ = false; refreshRate(true); }
+        else if (ratePoke_.exchange(false)) refreshRate(false);
+
+        const int dfd = display_ ? display_->fd() : -1;
+        pollfd pf[3] = { { auxfd_, POLLIN, 0 }, { inofd_, POLLIN, 0 }, { dfd, POLLIN, 0 } };
+        const int timeout = problemDue_ == 0 ? -1 : std::max(0, (int)std::ceil(problemDue_ - monoMs()));
+        if (poll(pf, 3, timeout) <= 0) continue;          // a negative fd is skipped
+        if (pf[0].revents) drainFd(auxfd_);
+        if (pf[1].revents) handleInotify();
+        if (pf[2].revents && display_->dispatch()) refreshRate(true);
+    }
+    display_.reset();
+    mons_.clear();
+}
+
+// Aux thread: the rate to pace frames at. `requery`: the monitors themselves changed.
+void LinuxEngine::refreshRate(bool requery) {
+    if (!display_) return;
+    if (requery) {
+        std::vector<Monitor> m;
+        if (display_->monitors(&m)) mons_ = std::move(m);
+        multiRate_ = ratesDiffer(mons_);
+        if (hyprland_) {                                // shake to locate builds a size per scale
+            std::vector<int> scales{ 1 };
+            for (const Monitor& x : mons_) {
+                const int sc = std::clamp((int)std::ceil(x.scale - 1e-6), 1, 4);
+                if (std::find(scales.begin(), scales.end(), sc) == scales.end()) scales.push_back(sc);
+            }
+            bool changed;
+            { std::lock_guard<std::mutex> lk(fxScalesMx_); changed = scales != fxScales_; if (changed) fxScales_ = scales; }
+            if (changed) fxInvalidate();
+        }
+    }
+    double x = 0, y = 0;
+    const bool ptr = multiRate_ && display_->pointer(&x, &y);
+    const double hz = frameHz(pickHz(mons_, ptr, x, y), kDefaultRefreshHz, kMinRefreshHz, kMaxRefreshHz);
+    if (hz != frameHz_.load() && std::getenv("SMOOLY_DEBUG"))
+        std::fprintf(stderr, "smooly: frames at %.3f Hz (%s, %zu monitor%s%s)\n", hz, display_->name(), mons_.size(),
+                     mons_.size() == 1 ? "" : "s", ptr ? ", the one under the pointer" : "");
+    frameHz_ = hz;
 }
 
 void LinuxEngine::inputLoop() {
-    const std::string how = rt::raiseSelf(11, "input");          // the pointer never waits on a busy CPU
-    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: input thread: %s\n", how.c_str());
+    raiseSelf(inputTid_, inputWantsRt_, 11, "input");             // the pointer never waits on a busy CPU
     epoll_event evs[16];
     for (;;) {
         int n = epoll_wait(epfd_, evs, 16, -1);
         if (n < 0) { if (errno == EINTR) continue; return; }
-        Dev* gone[32]; int ng = 0;
+        Dev* gone[16]; int ng = 0;
+        bool hotplug = false;
         for (int i = 0; i < n; i++) {
             void* p = evs[i].data.ptr;
             if (p == &stopTag_) return;
-            if (p == &inoTag_) { handleInotify(gone, &ng); continue; }
+            if (p == &hpTag_) { hotplug = true; continue; }
             Dev* d = static_cast<Dev*>(p);
             bool alive = !(evs[i].events & (EPOLLHUP | EPOLLERR));
             if (alive && (evs[i].events & EPOLLIN)) alive = readDevice(d);
-            if (!alive && ng < 32 && std::find(gone, gone + ng, d) == gone + ng) gone[ng++] = d;
+            if (!alive && std::find(gone, gone + ng, d) == gone + ng) gone[ng++] = d;
         }
-        for (int i = 0; i < ng; i++) removeDevice(gone[i]);
+        if (ng) {
+            std::vector<HpRes> res;
+            for (int i = 0; i < ng; i++) res.push_back(detach(gone[i]));
+            postResults(res);
+        }
+        if (hotplug) takeHotplug();
     }
 }
 
-void LinuxEngine::handleInotify(Dev** gone, int* ng) {
+// Aux thread: nodes appeared, changed permissions or went away under /dev/input.
+void LinuxEngine::handleInotify() {
     alignas(inotify_event) char buf[4096];
+    std::vector<HpReq> reqs;
     for (;;) {
         ssize_t len = ::read(inofd_, buf, sizeof buf);
-        if (len <= 0) return;
+        if (len <= 0) break;
         for (char* p = buf; p < buf + len;) {
             auto* ie = reinterpret_cast<inotify_event*>(p);
             p += sizeof(inotify_event) + ie->len;
             if (!ie->len || std::strncmp(ie->name, "event", 5)) continue;
             std::string path = std::string("/dev/input/") + ie->name;
+            HpReq q;
             if (ie->mask & IN_DELETE) {
                 forgetAccess(path);
-                std::lock_guard<std::mutex> lk(devMx_);
-                for (auto& d : devs_)
-                    if (d->path == path && *ng < 32 && std::find(gone, gone + *ng, d.get()) == gone + *ng) gone[(*ng)++] = d.get();
-            } else {
-                addDevice(path);     // IN_CREATE, or IN_ATTRIB once udev has set its permissions (or an ACL)
+                q.gone = path;              // usually EPOLLHUP got there first; then this finds nothing
+            } else if (!(q.dev = discover(path))) {
+                continue;                   // IN_CREATE, or IN_ATTRIB once udev has set its permissions (or an ACL)
             }
+            reqs.push_back(std::move(q));
         }
     }
-    updateProblem();
+    if (!reqs.empty()) {
+        {
+            std::lock_guard<PiMutex> lk(hpMx_);
+            for (auto& q : reqs) hpIn_.push_back(std::move(q));
+        }
+        signalFd(hpfd_);
+    }
+    // Recompute the access problem once the burst settles (a node that was denied, or a
+    // denial that IN_ATTRIB just cleared).
+    if (problemDue_ == 0) problemDue_ = monoMs() + kProblemSettleMs;
 }
 
 bool LinuxEngine::readDevice(Dev* d) {
@@ -537,12 +830,12 @@ bool LinuxEngine::readDevice(Dev* d) {
         {
             // Process one read() batch atomically against frameLoop(), keeping button timers on
             // readNow (same clock as tick) while passing kernel monotonic evMs for motion velocity.
-            std::lock_guard<std::mutex> lk(coreMx_);
+            CoreLock core(*this, inPass_);
             for (int i = 0; i < n; i++) {
                 if (!d->rd.feed(buf[i])) continue;
                 // The mouse in use decides the device profile.
                 int prof = d->prof.load(std::memory_order_relaxed);
-                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; run(std::move(c)); }
+                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; inPass_.cmds.push_back(std::move(c)); }
                 double ts = readNow;
                 if (d->monoClock && (buf[i].time.tv_sec != 0 || buf[i].time.tv_usec != 0)) {
                     const double evMs = buf[i].time.tv_sec * 1e3 + buf[i].time.tv_usec / 1e3;
@@ -551,9 +844,11 @@ bool LinuxEngine::readDevice(Dev* d) {
                 if (ts < lastReportMs_) ts = lastReportMs_;
                 lastReportMs_ = ts;
                 d->rd.rep.evMs = ts;
-                if (core_.onReport(d->rd.rep, readNow, d->id)) anyWake = true;
+                if (core->onReport(d->rd.rep, readNow, d->id)) anyWake = true;
                 d->rd.rep.clear();
             }
+            // A glide or a zoom this started reads the modifiers on its first frame.
+            if (anyWake && core->tickNeedsMods()) frameWantsMods_.store(true, std::memory_order_relaxed);
         }
         if (anyWake) signalFd(framefd_);
         if (r < (ssize_t)sizeof buf) return true;  // drained: epoll will say when there is more
@@ -561,51 +856,95 @@ bool LinuxEngine::readDevice(Dev* d) {
 }
 
 // ---- frame thread ---------------------------------------------------------------------
+// Frames run on a timerfd armed at absolute deadlines (FrameClock, pacing.h). While a glide
+// runs only the timer starts a frame: a stray framefd write or a signal (EINTR) waits
+// again without moving the schedule. Before, either ran a frame with dt about 0 and pushed
+// the deadline a period past the one it was waiting for, so the next frame moved two
+// periods' worth at once. Parked, framefd (new work) or the timer (a hold, a click
+// deadline) starts the next frame, which integrates a whole period: a glide emits on the wake.
 void LinuxEngine::frameLoop() {
-    const std::string how = rt::raiseSelf(10, "scroll frame");   // frames on time with every core busy
-    if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
-    bool wasParked = true;
-    double prev = monoMs(), nextDue = 0;
-    while (running_) {
-        const double frameMs = 1000.0 / frameHz_.load();
-        double now = monoMs();
-        // Waking from a park, the first frame moves a full frame's worth at once: the
-        // glide starts the moment the notch arrives instead of one frame later.
-        double dt = wasParked ? frameMs : std::min(now - prev, 100.0);
-        prev = now;
-        double wait;
-        { std::lock_guard<std::mutex> lk(coreMx_); wait = core_.tick(now, dt); core_.parked = wait != 0.0; }
-        pollfd pf{ framefd_, POLLIN, 0 };
-        if (wait == 0.0) {
-            // Pace to an absolute deadline so frames go out evenly spaced.
-            nextDue = (wasParked || nextDue == 0) ? now + frameMs : nextDue + frameMs;
-            if (nextDue < now) nextDue = now + frameMs;
-            wasParked = false;
-            double left = nextDue - monoMs();
-            if (left > 0) {
-                timespec ts{ (time_t)(left / 1000), (long)(std::fmod(left, 1000.0) * 1e6) };
-                if (ppoll(&pf, 1, &ts, nullptr) > 0) drainFd(framefd_);
+    raiseSelf(frameTid_, frameWantsRt_, 10, "scroll frame");      // frames on time with every core busy
+    // A normal thread's timers may fire up to 50 us late so the kernel can batch wakeups.
+    // Real-time threads get no slack anyway; this keeps frames tight when rtkit said no.
+    prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+    const int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    FrameClock clk;
+    double hz = 0.0;
+    auto waitFor = [&](bool frames) {
+        for (;;) {
+            pollfd pf[2] = { { framefd_, POLLIN, 0 }, { tfd, POLLIN, 0 } };
+            const int r = ppoll(pf, tfd >= 0 ? 2 : 1, nullptr, nullptr);
+            if (!running_) return;
+            if (r < 0) continue;                                    // EINTR: wait again, the schedule stays
+            if (pf[1].revents) { uint64_t n; ssize_t k = ::read(tfd, &n, sizeof n); (void)k; }
+            if (pf[0].revents) {
+                if (!frames) return;                                // parked: new work, run a frame now
+                drainFd(framefd_);                                  // running: the coming frame picks it up
             }
+            if (!frames ? pf[1].revents != 0 : clk.due(monoNs())) return;
+        }
+    };
+    while (running_) {
+        if (const double want = (double)frameHz_.load(); want != hz) { hz = want; clk.setHz(hz); }
+        // Drained before the tick: a wake that lands during it stays pending for the wait.
+        drainFd(framefd_);
+        const int64_t now = monoNs();
+        const double dt = clk.begin(now);
+        // Modifiers only while a glide or a zoom needs them, and sampled before taking
+        // coreMx_: one EVIOCGKEY per keyboard is never done under the lock.
+        const int mods = frameWantsMods_.load(std::memory_order_relaxed) ? sampleMods() : kModsUnknown;
+        double wait;
+        {
+            CoreLock core(*this, framePass_);
+            wait = core->tick((double)now / 1e6, dt, mods);
+            core->parked = wait != 0.0;
+            frameWantsMods_.store(core->tickNeedsMods(), std::memory_order_relaxed);
+        }
+        if (tfd < 0) {                                              // no timerfd (never on a real kernel): sleep it out
+            const double ms = wait == 0.0 ? 1000.0 / hz : std::isinf(wait) ? 1000.0 : wait;
+            timespec ts{ (time_t)(ms / 1000), (long)(std::fmod(ms, 1000.0) * 1e6) };
+            pollfd pf{ framefd_, POLLIN, 0 };
+            if (ppoll(&pf, 1, &ts, nullptr) > 0) drainFd(framefd_);
+            if (wait != 0.0) clk.park(); else clk.next(now);
+            continue;
+        }
+        if (wait == 0.0) {
+            // A glide starts. With monitors at different rates, the aux thread looks up the
+            // one under the pointer; the new rate applies from the frame after it lands.
+            if (clk.parked && multiRate_.load(std::memory_order_relaxed)) { ratePoke_ = true; signalFd(auxfd_); }
+            armAt(tfd, clk.next(now));
+            waitFor(true);
         } else {
-            wasParked = true; nextDue = 0;
-            timespec ts{ 0, 0 };
-            if (!std::isinf(wait)) ts = { (time_t)(wait / 1000), (long)(std::fmod(wait, 1000.0) * 1e6) };
-            if (ppoll(&pf, 1, std::isinf(wait) ? nullptr : &ts, nullptr) > 0) drainFd(framefd_);
+            clk.park();
+            armAt(tfd, std::isinf(wait) ? 0 : now + (int64_t)std::ceil(wait * 1e6));
+            waitFor(false);
         }
     }
+    if (tfd >= 0) ::close(tfd);
 }
 
 // ---- action thread --------------------------------------------------------------------
+void LinuxEngine::enqueue(Cmd&& c) {
+    {
+        std::lock_guard<PiMutex> lk(qMx_);
+        if (q_.size() >= 256 && c.kind == Cmd::Act) return;   // a runaway spin: drop, never block
+        q_.push_back(std::move(c));
+    }
+    signalFd(qfd_);
+}
+
 void LinuxEngine::workerLoop() {
-    std::unique_lock<std::mutex> lk(qMx_);
     for (;;) {
-        qCv_.wait(lk, [&] { return !q_.empty() || !running_; });
-        if (q_.empty()) return;                  // stopping, and everything is released
-        Cmd c = std::move(q_.front()); q_.pop_front();
-        bool stopping = !running_;
-        lk.unlock();
-        execute(c, stopping);
-        lk.lock();
+        Cmd c; bool have = false, stopping;
+        {
+            std::lock_guard<PiMutex> lk(qMx_);
+            if (!q_.empty()) { c = std::move(q_.front()); q_.pop_front(); have = true; }
+            stopping = !running_;
+        }
+        if (have) { execute(c, stopping); continue; }
+        if (workerStop_) return;                 // stopping, and everything is released
+        pollfd pf{ qfd_, POLLIN, 0 };
+        if (poll(&pf, 1, -1) > 0) drainFd(qfd_);
     }
 }
 
@@ -626,7 +965,7 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
         { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.enabled = !g_cfg.enabled; on = g_cfg.enabled != 0; ps = BuildSave(); }
         WriteSave(ps);
         refreshSnapshot();
-        notify(on ? L"smooly is back on" : L"smooly is paused");
+        if (ev_.notify) ev_.notify(on ? L"smooly is back on" : L"smooly is paused");
         if (ev_.settingsChangedByEngine) ev_.settingsChangedByEngine();
         break;
     }
@@ -644,7 +983,7 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
 void LinuxEngine::refreshSnapshot() {
     std::vector<std::pair<Dev*, std::wstring>> names;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->caps.mouse) names.emplace_back(d.get(), fromUtf8(d->caps.name));
     }
     Config c; std::vector<BtnMap> m; std::vector<int> profs;
@@ -654,13 +993,23 @@ void LinuxEngine::refreshSnapshot() {
         for (auto& n : names) profs.push_back(deviceProfileFor(g_cfg, n.second));
     }
     {
-        std::lock_guard<std::mutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
+        std::lock_guard<PiMutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
         for (size_t i = 0; i < names.size(); i++)
             for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
     }
     fxFactor_ = c.shakeZoom / 100.0;
-    std::lock_guard<std::mutex> lk(coreMx_);
-    core_.setSettings(std::move(c), std::move(m));
+    {   // Only what the zoom draws from: a profile or front-app switch lands here too.
+        std::wstring key = c.theme + L'|' + std::to_wstring(c.cursorScale) + L'|' + std::to_wstring(c.shakeZoom) + L'|' + std::to_wstring(c.shake);
+        bool changed;
+        { std::lock_guard<std::mutex> lk(fxScalesMx_); changed = key != fxKey_; if (changed) fxKey_.swap(key); }
+        if (changed) fxInvalidate();
+    }
+    // Shake to locate needs Hyprland's IPC. Elsewhere the effect thread doesn't exist, so
+    // Core shouldn't spend a reversal count on every move for it (the setting defaults to
+    // on, and the app hides it where it can't run).
+    if (!hyprland_) c.shake = 0;
+    { Pass p; CoreLock(*this, p)->swapSettings(c, m); }
+    // c and m hold the old settings now: freed here, after the lock.
 }
 
 // The window in front changed (or the Apps list did): exclusions and the app's profile.
@@ -685,31 +1034,15 @@ void LinuxEngine::applyFront(const std::string& cls, const std::string& title) {
         if (!wc.empty()) lastApp_ = wc;
     }
     {
-        std::lock_guard<std::mutex> lk(coreMx_);
-        core_.setExcl(flags);
-        if (moved) core_.stopGlide();           // momentum never carries into another window
+        Pass p; CoreLock core(*this, p);
+        core->setExcl(flags);
+        if (moved) core->stopGlide();           // momentum never carries into another window
     }
     if (swapped && ev_.profileChanged) ev_.profileChanged();
     if (moved && !wc.empty() && ev_.frontApp) ev_.frontApp(wc);
 }
 
 // ---- Hyprland -------------------------------------------------------------------------
-void LinuxEngine::queryRefresh() {
-    std::string r;
-    if (!hypr::request("j/monitors", &r)) return;
-    // Pair each monitor's refreshRate with its focused flag, in order.
-    std::vector<double> rates; std::vector<bool> focused;
-    for (size_t p = 0; (p = r.find("\"refreshRate\":", p)) != std::string::npos; p++) rates.push_back(std::atof(r.c_str() + p + 14));
-    for (size_t p = 0; (p = r.find("\"focused\":", p)) != std::string::npos; p++) {
-        size_t v = r.find_first_not_of(" ", p + 10);
-        focused.push_back(v != std::string::npos && r.compare(v, 4, "true") == 0);
-    }
-    double hz = 0;
-    for (size_t i = 0; i < rates.size(); i++) if (i < focused.size() && focused[i]) hz = rates[i];
-    if (hz <= 0 && !rates.empty()) hz = *std::max_element(rates.begin(), rates.end());
-    if (hz > 1) frameHz_ = (int)std::lround(std::min(240.0, std::max(60.0, hz)));
-}
-
 void LinuxEngine::hyprLoop() {
     int backoff = 1000;
     while (running_) {
@@ -718,7 +1051,7 @@ void LinuxEngine::hyprLoop() {
             auto c = hypr::jsonStrings(r, "class"), t = hypr::jsonStrings(r, "title");
             applyFront(c.empty() ? std::string() : c[0], t.empty() ? std::string() : t[0]);
         }
-        queryRefresh();
+        monsStale_ = true; signalFd(auxfd_);     // Hyprland may have restarted with other monitors
         int fd = hypr::connectEvents();
         if (fd >= 0) {
             hyprFd_ = fd;
@@ -737,9 +1070,13 @@ void LinuxEngine::hyprLoop() {
                     pending.erase(0, nl + 1);
                     std::string cls, title;
                     if (hypr::parseActiveWindow(line, &cls, &title)) applyFront(cls, title);
-                    else if (!line.compare(0, 12, "focusedmon>>") || !line.compare(0, 14, "monitoradded>>")
-                             || !line.compare(0, 16, "monitorremoved>>") || !line.compare(0, 16, "configreloaded>>"))
-                        queryRefresh();
+                    else if (!line.compare(0, 14, "monitoradded>>") || !line.compare(0, 16, "monitorremoved>>")
+                             || !line.compare(0, 16, "configreloaded>>")) {
+                        monsStale_ = true; signalFd(auxfd_);
+                        if (line[0] == 'c') fxInvalidate();  // the config may name another cursor theme
+                    } else if (!line.compare(0, 12, "focusedmon>>") && multiRate_) {
+                        ratePoke_ = true; signalFd(auxfd_);   // the pointer reached another monitor
+                    }
                 }
             }
             hyprFd_ = -1;
@@ -754,27 +1091,13 @@ void LinuxEngine::hyprLoop() {
 // cursor scale; `setcursor <theme> <size>` is the only way to change the size, and it
 // reloads the whole theme each call (5-29 ms of compositor time on Hyprland 0.56 with a
 // full theme). So the zoom runs through "smooly-shake" (shakecursor.h): only the arrow,
-// at every size on the way, which loads in a fraction of that. Then it can step every
-// frame along the same bezier curve Windows uses. The user's exact theme and size are put
+// at every size on the way, which loads in a fraction of that, sent at most 60 times a
+// second in steps of 2 px or more (ShakeSteps). The user's exact theme and size are put
 // back at the end. When the theme's arrow can't be read (a hyprcursor-only theme), it
-// falls back to stepping the real theme a few times, at most one call per kShakeStepMs.
+// falls back to stepping the real theme in coarse steps, at most one every 45 ms.
 // Parked on a condition variable the rest of the time.
-static const double kShakeStepMs = 45.0;
 static const char* const kShakeTheme = "smooly-shake";
-
-// Hyprland asks the theme for size x ceil(monitor scale): the scales in use, from 1 up.
-static std::vector<int> monitorScales() {
-    std::vector<int> out{ 1 };
-    std::string r;
-    if (!hypr::request("j/monitors", &r)) return out;
-    for (size_t at = 0; (at = r.find("\"scale\":", at)) != std::string::npos; ) {
-        at += 8;
-        const double v = std::atof(r.c_str() + at);
-        const int s = std::clamp((int)std::ceil(v - 1e-6), 1, 4);
-        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
-    }
-    return out;
-}
+using shakecursor::ShakeSteps;
 
 static void currentCursor(std::string* theme, int* size, bool* explicitTheme) {
     std::string t; int pct = 100;
@@ -793,98 +1116,124 @@ static void currentCursor(std::string* theme, int* size, bool* explicitTheme) {
     *explicitTheme = ci.explicitTheme;
 }
 
+// Any thread: a shake (or Find my pointer). Lock-free while the zoom runs: the effect
+// thread reads fxUntil_ every step, so only a parked thread needs waking.
+void LinuxEngine::shakeNow(double holdMs) {
+    if (!hyprland_) return;                     // no effect thread on this desktop
+    const double until = monoMs() + holdMs;
+    double cur = fxUntil_.load();
+    while (cur < until && !fxUntil_.compare_exchange_weak(cur, until)) {}
+    if (fxParked_.load()) { std::lock_guard<std::mutex> lk(fxMx_); fxCv_.notify_one(); }
+}
+
+// Settings, monitors or Hyprland's config changed: what the zoom draws must be worked
+// out again (theme, size, smooly-shake's sizes). Done ahead, while parked, so a shake
+// never waits on it.
+void LinuxEngine::fxInvalidate() {
+    fxGen_.fetch_add(1);
+    if (fxParked_.load()) { std::lock_guard<std::mutex> lk(fxMx_); fxCv_.notify_one(); }
+}
+
 void LinuxEngine::effectLoop() {
     EasedValue zoom; zoom.reset(1.0);
-    double lastSendMs = 0.0;
     int lastPx = 0;                 // size last sent; 0 = the user's own, untouched
-    std::string theme, anim; int base = 24;
-    bool smoothAnim = false;        // true when smooly-shake (1-shape hyprcursor + xcursor) is built
+    // What a shake draws, worked out once per settings / monitor generation.
+    struct Prep { std::string theme, anim; int base = 24; ShakeSteps::Mode mode = ShakeSteps::Builtin; std::vector<int> sizes; uint64_t gen = ~0ULL; };
+    Prep prep;
+    uint64_t parkedGen = ~0ULL;     // the generation the parked thread has dealt with
+    ShakeSteps steps;
     auto prepare = [&](double f) {
+        Prep p;
+        p.gen = fxGen_.load();
         bool explicitTheme = false;
-        currentCursor(&theme, &base, &explicitTheme);
-        if (!explicitTheme && theme == "default") {
+        currentCursor(&p.theme, &p.base, &explicitTheme);
+        p.anim = p.theme;
+        if (!explicitTheme && p.theme == "default") {
             // Nothing configured a cursor theme: keep Hyprland's native default instead of
             // pulling Adwaita from /usr/share/icons/default.
-            smoothAnim = false;
-            anim = theme;
-            return;
+            p.mode = ShakeSteps::Builtin;
+        } else if (const std::string hyprArrow = shakecursor::findHyprArrow(p.theme); !hyprArrow.empty()) {
+            const bool ok = shakecursor::buildHypr(shakecursor::userIconsDir(), kShakeTheme, hyprArrow);
+            p.mode = ok ? ShakeSteps::Smooth : ShakeSteps::FullTheme;     // the .hlc scales to any size
+            if (ok) p.anim = kShakeTheme;
+        } else if (const std::string arrow = shakecursor::findArrow(p.theme); !arrow.empty()) {
+            std::vector<int> scales;
+            { std::lock_guard<std::mutex> lk(fxScalesMx_); scales = fxScales_; }
+            const bool ok = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, shakecursor::sizesFor(p.base, f, scales));
+            p.mode = ok ? ShakeSteps::Smooth : ShakeSteps::FullTheme;
+            if (ok) { p.anim = kShakeTheme; p.sizes = shakecursor::sizesFor(p.base, f, { 1 }); }   // the logical sizes setcursor asks for
+        } else {
+            p.mode = ShakeSteps::FullTheme;
         }
-        const std::string hyprArrow = shakecursor::findHyprArrow(theme);
-        if (!hyprArrow.empty()) {
-            smoothAnim = shakecursor::buildHypr(shakecursor::userIconsDir(), kShakeTheme, hyprArrow);
-            anim = smoothAnim ? kShakeTheme : theme;
-            return;
-        }
-        const std::string arrow = shakecursor::findArrow(theme);
-        if (arrow.empty()) {
-            smoothAnim = false;
-            anim = theme;
-            return;
-        }
-        const auto want = shakecursor::sizesFor(base, f, monitorScales());
-        smoothAnim = shakecursor::build(shakecursor::userIconsDir(), kShakeTheme, arrow, want);
-        anim = smoothAnim ? kShakeTheme : theme;
+        prep = std::move(p);
     };
-    // Pre-build smooly-shake once in the background so the first shake has zero build stall.
-    {
-        bool shakeOn = false;
-        { std::lock_guard<std::mutex> lk(g_mutex); shakeOn = g_cfg.shake != 0; }
-        if (shakeOn) prepare(std::max(1.0, fxFactor_.load()));
-    }
-    std::unique_lock<std::mutex> lk(fxMx_);
-    auto send = [&](const std::string& t, int px) {
-        lk.unlock();
-        hypr::request("setcursor " + t + " " + std::to_string(px));
-        lk.lock();
-        lastSendMs = monoMs();
-    };
+    auto shakeOn = [] { std::lock_guard<std::mutex> lk(g_mutex); return g_cfg.shake != 0; };
+    auto send = [&](const std::string& t, int px) { hypr::request("setcursor " + t + " " + std::to_string(px)); };
+    using Clock = std::chrono::steady_clock;        // CLOCK_MONOTONIC, as monoMs()
+
     while (running_) {
-        if (fxUntil_ <= 0 && lastPx == 0) { fxCv_.wait(lk); continue; }
+        if (lastPx == 0 && fxUntil_.load() <= 0) {
+            // Nothing showing and nothing asked. Rebuild what a shake draws if it went stale
+            // (ahead of the shake that needs it), then park until a shake or a change.
+            // With shake off it waits for Find my pointer instead, which is rare enough to
+            // prepare on the spot.
+            if (parkedGen != fxGen_.load()) {
+                parkedGen = fxGen_.load();
+                if (shakeOn()) prepare(std::max(1.0, fxFactor_.load()));
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(fxMx_);
+            fxParked_ = true;
+            fxCv_.wait(lk, [&] { return !running_ || fxUntil_.load() > 0 || parkedGen != fxGen_.load(); });
+            fxParked_ = false;
+            continue;
+        }
         const double f = std::max(1.0, fxFactor_.load());
-        if (lastPx == 0) {                                   // a new shake: what's on screen, once
-            lk.unlock();
-            prepare(f);
-            lk.lock();
+        if (lastPx == 0) {                                   // a new shake
+            // The theme and size come from a few small files (GTK, KDE, ~/.icons/default) no
+            // event covers, so they are read again; the arrow lookup and the smooly-shake
+            // build only run again when those, the settings or the monitors changed.
+            std::string theme; int base = 0; bool explicitTheme = false;
+            currentCursor(&theme, &base, &explicitTheme);
+            if (prep.gen != fxGen_.load() || theme != prep.theme || base != prep.base) prepare(f);
             zoom.reset(1.0);
-            lastPx = base;
+            steps.reset(prep.mode, prep.base, prep.sizes);
+            lastPx = prep.base;
         }
         const double now = monoMs();
-        const bool big = fxUntil_ > now;
+        const double until = fxUntil_.load();
+        const bool big = until > now;
         if (big) zoom.retarget(f, now, kShakeGrowMs, kShakeGrowCurve, f - 1.0);
         else     zoom.retarget(1.0, now, kShakeShrinkMs, kShakeShrinkCurve, f - 1.0);
-        const double scale = zoom.at(now);
-        const int want = (int)std::lround(base * scale);
+        const int want = (int)std::lround(prep.base * zoom.at(now));
 
-        if (!big && (zoom.done(now) || want <= base)) {      // back to the user's own as soon as it reaches base size
-            fxUntil_ = 0;
-            if (lastPx != base || anim != theme) send(theme, base);
+        if (!big && (zoom.done(now) || want <= prep.base)) {  // back to the user's own as soon as it reaches base size
+            double seen = until;
+            if (!fxUntil_.compare_exchange_strong(seen, 0.0)) continue;   // a new shake landed meanwhile: keep going
+            if (steps.last >= 0) send(prep.theme, prep.base);   // only when something was sent
             lastPx = 0;
             continue;
         }
-        if (smoothAnim) {
-            if (want != lastPx) { send(anim, want); lastPx = want; }   // 1-shape hyprcursor scales smoothly every frame
-        } else {
-            // Fallback without smooly-shake: finer steps for built-in default, modest cadence for full themes.
-            const bool builtin = (theme == "default");
-            const int quantum = builtin ? 2 : std::max(2, base / 8);
-            const double stepMs = builtin ? 16.0 : 25.0;
-            int px = std::max(base, (int)std::lround((double)want / quantum) * quantum);
-            if (zoom.done(now)) px = want;
-            if (px != lastPx && now - lastSendMs >= stepMs) { send(anim, px); lastPx = px; }
+        const bool settled = zoom.done(now);
+        if (const int px = steps.step(want, now, settled)) { send(prep.anim, px); lastPx = px; }
+        // The next step one period after this one started (not after the IPC returned).
+        // Fully grown with the exact size showing, nothing changes until the hold ends.
+        const double next = big && settled && lastPx == want ? until : now + steps.periodMs(frameHz_.load());
+        const double left = next - monoMs();
+        if (left > 0.0) {
+            std::unique_lock<std::mutex> lk(fxMx_);
+            // Only stop() ends this wait early: a shake while the zoom runs is read from
+            // fxUntil_ on the next step, it doesn't need to (and must not) cut the wait short.
+            fxCv_.wait_until(lk, Clock::now() + std::chrono::microseconds((long long)(left * 1000.0)), [&] { return !running_.load(); });
         }
-        // Next step one refresh after this one started (not 16 ms after the IPC returned),
-        // so a 120 / 144 Hz screen gets a step every frame.
-        const double frame = 1000.0 / std::max(30, frameHz_.load());
-        const double left = now + frame - monoMs();
-        if (left > 0.5) fxCv_.wait_for(lk, std::chrono::microseconds((long long)(left * 1000)));
     }
-    if (lastPx != 0) { lk.unlock(); hypr::request("setcursor " + theme + " " + std::to_string(base)); }
+    if (lastPx != 0 && steps.last >= 0) send(prep.theme, prep.base);
 }
 
 // ---- queries --------------------------------------------------------------------------
 std::vector<DeviceInfo> LinuxEngine::mice() {
     std::vector<DeviceInfo> out;
-    std::lock_guard<std::mutex> lk(devMx_);
+    std::lock_guard<PiMutex> lk(devMx_);
     for (auto& d : devs_) {
         if (!d->caps.mouse) continue;
         DeviceInfo di; di.name = fromUtf8(d->caps.name); di.id = di.name; di.grabbed = d->grabbed;
@@ -909,7 +1258,7 @@ std::vector<std::wstring> LinuxEngine::runningApps() {
 std::wstring LinuxEngine::status() {
     std::wstring grabbed, left;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) {
             if (!d->caps.mouse) continue;
             std::wstring& s = d->grabbed ? grabbed : left;
@@ -934,7 +1283,7 @@ std::wstring LinuxEngine::status() {
     if (!frontCls_.empty()) st += L" In front: " + fromUtf8(frontCls_) + L".";
     else if (!hyprland_ && !x11focus_) st += L" The app in front isn't visible to smooly on this desktop, so app rules don't apply.";
     {
-        std::lock_guard<std::mutex> lk2(coreMx_);
+        std::lock_guard<PiMutex> lk2(coreMx_);
         if (!core_.cfg().enabled) st += L" Paused.";
     }
     return st;

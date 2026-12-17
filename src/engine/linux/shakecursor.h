@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "pacing.h"
 
 namespace smooly { namespace lnx { namespace shakecursor {
 
@@ -53,5 +54,31 @@ bool buildHypr(const std::string& iconsDir, const std::string& name, const std::
 
 // $XDG_DATA_HOME/icons (~/.local/share/icons), where smooly writes its themes.
 std::string userIconsDir();
+
+// Which `setcursor` the zoom sends, and when. Every call makes Hyprland reload the theme
+// it names, so a call per frame for a 1 px change is all cost and no visible gain:
+//   Smooth     smooly-shake (one shape): at most CursorRedraw::kRedrawHz a second, steps of
+//              at least CursorRedraw::kMinStepPx until the size settles; snapped to the
+//              sizes its XCursor files hold (`sizes`; empty for the .hlc, which scales).
+//   Builtin    Hyprland's built-in cursor: cheap to reload, the same cap.
+//   FullTheme  the user's own theme, reloaded whole (5-29 ms of compositor time a call):
+//              steps of base / 8, at most one every kFullThemeStepMs.
+struct ShakeSteps {
+    enum Mode { Smooth, Builtin, FullTheme };
+    static constexpr double kFullThemeStepMs = 45.0;
+    Mode mode = Smooth;
+    int base = 24;
+    std::vector<int> sizes;
+    smooly::CursorRedraw redraw;
+    int last = -1;
+    double lastMs = -1e9;
+
+    // The size to send for `want` at `now` (0: nothing this time). `settled`: the zoom has
+    // reached its target, so the exact size goes out as soon as the cap allows.
+    int step(int want, double now, bool settled);
+    // How long the zoom loop may sleep before the next step could go out.
+    double periodMs(double frameHz) const;
+    void reset(Mode m, int b, std::vector<int> s) { *this = ShakeSteps(); mode = m; base = b; sizes = std::move(s); }
+};
 
 }}} // namespace smooly::lnx::shakecursor
