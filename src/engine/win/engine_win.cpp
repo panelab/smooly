@@ -205,6 +205,7 @@ static bool     g_glideWheel = false;               // current glide came from t
 #define WM_HOOK_REHOOK (WM_APP + 20)                // to the hook thread: reinstall the hooks now
 #define WM_HOOK_RESET  (WM_APP + 21)                // to the hook thread: drop any half-finished press
 #define WM_HOOK_HIDBTN (WM_APP + 22)                // to the hook thread: Logitech button 8 / 9 (wParam) went down / up (lParam)
+#define WM_HOOK_KBSYNC (WM_APP + 23)                // to the hook thread: install or remove the keyboard hook to match the settings
 // Copy-on-select: hold the C key and drag-select with the left button -> auto Ctrl+C on release.
 static std::atomic<bool>      g_cHeld{false};       // physical C key currently held (set by the keyboard hook)
 static bool                   g_cCopyArmed = false; // a C+left-drag is in progress (hook thread only)
@@ -212,7 +213,8 @@ static bool                   g_cCopyDragged = false;
 static std::atomic<bool>      g_cModifierActive{false}; // C is acting as the copy modifier -> suppress 'c' until released
 static LONG                   g_cDownX = 0, g_cDownY = 0;
 static std::atomic<ULONGLONG> g_copyDeadline{0};    // GetTickCount64() at which to fire the deferred Ctrl+C (0 = none)
-static HHOOK    g_kbHook     = nullptr;             // persistent low-level keyboard hook (C-key tracking)
+static HHOOK    g_kbHook     = nullptr;             // low-level keyboard hook (C-key tracking), only while copy-on-select is on (hook thread)
+static std::atomic<bool> g_kbHooked{false};         // g_kbHook is installed (status)
 
 // shake-to-locate state (touched only by the pointer-effects thread, except g_bigUntil / g_findReq)
 static std::atomic<LONGLONG> g_bigUntil{0};    // keep cursor big until this tick
@@ -3428,8 +3430,10 @@ static void PointerFxLoop() {
 // watchdog timer also re-installs the hook every 2 minutes.
 static HANDLE g_hookReady = nullptr;   // signaled once the install attempt finished
 static std::atomic<bool> g_hooked{false};   // the mouse hook is installed (status)
-// Persistent keyboard hook: track the C key so a C+drag-select can auto-copy, and swallow
-// the 'c' character while it's acting as that modifier (left button physically held).
+// Keyboard hook: track the C key so a C+drag-select can auto-copy, and swallow the 'c'
+// character while it's acting as that modifier (left button physically held). Copy on
+// select is its only user, so it is installed only while that setting (and smooly) is on:
+// otherwise every key press on the machine would detour through this thread for nothing.
 LRESULT CALLBACK KbProc(int nc, WPARAM wp, LPARAM lp) {
     if (nc == HC_ACTION) {
         KBDLLHOOKSTRUCT* k = (KBDLLHOOKSTRUCT*)lp;
@@ -3470,11 +3474,21 @@ static void ResetPress() {
     { std::lock_guard<std::mutex> lock(g_mutex); g_pendAction.store(0); g_pendDeadline.store(0); g_pendText.clear(); }
     wakeAnim();
 }
+static bool kbHookWanted() { return g_cfg.enabled && g_cfg.gestures; }
+static void SyncKbHook(HINSTANCE hInst) {   // hook thread
+    const bool want = kbHookWanted();
+    if (want && !g_kbHook) g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0);
+    else if (!want && g_kbHook) {
+        UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr;
+        g_cHeld.store(false); g_cModifierActive.store(false);   // no key-up will arrive to clear them
+    }
+    g_kbHooked.store(g_kbHook != nullptr);
+}
 static void HookThread(HINSTANCE hInst) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     g_hookTid = GetCurrentThreadId();
     g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, hInst, 0);
-    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0);
+    SyncKbHook(hInst);
     g_hooked.store(g_hook != nullptr);
     SetEvent(g_hookReady);
     if (!g_hook) return;
@@ -3482,6 +3496,7 @@ static void HookThread(HINSTANCE hInst) {
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
         if (m.message == WM_HOOK_RESET) { ResetPress(); continue; }
+        if (m.message == WM_HOOK_KBSYNC) { SyncKbHook(hInst); continue; }
         if (m.message == WM_HOOK_HIDBTN) {          // a Logitech button: run it through MouseProc like any other
             MSLLHOOKSTRUCT ms = {};
             GetPhysicalCursorPos(&ms.pt); ms.time = GetTickCount();
@@ -3494,14 +3509,15 @@ static void HookThread(HINSTANCE hInst) {
             // Install the new hook BEFORE dropping the old one, so there is no gap in
             // which a notch slips through unsmoothed (or a remapped press goes native).
             if (HHOOK nh = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, hInst, 0)) { if (g_hook) UnhookWindowsHookEx(g_hook); g_hook = nh; }
-            if (HHOOK nk = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0)) { if (g_kbHook) UnhookWindowsHookEx(g_kbHook); g_kbHook = nk; }
+            if (g_kbHook)
+                if (HHOOK nk = SetWindowsHookExW(WH_KEYBOARD_LL, KbProc, hInst, 0)) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nk; }
             continue;
         }
         TranslateMessage(&m); DispatchMessageW(&m);
     }
     if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
     if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr; }
-    g_hooked.store(false);
+    g_hooked.store(false); g_kbHooked.store(false);
 }
 // ---- minimal SVG path renderer (HugeIcons: stroke, circular arcs only) ----
 static const char* svgNum(const char* s, double& out) {
@@ -3723,6 +3739,7 @@ static void SetMaster(bool on, bool save) {
     }
     if (g_cfg.curve || g_curveApplied) ApplyPointerAll();   // paused: Windows' own pointer feel comes back
     g_applied.enabled = on ? 1 : 0;
+    PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);    // copy on select only listens while smooly is on
 }
 
 // Re-apply the cursor theme when it isn't the plain Windows one at the regular size.
@@ -4151,6 +4168,7 @@ static void OnSettingsChanged() {
     g_settingsGen.fetch_add(1);
     if (was.curve && !cur.curve) g_curveReset.store(true);
     if (cur.enabled != was.enabled) SetMaster(cur.enabled != 0, false);
+    if (cur.gestures != was.gestures) PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);
     if (cur.curve != was.curve || cur.noAccel != was.noAccel) ApplyPointerAll();
     else if (cur.pointerSpeed != was.pointerSpeed && !g_curveApplied)
         ApplyPointerSpeed(cur.pointerSpeed > 0 ? cur.pointerSpeed : g_sysSpeed);
@@ -4183,6 +4201,7 @@ static void OnReload() {
     RestoreCursors();
     ReapplyTheme();
     ApplyPointerAll();
+    PostThreadMessageW(g_hookTid, WM_HOOK_KBSYNC, 0, 0);
     g_settingsGen.fetch_add(1);
     g_curveReset.store(true);
     g_exclGen.fetch_add(1);
@@ -4561,7 +4580,7 @@ public:
         if (!g_hooked.load()) t = L"The mouse hook isn't installed, so smooly can't see the mouse.";
         else if (!enabled) t = L"Paused: the master switch is off, so the mouse is left alone (Ctrl+Alt+Shift+S turns it back on).";
         else {
-            t = L"Running: the mouse and keyboard hooks are installed";
+            t = g_kbHooked.load() ? L"Running: the mouse and keyboard hooks are installed" : L"Running: the mouse hook is installed";
             if (beat) t += L" (last mouse event " + std::to_wstring((now - beat) / 1000) + L" s ago)";
             t += L".";
             int ff = g_fgFlags.load();
