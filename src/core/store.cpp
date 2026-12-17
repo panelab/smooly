@@ -2,6 +2,7 @@
 #include "ini.h"
 #include <cmath>
 #include <cwctype>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #ifdef _WIN32
@@ -265,19 +266,25 @@ void LoadProfile(const std::wstring& p, Config& c, std::vector<BtnMap>& maps, bo
     loadProfileIni(f, c, maps, main);
 }
 
-void LoadConfig() {
+// Everything LoadConfig reads from disk, before any of it goes live.
+struct LoadedConfig {
+    Ini ini; Config cfg; std::vector<BtnMap> maps; std::vector<Profile> profiles;
+    int nextId = 1; bool firstRun = false;
+};
+// The disk half of LoadConfig: touches no global, so it runs without g_mutex.
+static LoadedConfig readConfig() {
+    LoadedConfig lc;
     std::wstring p = cfgPath();
     // A crash or power cut mid-save can leave config.ini missing; SaveConfig keeps the
     // previous good copy next to it, so fall back to that before seeding defaults.
     if (!fileExists(p) && fileExists(p + L".bak")) copyFile(p + L".bak", p);
-    g_firstRun = !fileExists(p);
-    g_ini = Ini();
-    g_ini.load(p);
-    const Ini& f = g_ini;
+    lc.firstRun = !fileExists(p);
+    lc.ini.load(p);
+    const Ini& f = lc.ini;
     auto I = [&](const wchar_t* sec, const wchar_t* k, int def) { return f.getInt(sec, k, def); };
 
-    Config c;
-    loadProfileIni(f, c, g_maps, true);
+    Config& c = lc.cfg;
+    loadProfileIni(f, c, lc.maps, true);
     bool hasScrollOn = f.has(L"scroll", L"scrollOn");
     c.enabled    = hasScrollOn ? I(L"scroll", L"enabled", 1) : 1;
     c.gestures   = I(L"scroll", L"gestures",   0);
@@ -310,12 +317,9 @@ void LoadConfig() {
         int pr = I(L"exclude", K(L"p", i).c_str(), 0);
         if (!v.empty()) { c.exclude.push_back(v); c.exclMode.push_back(md); c.exclProf.push_back(pr); }
     }
-    g_cfg = c;
-
-    g_profiles.clear();
-    Profile main; main.id = 0; main.name = L"Main"; main.cfg = g_cfg; main.maps = g_maps;
-    g_profiles.push_back(main);
-    g_nextProfId = I(L"profiles", L"nextId", 1);
+    Profile main; main.id = 0; main.name = L"Main"; main.cfg = c; main.maps = lc.maps;
+    lc.profiles.push_back(main);
+    lc.nextId = I(L"profiles", L"nextId", 1);
     int np = I(L"profiles", L"count", 0);
     if (np > kMaxProfiles - 1) np = kMaxProfiles - 1;
     for (int i = 0; i < np; i++) {
@@ -324,14 +328,25 @@ void LoadConfig() {
         pr.name = f.getStr(L"profiles", K(L"name", i).c_str()).substr(0, 63);
         if (pr.id <= 0 || pr.name.empty()) continue;
         LoadProfile(profPath(pr.id), pr.cfg, pr.maps, false);
-        copyGlobals(pr.cfg, g_cfg);
-        if (pr.id >= g_nextProfId) g_nextProfId = pr.id + 1;
-        g_profiles.push_back(pr);
+        copyGlobals(pr.cfg, c);
+        if (pr.id >= lc.nextId) lc.nextId = pr.id + 1;
+        lc.profiles.push_back(pr);
     }
+    return lc;
+}
+// The in-memory half: makes what readConfig found live. Under g_mutex when an engine runs.
+static void applyConfig(LoadedConfig& lc) {
+    g_ini = std::move(lc.ini);
+    g_cfg = lc.cfg;
+    g_maps = std::move(lc.maps);
+    g_profiles = std::move(lc.profiles);
+    g_nextProfId = lc.nextId;
+    g_firstRun = lc.firstRun;
     g_activeProf = 0;
     g_rules = ProfileRules();
     g_exclGen.fetch_add(1);
 }
+void LoadConfig() { LoadedConfig lc = readConfig(); applyConfig(lc); }
 
 // ---- save ----------------------------------------------------------------------------
 static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& maps) {
@@ -397,15 +412,50 @@ void SaveProfile(const std::wstring& p, const Config& c, const std::vector<BtnMa
     f.save(p);
 }
 
+// ---- writing ------------------------------------------------------------------------
+// Every file write goes through the writer below. g_writeMx serialises writes: Ini::save
+// writes <path>.tmp and renames it over the file, so two at once would trample the temp
+// file. Snapshots are numbered under g_mutex (g_saveSeq) and g_written remembers, per
+// file, the newest snapshot that reached it: a snapshot that loses the race for the
+// writer lock to a newer one of the same file is dropped instead of putting old settings
+// back. g_floor is the snapshot a reload (import, reset) made current; anything built
+// before it is stale for every file.
+static std::mutex g_writeMx;
+static unsigned long long g_saveSeq = 0;                       // under g_mutex
+static std::map<std::wstring, unsigned long long> g_written;   // under g_writeMx
+static unsigned long long g_floor = 0;                         // under g_writeMx
+static unsigned long long nextSeq() { return ++g_saveSeq; }    // caller holds g_mutex
+static bool claimWrite(const std::wstring& path, unsigned long long seq) {   // caller holds g_writeMx
+    if (seq < g_floor) return false;
+    unsigned long long& last = g_written[path];
+    if (seq < last) return false;
+    last = seq;
+    return true;
+}
+static void writeLocked(const PendingSave& ps) {   // caller holds g_writeMx
+    const std::wstring cfg = cfgPath();
+    for (auto& f : ps.files) {
+        if (!claimWrite(f.first, ps.seq)) continue;
+        if (ps.backup && f.first == cfg && fileExists(cfg)) copyFile(cfg, cfg + L".bak");   // keep the last good copy
+        f.second.save(f.first);
+    }
+    for (auto& pf : ps.profiles) {
+        if (!claimWrite(pf.path, ps.seq)) continue;
+        Ini f; f.load(pf.path);                    // small file; keeps keys we don't model
+        saveProfileIni(f, pf.cfg, pf.maps);
+        f.save(pf.path);
+    }
+    for (auto& r : ps.remove) if (claimWrite(r, ps.seq)) removeFile(r);
+}
+
 PendingSave BuildSave() {
     PendingSave out;
+    out.seq = nextSeq();
     // The live settings belong to the active profile; the global part always goes to config.ini.
     if (g_activeProf > 0 && g_activeProf < (int)g_profiles.size()) {
         Profile& pr = g_profiles[g_activeProf];
         pr.cfg = g_cfg; pr.maps = g_maps;
-        Ini pf; pf.load(profPath(pr.id));            // small file; keeps keys we don't model
-        saveProfileIni(pf, g_cfg, g_maps);
-        out.files.push_back({ profPath(pr.id), pf });
+        out.profiles.push_back({ profPath(pr.id), g_cfg, g_maps });   // merged with the file by WriteSave, off the lock
     } else {
         if (!g_profiles.empty()) { g_profiles[0].cfg = g_cfg; g_profiles[0].maps = g_maps; }
         saveProfileIni(g_ini, g_cfg, g_maps);
@@ -463,11 +513,21 @@ PendingSave BuildSave() {
 }
 
 void WriteSave(const PendingSave& ps) {
-    static std::mutex writeMx;                       // two writers never interleave on disk
-    std::lock_guard<std::mutex> lk(writeMx);
-    std::wstring p = cfgPath();
-    if (fileExists(p)) copyFile(p, p + L".bak");     // keep the last good copy
-    for (auto& f : ps.files) f.second.save(f.first);
+    std::lock_guard<std::mutex> lk(g_writeMx);
+    writeLocked(ps);
+}
+
+// Replace the files on disk and load them back, with the disk I/O outside g_mutex. `io`
+// runs under the writer lock, so no save lands between it and the read; the result goes
+// live under g_mutex, and every snapshot built before that is dropped if it still arrives.
+template <class F> static bool replaceAndReload(F io) {
+    std::lock_guard<std::mutex> w(g_writeMx);
+    if (!io()) return false;
+    LoadedConfig lc = readConfig();
+    std::lock_guard<std::mutex> lk(g_mutex);
+    applyConfig(lc);
+    g_floor = nextSeq();
+    return true;
 }
 
 void SaveConfig() { WriteSave(BuildSave()); }
@@ -485,39 +545,64 @@ bool SwapProfile(int k) {
     return true;
 }
 int CreateProfile(const std::wstring& name) {
-    if ((int)g_profiles.size() >= kMaxProfiles || name.empty()) return -1;
-    Profile np; np.id = g_nextProfId++; np.name = name.substr(0, 63);
-    np.cfg = g_cfg; np.maps = g_maps;
-    g_profiles.push_back(np);
-    SaveProfile(profPath(np.id), np.cfg, np.maps);
-    SaveConfig();
-    return (int)g_profiles.size() - 1;
+    PendingSave ps; int k;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if ((int)g_profiles.size() >= kMaxProfiles || name.empty()) return -1;
+        Profile np; np.id = g_nextProfId++; np.name = name.substr(0, 63);
+        np.cfg = g_cfg; np.maps = g_maps;
+        g_profiles.push_back(np);
+        ps = BuildSave();
+        ps.profiles.push_back({ profPath(np.id), np.cfg, np.maps });
+        k = (int)g_profiles.size() - 1;
+    }
+    WriteSave(ps);
+    return k;
 }
 void RenameProfile(int k, const std::wstring& name) {
-    if (k <= 0 || k >= (int)g_profiles.size() || name.empty()) return;
-    g_profiles[k].name = name.substr(0, 63);
-    SaveConfig();
+    PendingSave ps;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (k <= 0 || k >= (int)g_profiles.size() || name.empty()) return;
+        g_profiles[k].name = name.substr(0, 63);
+        ps = BuildSave();
+    }
+    WriteSave(ps);
 }
 bool DeleteProfile(int k) {
-    if (k <= 0 || k >= (int)g_profiles.size()) return false;
-    if (g_activeProf == k) SwapProfile(0);
-    int id = g_profiles[k].id;
-    for (auto& p : g_cfg.exclProf) if (p == id) p = 0;
-    g_profiles.erase(g_profiles.begin() + k);
-    if (g_activeProf > k) g_activeProf--;
-    if (g_rules.edit == k) g_rules.edit = 0; else if (g_rules.edit > k) g_rules.edit--;
-    if (g_rules.pin == k) g_rules.pin = -1; else if (g_rules.pin > k) g_rules.pin--;
-    g_rules.fg = g_rules.dev = -1;
-    removeFile(profPath(id));
-    SaveConfig();
+    PendingSave ps;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (k <= 0 || k >= (int)g_profiles.size()) return false;
+        if (g_activeProf == k) SwapProfile(0);
+        int id = g_profiles[k].id;
+        for (auto& p : g_cfg.exclProf) if (p == id) p = 0;
+        g_profiles.erase(g_profiles.begin() + k);
+        if (g_activeProf > k) g_activeProf--;
+        if (g_rules.edit == k) g_rules.edit = 0; else if (g_rules.edit > k) g_rules.edit--;
+        if (g_rules.pin == k) g_rules.pin = -1; else if (g_rules.pin > k) g_rules.pin--;
+        g_rules.fg = g_rules.dev = -1;
+        ps = BuildSave();
+        ps.remove.push_back(profPath(id));
+    }
+    WriteSave(ps);
     return true;
 }
 
 // ---- flags ---------------------------------------------------------------------------
 bool FlagGet(const wchar_t* sec, const std::wstring& key) { return g_ini.getInt(sec, key.c_str(), 0) != 0; }
-void FlagSet(const wchar_t* sec, const std::wstring& key) {
-    g_ini.setInt(sec, key.c_str(), 1);
-    g_ini.save(cfgPath());
+bool FlagSetOnce(const wchar_t* sec, const std::wstring& key) {
+    PendingSave ps;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (FlagGet(sec, key)) return false;
+        g_ini.setInt(sec, key.c_str(), 1);
+        ps.seq = nextSeq();
+        ps.backup = false;
+        ps.files.push_back({ cfgPath(), g_ini });
+    }
+    WriteSave(ps);
+    return true;
 }
 
 // ---- backup / restore ----------------------------------------------------------------
@@ -526,39 +611,53 @@ static std::wstring stripExt(const std::wstring& f) {
     return (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) ? f.substr(0, dot) : f;
 }
 bool ExportSettings(const std::wstring& file) {
-    SaveConfig();
+    PendingSave ps; std::vector<int> ids;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        ps = BuildSave();
+        for (size_t i = 1; i < g_profiles.size(); i++) ids.push_back(g_profiles[i].id);
+    }
+    std::lock_guard<std::mutex> w(g_writeMx);   // what is live reaches the disk, then nothing writes while it is copied
+    writeLocked(ps);
     if (!copyFile(cfgPath(), file)) return false;
     std::wstring base = stripExt(file);
-    for (size_t i = 1; i < g_profiles.size(); i++)
-        copyFile(profPath(g_profiles[i].id), base + L"-profile-" + std::to_wstring(g_profiles[i].id) + L".ini");
+    for (int id : ids) copyFile(profPath(id), base + L"-profile-" + std::to_wstring(id) + L".ini");
     return true;
 }
 bool ResetSettings(std::wstring* err) {
-    const std::wstring p = cfgPath();
-    if (fileExists(p)) copyFile(p, p + L".bak");       // one undo step
-    for (auto& pr : g_profiles) if (pr.id > 0) removeFile(profPath(pr.id));
-    // An almost empty file, not none: a missing config.ini would be restored from .bak,
-    // and would count as a first run. Everything missing from it loads as its default.
-    Ini fresh;
-    fresh.setInt(L"scroll", L"startup", g_cfg.startup);
-    if (!fresh.save(p)) { if (err) *err = L"Couldn't write the settings file."; return false; }
-    LoadConfig();
-    return true;
+    int startup; std::vector<int> ids;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        startup = g_cfg.startup;
+        for (auto& pr : g_profiles) if (pr.id > 0) ids.push_back(pr.id);
+    }
+    return replaceAndReload([&] {
+        const std::wstring p = cfgPath();
+        if (fileExists(p)) copyFile(p, p + L".bak");       // one undo step
+        for (int id : ids) removeFile(profPath(id));
+        // An almost empty file, not none: a missing config.ini would be restored from .bak,
+        // and would count as a first run. Everything missing from it loads as its default.
+        Ini fresh;
+        fresh.setInt(L"scroll", L"startup", startup);
+        if (!fresh.save(p)) { if (err) *err = L"Couldn't write the settings file."; return false; }
+        return true;
+    });
 }
 
 bool ImportSettings(const std::wstring& file, std::wstring* err) {
     Ini in;
     if (!in.load(file)) { if (err) *err = L"Couldn't read the backup file."; return false; }
     if (!in.hasSection(L"scroll") && !in.hasSection(L"buttons")) { if (err) *err = L"That file isn't a smooly settings backup."; return false; }
-    std::wstring dst = cfgPath();
-    copyFile(dst, dst + L".bak");                     // one undo step
-    if (!copyFile(file, dst)) { if (err) *err = L"Couldn't copy the backup file."; return false; }
-    std::wstring base = stripExt(file);
-    int np = in.getInt(L"profiles", L"count", 0);
-    for (int i = 0; i < np; i++) {
-        int id = in.getInt(L"profiles", K(L"id", i).c_str(), 0);
-        if (id > 0) copyFile(base + L"-profile-" + std::to_wstring(id) + L".ini", profPath(id));
-    }
-    LoadConfig();
-    return true;
+    return replaceAndReload([&] {
+        std::wstring dst = cfgPath();
+        copyFile(dst, dst + L".bak");                     // one undo step
+        if (!copyFile(file, dst)) { if (err) *err = L"Couldn't copy the backup file."; return false; }
+        std::wstring base = stripExt(file);
+        int np = in.getInt(L"profiles", L"count", 0);
+        for (int i = 0; i < np; i++) {
+            int id = in.getInt(L"profiles", K(L"id", i).c_str(), 0);
+            if (id > 0) copyFile(base + L"-profile-" + std::to_wstring(id) + L".ini", profPath(id));
+        }
+        return true;
+    });
 }

@@ -163,6 +163,71 @@ int main() {
         CHECK(fileExists(cfgPath() + L".bak") && !g_firstRun);
     }
 
+    // ---- one-shot flags: set once, saved, survive a reload and a later settings save
+    {
+        LoadConfig();
+        CHECK(FlagSetOnce(L"warned", L"Logi Options+"));
+        CHECK(!FlagSetOnce(L"warned", L"Logi Options+"));
+        LoadConfig();
+        CHECK(FlagGet(L"warned", L"Logi Options+"));
+        g_cfg.smoothness = 2;
+        SaveConfig();
+        LoadConfig();
+        CHECK(FlagGet(L"warned", L"Logi Options+") && g_cfg.smoothness == 2);
+    }
+
+    // ---- saves built under the lock and written later: the newest snapshot of a file
+    // wins even when an older one reaches the writer after it
+    {
+        LoadConfig();
+        g_cfg.smoothness = 1;
+        PendingSave older = BuildSave();
+        g_cfg.smoothness = 4;
+        PendingSave newer = BuildSave();
+        WriteSave(newer);
+        WriteSave(older);                                   // lost the race: must not put 1 back
+        LoadConfig();
+        CHECK(g_cfg.smoothness == 4);
+    }
+
+    // ---- the active profile's file is merged off the lock: keys smooly doesn't model survive
+    {
+        LoadConfig();
+        int k = CreateProfile(L"Work");
+        CHECK(k == 1);
+        std::wstring pp = profPath(g_profiles[1].id);
+        Ini pf; CHECK(pf.load(pp));
+        pf.setStr(L"extra", L"note", L"keep me");
+        CHECK(pf.save(pp));
+        CHECK(SwapProfile(1));
+        g_cfg.smoothness = 3;
+        PendingSave ps = BuildSave();
+        CHECK(ps.profiles.size() == 1 && ps.profiles[0].path == pp);   // no disk read while building
+        WriteSave(ps);
+        Ini back; CHECK(back.load(pp));
+        CHECK(back.getStr(L"extra", L"note") == L"keep me" && back.getInt(L"scroll", L"smoothness", 0) == 3);
+        CHECK(SwapProfile(0));
+        CHECK(DeleteProfile(1));
+        CHECK(!fileExists(pp));
+    }
+
+    // ---- an import makes every snapshot built before it stale
+    {
+        LoadConfig();
+        g_cfg.smoothness = 5;
+        SaveConfig();
+        std::wstring bk = cfgDir() + L"/backup.ini";
+        CHECK(ExportSettings(bk));
+        g_cfg.smoothness = 1;
+        PendingSave stale = BuildSave();                   // built before the import
+        std::wstring e3;
+        CHECK(ImportSettings(bk, &e3));
+        CHECK(g_cfg.smoothness == 5);
+        WriteSave(stale);                                  // arrives late: dropped
+        LoadConfig();
+        CHECK(g_cfg.smoothness == 5);
+    }
+
     // ---- wildcard rules
     CHECK(wildMatch(L"*figma*", L"Untitled - Figma Desktop"));
     CHECK(wildMatch(L"steam_app_*", L"steam_app_570"));

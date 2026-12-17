@@ -536,18 +536,20 @@ void Backend::setWindowInFront(bool front) {
 bool Backend::createProfile(const QString& name) {
     if (saveTimer_.isActive()) { saveTimer_.stop(); saveNow(); }
     int k;
-    { std::lock_guard<std::mutex> lk(g_mutex); k = CreateProfile(WS(name.trimmed().left(60))); }
+    k = CreateProfile(WS(name.trimmed().left(60)));   // locks for the change in memory, saves after
     if (k < 0) return false;
     emit profilesChanged();
     setEditProfile(k);
     return true;
 }
 void Backend::renameProfile(const QString& name) {
-    { std::lock_guard<std::mutex> lk(g_mutex); RenameProfile(g_rules.edit, WS(name.trimmed().left(60))); }
+    int k; { std::lock_guard<std::mutex> lk(g_mutex); k = g_rules.edit; }   // only this thread changes it
+    RenameProfile(k, WS(name.trimmed().left(60)));
     emit profilesChanged();
 }
 void Backend::deleteProfile() {
-    { std::lock_guard<std::mutex> lk(g_mutex); DeleteProfile(g_rules.edit); }
+    int k; { std::lock_guard<std::mutex> lk(g_mutex); k = g_rules.edit; }
+    DeleteProfile(k);
     engine_->applyProfileRules();
     onEngineSettingsChanged();
     emit editProfileChanged();
@@ -574,12 +576,12 @@ QUrl Backend::pickSettingsFile(bool saving) {
 QString Backend::exportSettings(const QUrl& file) {
     if (saveTimer_.isActive()) saveTimer_.stop();
     bool ok;
-    { std::lock_guard<std::mutex> lk(g_mutex); ok = ExportSettings(WS(file.toLocalFile())); }
+    ok = ExportSettings(WS(file.toLocalFile()));   // snapshots under g_mutex, copies without it
     return ok ? QString() : QStringLiteral("Couldn't write the backup file.");
 }
 QString Backend::importSettings(const QUrl& file) {
     std::wstring err; bool ok;
-    { std::lock_guard<std::mutex> lk(g_mutex); ok = ImportSettings(WS(file.toLocalFile()), &err); }
+    ok = ImportSettings(WS(file.toLocalFile()), &err);   // file I/O off g_mutex, swaps in memory under it
     if (!ok) return W(err);
     engine_->reloadAll();
     onEngineSettingsChanged();
@@ -588,7 +590,7 @@ QString Backend::importSettings(const QUrl& file) {
 }
 QString Backend::resetAllSettings() {
     std::wstring err; bool ok;
-    { std::lock_guard<std::mutex> lk(g_mutex); ok = ResetSettings(&err); }
+    ok = ResetSettings(&err);
     if (!ok) return W(err);
     engine_->reloadAll();
     onEngineSettingsChanged();

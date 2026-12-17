@@ -3802,15 +3802,11 @@ static void OnOverlay(HWND hwnd, int mode) {
 }
 
 // ---------------------------------------------------------------- notifications
-// "Have we told the user about this already?" flags live in config.ini (store.h). FlagSet
-// writes the file; it runs under g_mutex because the app's saves build from the same
-// in-memory ini. These fire at most once per app / program, ever.
-static bool flagOnce(const wchar_t* sec, const std::wstring& key) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (FlagGet(sec, key)) return false;
-    FlagSet(sec, key);
-    return true;
-}
+// "Have we told the user about this already?" flags live in config.ini (store.h). These
+// fire at most once per app / program, ever. FlagSetOnce sets the flag under g_mutex (the
+// app's saves build from the same in-memory ini) and writes the file after letting go, so
+// the hook never waits on the disk. Must not be called with g_mutex held.
+static bool flagOnce(const wchar_t* sec, const std::wstring& key) { return FlagSetOnce(sec, key); }
 static void notifyNow(const std::wstring& text) { if (g_ev.notify) g_ev.notify(text); }
 static void suggestNow(const std::wstring& text, const std::wstring& pattern, int mode) {
     if (g_ev.suggest) g_ev.suggest(text, pattern, mode);
