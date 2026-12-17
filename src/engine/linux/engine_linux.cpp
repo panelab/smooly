@@ -30,6 +30,7 @@
 #include "shakecursor.h"
 #include "rt.h"
 #include "pimutex.h"
+#include "pacing.h"
 
 #include <algorithm>
 #include <cctype>
@@ -54,8 +55,10 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 namespace smooly {
@@ -64,6 +67,16 @@ namespace lnx {
 static double monoMs() {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static int64_t monoNs() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+// Arm `tfd` to fire at an absolute CLOCK_MONOTONIC time (0 disarms).
+static void armAt(int tfd, int64_t ns) {
+    itimerspec it{};
+    if (ns > 0) { int64_t sec; long nsec; splitNs(ns, &sec, &nsec); it.it_value.tv_sec = (time_t)sec; it.it_value.tv_nsec = nsec; }
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &it, nullptr);
 }
 static void signalFd(int fd) { if (fd >= 0) { uint64_t one = 1; ssize_t r = ::write(fd, &one, sizeof one); (void)r; } }
 static void drainFd(int fd) { uint64_t v; ssize_t r = ::read(fd, &v, sizeof v); (void)r; }
@@ -795,45 +808,68 @@ bool LinuxEngine::readDevice(Dev* d) {
 }
 
 // ---- frame thread ---------------------------------------------------------------------
+// Frames run on a timerfd armed at absolute deadlines (FrameClock, pacing.h). While a glide
+// runs only the timer starts a frame: a stray framefd write or a signal (EINTR) waits
+// again without moving the schedule. Before, either ran a frame with dt about 0 and pushed
+// the deadline a period past the one it was waiting for, so the next frame moved two
+// periods' worth at once. Parked, framefd (new work) or the timer (a hold, a click
+// deadline) starts the next frame, which integrates a whole period: a glide emits on the wake.
 void LinuxEngine::frameLoop() {
     raiseSelf(frameTid_, frameWantsRt_, 10, "scroll frame");      // frames on time with every core busy
-    bool wasParked = true;
-    double prev = monoMs(), nextDue = 0;
+    // A normal thread's timers may fire up to 50 us late so the kernel can batch wakeups.
+    // Real-time threads get no slack anyway; this keeps frames tight when rtkit said no.
+    prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+    const int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    FrameClock clk;
+    double hz = 0.0;
+    auto waitFor = [&](bool frames) {
+        for (;;) {
+            pollfd pf[2] = { { framefd_, POLLIN, 0 }, { tfd, POLLIN, 0 } };
+            const int r = ppoll(pf, tfd >= 0 ? 2 : 1, nullptr, nullptr);
+            if (!running_) return;
+            if (r < 0) continue;                                    // EINTR: wait again, the schedule stays
+            if (pf[1].revents) { uint64_t n; ssize_t k = ::read(tfd, &n, sizeof n); (void)k; }
+            if (pf[0].revents) {
+                if (!frames) return;                                // parked: new work, run a frame now
+                drainFd(framefd_);                                  // running: the coming frame picks it up
+            }
+            if (!frames ? pf[1].revents != 0 : clk.due(monoNs())) return;
+        }
+    };
     while (running_) {
-        const double frameMs = 1000.0 / frameHz_.load();
-        double now = monoMs();
-        // Waking from a park, the first frame moves a full frame's worth at once: the
-        // glide starts the moment the notch arrives instead of one frame later.
-        double dt = wasParked ? frameMs : std::min(now - prev, 100.0);
-        prev = now;
+        if (const double want = (double)frameHz_.load(); want != hz) { hz = want; clk.setHz(hz); }
+        // Drained before the tick: a wake that lands during it stays pending for the wait.
+        drainFd(framefd_);
+        const int64_t now = monoNs();
+        const double dt = clk.begin(now);
         // Modifiers only while a glide or a zoom needs them, and sampled before taking
         // coreMx_: one EVIOCGKEY per keyboard is never done under the lock.
         const int mods = frameWantsMods_.load(std::memory_order_relaxed) ? sampleMods() : kModsUnknown;
         double wait;
         {
             CoreLock core(*this, framePass_);
-            wait = core->tick(now, dt, mods);
+            wait = core->tick((double)now / 1e6, dt, mods);
             core->parked = wait != 0.0;
             frameWantsMods_.store(core->tickNeedsMods(), std::memory_order_relaxed);
         }
-        pollfd pf{ framefd_, POLLIN, 0 };
+        if (tfd < 0) {                                              // no timerfd (never on a real kernel): sleep it out
+            const double ms = wait == 0.0 ? 1000.0 / hz : std::isinf(wait) ? 1000.0 : wait;
+            timespec ts{ (time_t)(ms / 1000), (long)(std::fmod(ms, 1000.0) * 1e6) };
+            pollfd pf{ framefd_, POLLIN, 0 };
+            if (ppoll(&pf, 1, &ts, nullptr) > 0) drainFd(framefd_);
+            if (wait != 0.0) clk.park(); else clk.next(now);
+            continue;
+        }
         if (wait == 0.0) {
-            // Pace to an absolute deadline so frames go out evenly spaced.
-            nextDue = (wasParked || nextDue == 0) ? now + frameMs : nextDue + frameMs;
-            if (nextDue < now) nextDue = now + frameMs;
-            wasParked = false;
-            double left = nextDue - monoMs();
-            if (left > 0) {
-                timespec ts{ (time_t)(left / 1000), (long)(std::fmod(left, 1000.0) * 1e6) };
-                if (ppoll(&pf, 1, &ts, nullptr) > 0) drainFd(framefd_);
-            }
+            armAt(tfd, clk.next(now));
+            waitFor(true);
         } else {
-            wasParked = true; nextDue = 0;
-            timespec ts{ 0, 0 };
-            if (!std::isinf(wait)) ts = { (time_t)(wait / 1000), (long)(std::fmod(wait, 1000.0) * 1e6) };
-            if (ppoll(&pf, 1, std::isinf(wait) ? nullptr : &ts, nullptr) > 0) drainFd(framefd_);
+            clk.park();
+            armAt(tfd, std::isinf(wait) ? 0 : now + (int64_t)std::ceil(wait * 1e6));
+            waitFor(false);
         }
     }
+    if (tfd >= 0) ::close(tfd);
 }
 
 // ---- action thread --------------------------------------------------------------------

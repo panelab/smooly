@@ -93,6 +93,84 @@ int main() {
         CHECK(newG.frames <= oldG.frames, "%.0f Hz: primed glide takes %d frames vs %d", hz, newG.frames, oldG.frames);
     }
 
+    // The Linux frame clock: the first frame after a park integrates a whole period.
+    {
+        smooly::FrameClock c; c.setHz(120.0);
+        const int64_t wake = 5000000000LL;
+        CHECK(std::fabs(c.begin(wake) - 1000.0 / 120.0) < 1e-3, "first frame after a park: %.4f ms", c.begin(wake));
+        c = smooly::FrameClock(); c.setHz(120.0);
+        c.begin(wake);
+        const int64_t d1 = c.next(wake);
+        CHECK(d1 - wake == 8333334, "first deadline one period out, rounded up: %lld", (long long)(d1 - wake));
+        CHECK(!c.due(d1 - 1) && c.due(d1), "due exactly at the deadline");
+        CHECK(std::fabs(c.begin(d1) - 1000.0 / 120.0) < 1e-3, "a running frame integrates the time since the last");
+        c.park();
+        CHECK(c.due(0) && !c.pace.anchored(), "parked: any wake runs a frame");
+    }
+
+    // Spurious wakes and EINTR while frames run. The old loop ticked on any wake (a stray
+    // eventfd write, a signal) and then advanced its deadline a period past the one it was
+    // waiting for. A stray wake just after a frame ran a frame with dt about 0, and the frame
+    // that was due never ran: the next step moved two periods' worth at once. The clock
+    // ignores wakes before the deadline, so every frame lands on the exact schedule.
+    for (double hz : { 59.94, 74.973, 120.0, 143.98, 240.0 }) {
+        const double period = 1e9 / hz;
+        // The old loop, transcribed, with a stray wake 0.2 ms after every 5th frame.
+        double nextDue = 0, t = 1e9, prevT = 1e9; int oldDropped = 0, oldTiny = 0;
+        for (int i = 0; t < 2e9; i++) {
+            nextDue = nextDue == 0 ? t + period : nextDue + period;
+            if (nextDue < t) nextDue = t + period;
+            const double wake = (i % 5 == 4) ? t + 2e5 : nextDue;
+            const double dt = wake - prevT;
+            if (dt < period * 0.5) oldTiny++;
+            if (dt > period * 1.5) oldDropped++;
+            prevT = t = wake;
+        }
+        // The clock with the same stray wakes: each one is checked and waits again.
+        smooly::FrameClock c; c.setHz(hz);
+        int64_t now = 1000000000LL;
+        c.begin(now); int64_t due = c.next(now);
+        int frames = 1, late = 0, ignored = 0; int64_t maxOff = 0; double worstDt = 0;
+        int64_t last = now;
+        while (now < 2000000000LL) {
+            if (frames % 5 == 4 && !c.due(last + 200000)) ignored++;   // the stray wake: not due, wait again
+            now = due;                                                  // the timer fires on the deadline
+            CHECK(c.due(now), "%.3f Hz: due on its deadline", hz);
+            const double dt = c.begin(now);
+            worstDt = std::max(worstDt, std::fabs(dt - period / 1e6));
+            if ((double)(now - last) > period * 1.5) late++;
+            const int64_t exact = 1000000000LL + (int64_t)std::ceil(period * frames);
+            maxOff = std::max(maxOff, (int64_t)std::llabs(now - exact));
+            last = now;
+            due = c.next(now);
+            frames++;
+        }
+        CHECK(late == 0, "%.3f Hz: %d late frames", hz, late);
+        CHECK(ignored > 0, "%.3f Hz: stray wakes were ignored", hz);
+        CHECK(worstDt < 1e-3, "%.3f Hz: every step is one period (worst off by %.6f ms)", hz, worstDt);
+        CHECK(maxOff <= 1, "%.3f Hz: frames on the exact schedule (worst %lld ns)", hz, (long long)maxOff);
+        CHECK(std::abs(frames - (int)std::lround(hz)) <= 1, "%.3f Hz: %d frames in a second", hz, frames);
+        CHECK(oldTiny > 0 && oldDropped == oldTiny, "%.3f Hz: the old loop lost a frame per stray wake (%d of %d)", hz, oldDropped, oldTiny);
+    }
+
+    // A rate change mid-glide re-paces from the next frame, without a burst or a gap.
+    {
+        smooly::FrameClock c; c.setHz(60.0);
+        int64_t now = 0; c.begin(now); now = c.next(now);
+        c.begin(now); c.setHz(144.0);
+        const int64_t d = c.next(now);
+        CHECK(std::llabs(d - now - (int64_t)std::ceil(1e9 / 144.0)) <= 1, "next frame one 144 Hz period out: %lld", (long long)(d - now));
+    }
+
+    // splitNs for timerfd_settime.
+    {
+        int64_t sec; long nsec;
+        smooly::splitNs(5123456789LL, &sec, &nsec);
+        CHECK(sec == 5 && nsec == 123456789, "split %lld.%09ld", (long long)sec, nsec);
+        smooly::splitNs(-5, &sec, &nsec);
+        CHECK(sec == 0 && nsec == 0, "a negative time is now");
+    }
+
     // Shake cursor redraws: at most 60 a second, and no 1 px steps until the size settles.
     {
         smooly::CursorRedraw r;

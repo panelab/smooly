@@ -2,6 +2,7 @@
 // tests/pacing_test.cpp can drive it anywhere. The engine owns the clock (QPC ticks on
 // Windows) and the waiting; this decides when the next frame is due.
 #pragma once
+#include <cmath>
 #include <cstdint>
 
 namespace smooly {
@@ -50,6 +51,45 @@ struct FramePacer {
     // starts on the wake, not one frame late.
     int64_t primedPrev(int64_t now) const { return now - (int64_t)(period + 0.5); }
 };
+
+// The Linux frame thread's schedule, on CLOCK_MONOTONIC nanoseconds: a FramePacer plus
+// the park and wake rules, so tests/pacing_test.cpp can replay them. The thread sleeps on
+// a timerfd armed (TFD_TIMER_ABSTIME) at deadline(); anything else that wakes it while
+// frames run (the wake eventfd, a signal) waits again without moving the schedule.
+struct FrameClock {
+    FramePacer pace;
+    int64_t prev = 0;           // when the last frame ran
+    bool parked = true;         // no frame scheduled: the next one starts a glide
+
+    void setHz(double hz) { pace.setRate(1e9, hz); }
+    // A frame runs at `now`: the step to integrate, in ms. Waking from a park it is one
+    // whole period, so a glide emits on the wake instead of a frame later. A stall counts
+    // as at most 100 ms, never a jump.
+    double begin(int64_t now) {
+        const int64_t from = parked ? pace.primedPrev(now) : prev;
+        prev = now;
+        const double dt = (double)(now - from) / 1e6;
+        return dt < 100.0 ? dt : 100.0;
+    }
+    // The tick wants the next frame: the absolute deadline to sleep until.
+    int64_t next(int64_t now) {
+        if (parked) { pace.reset(); parked = false; }
+        pace.advance(now);
+        return deadline();
+    }
+    // Rounded up: a timer armed at it never fires before the deadline.
+    int64_t deadline() const { return (int64_t)std::ceil(pace.due); }
+    // A wake at `now` runs the frame only once its deadline has passed.
+    bool due(int64_t now) const { return parked || now >= deadline(); }
+    void park() { parked = true; pace.reset(); }
+};
+
+// A CLOCK_MONOTONIC nanosecond count as a timespec's two fields (timerfd_settime).
+inline void splitNs(int64_t ns, int64_t* sec, long* nsec) {
+    if (ns < 0) ns = 0;
+    *sec = ns / 1000000000;
+    *nsec = (long)(ns % 1000000000);
+}
 
 // Throttle for redrawing a system cursor while it animates (the shake zoom). Each redraw
 // builds a cursor image and calls SetSystemCursor, a few ms of work that also makes
