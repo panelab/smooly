@@ -570,7 +570,6 @@ private:
         malloc_zone_pressure_relief(nullptr, 0);
 #elif defined(Q_OS_WIN)
         HeapCompact(GetProcessHeap(), 0);
-        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   // Task Manager's "Memory"
 #endif
     }
 
