@@ -12,9 +12,10 @@
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
 //   effect  shake to locate: grows the pointer along a bezier curve (Hyprland only), parked until a shake.
 //   aux     normal priority helper for what the real-time threads must never wait on: the
-//           rtkit request that makes them real-time (busctl), and hotplug (inotify on
-//           /dev/input: opening and probing new nodes, the access problem report). Parked
-//           in poll() on inotify and an eventfd.
+//           rtkit request that makes them real-time (busctl), hotplug (inotify on
+//           /dev/input: opening and probing new nodes, the access problem report), and the
+//           refresh rate frames are paced at (display.h). Parked in poll() on inotify, the
+//           display connection and an eventfd.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -31,6 +32,7 @@
 #include "rt.h"
 #include "pimutex.h"
 #include "pacing.h"
+#include "display.h"
 
 #include <algorithm>
 #include <cctype>
@@ -195,7 +197,15 @@ private:
     Core core_;
     std::atomic<bool> running_{false};
     bool hyprland_ = false;
-    std::atomic<int> frameHz_{kFrameHz};
+    // The rate frames are paced at: the monitor under the pointer where that is known
+    // (display.h). Written by the aux thread, read by the frame and effect threads.
+    std::atomic<double> frameHz_{kDefaultRefreshHz};
+    std::unique_ptr<Display> display_;          // aux thread
+    std::vector<Monitor> mons_;                 // aux thread
+    std::atomic<bool> multiRate_{false};        // monitors differ: a glide asks where the pointer is
+    std::atomic<bool> ratePoke_{false};         // aux: pick the rate for where the pointer is now
+    std::atomic<bool> monsStale_{false};        // aux: the monitors changed, ask again
+    void refreshRate(bool requery);
 
     // devs_ structure. The input thread is the only writer (start() before it runs); the
     // app reads it for mice() and status(). PI: the input thread takes it on a hotplug,
@@ -279,7 +289,6 @@ private:
     void execute(Cmd& c, bool stopping);
     void hyprLoop();
     void effectLoop();
-    void queryRefresh();
     void refreshSnapshot();
     void applyFront(const std::string& cls, const std::string& title);
     void reapplyFront() { std::string c, t; { std::lock_guard<std::mutex> lk(appMx_); c = frontCls_; t = frontTitle_; } applyFront(c, t); }
@@ -683,6 +692,8 @@ void LinuxEngine::raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, i
 static const double kProblemSettleMs = 500.0;
 
 void LinuxEngine::auxLoop() {
+    display_ = Display::create(hyprland_);
+    refreshRate(true);
     while (running_) {
         if (inputWantsRt_.exchange(false)) {
             const std::string how = rt::raiseOther(inputTid_, 11, "input");
@@ -699,13 +710,36 @@ void LinuxEngine::auxLoop() {
             if (problemDue_ == 0) problemDue_ = monoMs() + kProblemSettleMs;
         }
         if (problemDue_ != 0 && monoMs() >= problemDue_) { problemDue_ = 0; updateProblem(); }
+        if (monsStale_.exchange(false)) { ratePoke_ = false; refreshRate(true); }
+        else if (ratePoke_.exchange(false)) refreshRate(false);
 
-        pollfd pf[2] = { { auxfd_, POLLIN, 0 }, { inofd_, POLLIN, 0 } };
+        const int dfd = display_ ? display_->fd() : -1;
+        pollfd pf[3] = { { auxfd_, POLLIN, 0 }, { inofd_, POLLIN, 0 }, { dfd, POLLIN, 0 } };
         const int timeout = problemDue_ == 0 ? -1 : std::max(0, (int)std::ceil(problemDue_ - monoMs()));
-        if (poll(pf, inofd_ >= 0 ? 2 : 1, timeout) <= 0) continue;
+        if (poll(pf, 3, timeout) <= 0) continue;          // a negative fd is skipped
         if (pf[0].revents) drainFd(auxfd_);
         if (pf[1].revents) handleInotify();
+        if (pf[2].revents && display_->dispatch()) refreshRate(true);
     }
+    display_.reset();
+    mons_.clear();
+}
+
+// Aux thread: the rate to pace frames at. `requery`: the monitors themselves changed.
+void LinuxEngine::refreshRate(bool requery) {
+    if (!display_) return;
+    if (requery) {
+        std::vector<Monitor> m;
+        if (display_->monitors(&m)) mons_ = std::move(m);
+        multiRate_ = ratesDiffer(mons_);
+    }
+    double x = 0, y = 0;
+    const bool ptr = multiRate_ && display_->pointer(&x, &y);
+    const double hz = frameHz(pickHz(mons_, ptr, x, y), kDefaultRefreshHz, kMinRefreshHz, kMaxRefreshHz);
+    if (hz != frameHz_.load() && std::getenv("SMOOLY_DEBUG"))
+        std::fprintf(stderr, "smooly: frames at %.3f Hz (%s, %zu monitor%s%s)\n", hz, display_->name(), mons_.size(),
+                     mons_.size() == 1 ? "" : "s", ptr ? ", the one under the pointer" : "");
+    frameHz_ = hz;
 }
 
 void LinuxEngine::inputLoop() {
@@ -861,6 +895,9 @@ void LinuxEngine::frameLoop() {
             continue;
         }
         if (wait == 0.0) {
+            // A glide starts. With monitors at different rates, the aux thread looks up the
+            // one under the pointer; the new rate applies from the frame after it lands.
+            if (clk.parked && multiRate_.load(std::memory_order_relaxed)) { ratePoke_ = true; signalFd(auxfd_); }
             armAt(tfd, clk.next(now));
             waitFor(true);
         } else {
@@ -982,22 +1019,6 @@ void LinuxEngine::applyFront(const std::string& cls, const std::string& title) {
 }
 
 // ---- Hyprland -------------------------------------------------------------------------
-void LinuxEngine::queryRefresh() {
-    std::string r;
-    if (!hypr::request("j/monitors", &r)) return;
-    // Pair each monitor's refreshRate with its focused flag, in order.
-    std::vector<double> rates; std::vector<bool> focused;
-    for (size_t p = 0; (p = r.find("\"refreshRate\":", p)) != std::string::npos; p++) rates.push_back(std::atof(r.c_str() + p + 14));
-    for (size_t p = 0; (p = r.find("\"focused\":", p)) != std::string::npos; p++) {
-        size_t v = r.find_first_not_of(" ", p + 10);
-        focused.push_back(v != std::string::npos && r.compare(v, 4, "true") == 0);
-    }
-    double hz = 0;
-    for (size_t i = 0; i < rates.size(); i++) if (i < focused.size() && focused[i]) hz = rates[i];
-    if (hz <= 0 && !rates.empty()) hz = *std::max_element(rates.begin(), rates.end());
-    if (hz > 1) frameHz_ = (int)std::lround(std::min(240.0, std::max(60.0, hz)));
-}
-
 void LinuxEngine::hyprLoop() {
     int backoff = 1000;
     while (running_) {
@@ -1006,7 +1027,7 @@ void LinuxEngine::hyprLoop() {
             auto c = hypr::jsonStrings(r, "class"), t = hypr::jsonStrings(r, "title");
             applyFront(c.empty() ? std::string() : c[0], t.empty() ? std::string() : t[0]);
         }
-        queryRefresh();
+        monsStale_ = true; signalFd(auxfd_);     // Hyprland may have restarted with other monitors
         int fd = hypr::connectEvents();
         if (fd >= 0) {
             hyprFd_ = fd;
@@ -1025,9 +1046,12 @@ void LinuxEngine::hyprLoop() {
                     pending.erase(0, nl + 1);
                     std::string cls, title;
                     if (hypr::parseActiveWindow(line, &cls, &title)) applyFront(cls, title);
-                    else if (!line.compare(0, 12, "focusedmon>>") || !line.compare(0, 14, "monitoradded>>")
-                             || !line.compare(0, 16, "monitorremoved>>") || !line.compare(0, 16, "configreloaded>>"))
-                        queryRefresh();
+                    else if (!line.compare(0, 14, "monitoradded>>") || !line.compare(0, 16, "monitorremoved>>")
+                             || !line.compare(0, 16, "configreloaded>>")) {
+                        monsStale_ = true; signalFd(auxfd_);
+                    } else if (!line.compare(0, 12, "focusedmon>>") && multiRate_) {
+                        ratePoke_ = true; signalFd(auxfd_);   // the pointer reached another monitor
+                    }
                 }
             }
             hyprFd_ = -1;
@@ -1162,7 +1186,7 @@ void LinuxEngine::effectLoop() {
         }
         // Next step one refresh after this one started (not 16 ms after the IPC returned),
         // so a 120 / 144 Hz screen gets a step every frame.
-        const double frame = 1000.0 / std::max(30, frameHz_.load());
+        const double frame = 1000.0 / std::max(30.0, frameHz_.load());
         const double left = now + frame - monoMs();
         if (left > 0.5) fxCv_.wait_for(lk, std::chrono::microseconds((long long)(left * 1000)));
     }

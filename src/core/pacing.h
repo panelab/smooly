@@ -27,6 +27,14 @@ inline double frameHz(double hz, double fallback) {
     return hz;
 }
 
+// The same inside the range [lo, hi] (Linux paces 30..500 Hz).
+inline double frameHz(double hz, double fallback, double lo, double hi) {
+    if (!(hz > 1.0)) hz = fallback;
+    if (hz < lo) hz = lo;
+    if (hz > hi) hz = hi;
+    return hz;
+}
+
 // Absolute frame deadlines on a monotonic tick clock. Deadlines are kept as doubles so
 // a fractional period (59.94 Hz on a 10 MHz clock is 166833.33 ticks) never drifts.
 struct FramePacer {
