@@ -320,7 +320,33 @@ public:
         connect(b_, &Backend::engineErrorChanged, this, [this] { syncTray(); });
         connect(b_, &Backend::engineProblemChanged, this, [this] { syncTray(); });
         if (!background || !tray_ || !b_->trouble().isEmpty() || g_firstRun) showWindow();
+#ifdef Q_OS_MACOS
+        qApp->installEventFilter(this);
+#endif
     }
+
+#ifdef Q_OS_MACOS
+    // On macOS closing a window destroys its native window. Shown again (within the minute
+    // before it is unloaded), Qt Quick's software renderer has nothing new to draw, Qt finds
+    // its last frame "up to date" and never puts it on the new window's layer: the window
+    // sat empty, in its background colour, until something on it changed (measured: blank
+    // for 4-20 s on every reopen, 0.6.16 and 0.6.17 alike; a hidden window reopens drawn).
+    // So closing it (the red button, Command-W) hides it. A quit still closes it: Qt asks
+    // every window to close while quitting, and a window that refused would cancel the quit
+    // (and a logout). The Quit event reaches the application before any window is asked.
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() == QEvent::Quit && o == qApp) {
+            quitting_ = true;
+            QTimer::singleShot(0, this, [this] { quitting_ = false; });   // if the quit was cancelled
+        } else if (e->type() == QEvent::Close && win_ && o == win_ && !quitting_) {
+            e->ignore();
+            win_->hide();
+            return true;
+        }
+        return false;
+    }
+    bool quitting_ = false;
+#endif
 
     // A newer version was installed under us: restart into it now if the window is closed,
     // else say so and restart as soon as it closes.
