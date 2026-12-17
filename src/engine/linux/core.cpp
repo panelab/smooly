@@ -379,7 +379,10 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     if (b <= 2 && glideWheel_) stopGlide();                   // a click stops a glide dead
     const int mods = h_.mods();
     const int with = heldOther(b);
-    if (capture_ && b >= 3) {                                 // Buttons page: report it, keep it from the app
+    // Buttons page: report it and keep it from the app. A plain left or right click stays
+    // the app's (the field says why it can't be added); with a modifier or another button
+    // held it is a combination to add, as on Windows and macOS.
+    if (capture_ && (b >= 3 || mods || with)) {
         capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capDev_ = devId; capMoved_ = 0; capWheeled_ = false;
         h_.captured(capCode_);
         dev.swallowUp |= 1u << b;
