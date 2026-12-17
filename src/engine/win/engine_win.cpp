@@ -63,6 +63,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "draglock.h"
 #include "pacing.h"
 #include "lookupcache.h"
+#include "cursorreq.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -1479,9 +1480,11 @@ static std::atomic<LONG> g_rotCX{0}, g_rotCY{0};   // ...around this point
 static std::atomic<bool> g_glideWhole{false};      // the running wheel glide goes out in whole notches
 static double   g_moveSinceNotch = 0.0;            // hook: pointer travel since the last wheel message
 // Custom pointer curve. The hook works out where the pointer should be and a helper
-// thread puts it there: moving the cursor from inside the hook could stall it.
-static const long long kNoCur = LLONG_MIN;
-static std::atomic<long long> g_curT{kNoCur};      // packed (x << 32) | y, or kNoCur when nothing is pending
+// thread puts it there: moving the cursor from inside the hook could stall it. Targets
+// carry a sequence number (cursorreq.h) so the hook can tell a target still in flight
+// from one the pointer has reached.
+static std::atomic<uint64_t> g_curReq{0};          // newest target the hook asked for (packed CursorReq)
+static std::atomic<uint32_t> g_curDone{0};         // seq of the newest target CursorThread has placed
 static HANDLE   g_curEv = nullptr;
 static bool     g_curveApplied = false;            // GUI: Windows' speed / precision are set for the curve
 static std::atomic<bool> g_capMode{false};         // Buttons page open: divert the wheel-mode button so it can be added
@@ -1654,37 +1657,75 @@ static int shapeSlot(const BtnMap* m, const std::vector<ShapePt>& pts) {
 // Custom acceleration curve: Windows is set to 1:1 (speed 10, no "enhance pointer
 // precision"), so a move's delta is the mouse's own counts. Scale it by a gain that grows
 // with hand speed and move the pointer there. false = let Windows move it as it is.
+//
+// The target goes to CursorThread, which places the pointer a few microseconds later.
+// Until it has, the pointer is still where it was, so a move arriving meanwhile must
+// chain onto the target in flight, not start from the pointer. The old code cleared the
+// pending target before SetPhysicalCursorPos ran, so a move landing in that gap started
+// from the stale position: the previous step was lost and the pointer stepped back.
 static bool curveMove(const MSLLHOOKSTRUCT* ms) {
     static RateSpeed curve;
+    static uint32_t reqSeq = 0;        // newest target this hook asked for (CursorThread's g_curDone catches up)
+    static POINT    reqPt = {};
+    static int      scrGen = -1;       // virtual screen, re-read only when the displays change
+    static RECT     scr = {};
+    static double   gateAt = -1.0;     // last time the hidden / clipped checks ran
+    static bool     hidden = false, clipped = false;
     if (g_curveReset.exchange(false)) curve.reset();
+    const double nowMs = ticksToMs(nowTicks());
+    if (const int gen = g_displayGen.load(); gen != scrGen) {
+        scrGen = gen;
+        scr.left = GetSystemMetrics(SM_XVIRTUALSCREEN); scr.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        scr.right = scr.left + GetSystemMetrics(SM_CXVIRTUALSCREEN); scr.bottom = scr.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        gateAt = -1.0;
+    }
+    // A game hid the pointer or locked it to its window: it reads raw input, hands off.
+    // Two queries into win32k, so they run every 50 ms rather than on every move.
+    if (gateAt < 0.0 || nowMs - gateAt >= 50.0 || nowMs < gateAt) {
+        gateAt = nowMs;
+        CURSORINFO ci = { sizeof(ci) };
+        hidden = GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
+        RECT clip;
+        clipped = GetClipCursor(&clip) && (clip.right - clip.left < scr.right - scr.left - 2
+                                           || clip.bottom - clip.top < scr.bottom - scr.top - 2);
+    }
+    if (hidden) { curve.reset(); return false; }
+    if (clipped) return false;
     POINT cur; if (!GetPhysicalCursorPos(&cur)) return false;
     const int dx = ms->pt.x - cur.x, dy = ms->pt.y - cur.y;
     if (!dx && !dy) return false;
-    // A game hid the pointer or locked it to its window: it reads raw input, hands off.
-    CURSORINFO ci = { sizeof(ci) };
-    if (GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING)) { curve.reset(); return false; }
-    RECT clip;
-    if (GetClipCursor(&clip) && (clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) - 2
-                                 || clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN) - 2)) return false;
-    const double vel = curve.feed((double)dx, (double)dy, ticksToMs(nowTicks()));   // rate-independent counts/ms
+    const double vel = curve.feed((double)dx, (double)dy, nowMs);   // rate-independent counts/ms
     const double sens = g_cfg.curveSens / 10.0, cap = g_cfg.curveCap / 10.0;
     double g = curveGain(vel, sens, g_cfg.curveAccel / 100.0, cap, g_cfg.curveOffset);
     double fx = dx * g + curve.remX, fy = dy * g + curve.remY;
     int ix = (int)fx, iy = (int)fy; curve.remX = fx - ix; curve.remY = fy - iy;
-    long long pend = g_curT.load();
-    if (pend == kNoCur && ix == dx && iy == dy) return false;           // what Windows would do anyway
-    LONG bx = cur.x, by = cur.y;                                        // the last target if it hasn't landed yet
-    if (pend != kNoCur) { bx = (LONG)(pend >> 32); by = (LONG)(int)(pend & 0xFFFFFFFF); }
-    long long t = ((long long)(bx + ix) << 32) | (unsigned int)(by + iy);
-    g_curT.store(t); SetEvent(g_curEv);
+    const bool inFlight = g_curDone.load() != reqSeq;
+    if (!inFlight && ix == dx && iy == dy) return false;               // what Windows would do anyway
+    const POINT base = inFlight ? reqPt : cur;
+    reqPt.x = std::clamp<LONG>(base.x + ix, scr.left, scr.right - 1);
+    reqPt.y = std::clamp<LONG>(base.y + iy, scr.top, scr.bottom - 1);
+    const uint32_t prev = reqSeq;
+    reqSeq = smooly::nextCursorSeq(reqSeq);
+    smooly::CursorReq r; r.seq = reqSeq; r.x = reqPt.x; r.y = reqPt.y;
+    g_curReq.store(smooly::packCursorReq(r));
+    // Wake the helper only if it had caught up (it may be parked). A helper still busy
+    // re-reads g_curReq after publishing g_curDone and picks this target up itself; with
+    // both sides storing before they load, one of them always sees the other.
+    if (g_curDone.load() == prev) SetEvent(g_curEv);
     return true;
 }
 static void CursorThread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    uint32_t done = g_curDone.load();
     while (g_running.load()) {
-        WaitForSingleObject(g_curEv, 250);
-        long long t = g_curT.exchange(kNoCur);
-        if (t != kNoCur) SetPhysicalCursorPos((int)(t >> 32), (int)(t & 0xFFFFFFFF));
+        const smooly::CursorReq r = smooly::unpackCursorReq(g_curReq.load());
+        if (r.seq != done) {                 // only the newest target matters: older ones are skipped
+            SetPhysicalCursorPos(r.x, r.y);
+            done = r.seq;
+            g_curDone.store(done);           // from now on the hook measures from the pointer itself
+            continue;
+        }
+        WaitForSingleObject(g_curEv, INFINITE);   // curveMove and stop() signal it
     }
 }
 
@@ -4398,6 +4439,7 @@ public:
         g_wake      = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset anim wake
         g_hookReady = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
         g_curEv     = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_curDone.store(smooly::unpackCursorReq(g_curReq.load()).seq);   // nothing left over from a previous run
         g_fxWake    = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset pointer-effects wake
         m_hook = std::thread(HookThread, GetModuleHandleW(nullptr));   // input on its own time-critical pump
         WaitForSingleObject(g_hookReady, 3000);
