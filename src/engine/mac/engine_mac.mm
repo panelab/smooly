@@ -1,9 +1,10 @@
 // engine_mac.mm: smooly's macOS input engine.
 //
-//   input      two CGEventTaps on one thread with its own CFRunLoop. The main tap sees the
-//              wheel, button presses and modifier changes; the move tap sees pointer motion
-//              and is enabled only while something needs it (a held Click + Drag button, or
-//              "moving stops the glide" during a glide), so idle pointer motion never wakes us.
+//   input      CGEventTaps on one thread with its own CFRunLoop. The main tap sees the
+//              wheel, button presses and modifier changes. Pointer motion reaches us only
+//              while something needs it, so idle motion never wakes us: the move tap (which
+//              can change or swallow a move) while a held Click + Drag button needs it, the
+//              listen-only watch tap (which delays nothing) while moving should stop a glide.
 //   scrolling  real wheel notches are swallowed and replayed as pixel-based continuous scroll
 //              events, one per refresh of the display, by a frame loop that exists only
 //              while something moves (idle = no timer, no wakeups).
@@ -786,6 +787,7 @@ public:
     // tap thread
     CGEventRef onMain(CGEventType type, CGEventRef ev);
     CGEventRef onMove(CGEventType type, CGEventRef ev);
+    CGEventRef onWatch(CGEventType type, CGEventRef ev);
     void onHidValue(IOHIDValueRef v);
     void onHidDevice() { if (m_running.load() && nowMs() - m_startAt > 1500.0 && m_ev.devicesChanged) m_ev.devicesChanged(); }
     void onHidDeviceRemoved(IOHIDDeviceRef dev);
@@ -805,7 +807,9 @@ private:
     void queueMediaSteps(bool bright, int n);  // coalesced volume / brightness steps
     void drainMediaSteps(bool bright);         // actQ
     void dropPressEffects();
-    void updateMoveTap();
+    void updateMoveTap();                      // tap thread, takes no lock
+    void requestMoveTapSync();                 // any thread: updateMoveTap on the tap thread soon
+    void glideMoved(int dx, int dy);           // tap thread: the pointer moved during a glide
     void freeze(bool on);
     bool tiltDue(int dir);
     // --- actions
@@ -880,11 +884,15 @@ private:
     double m_startAt = 0.0;
 
     // taps (created in start, run on m_thread)
-    CFMachPortRef      m_tap = nullptr, m_moveTap = nullptr;
-    CFRunLoopSourceRef m_src = nullptr, m_moveSrc = nullptr;
-    CFRunLoopRef       m_rl = nullptr;
+    CFMachPortRef      m_tap = nullptr, m_moveTap = nullptr, m_watchTap = nullptr;
+    CFRunLoopSourceRef m_src = nullptr, m_moveSrc = nullptr, m_watchSrc = nullptr;
+    // The tap thread's run loop, retained: other threads queue blocks on it, and stop() lets
+    // go of it only once none of them can still be holding it.
+    std::atomic<CFRunLoopRef> m_rl{nullptr};
     std::thread        m_thread;
     bool               m_moveOn = false;     // tap thread
+    std::atomic<bool>  m_watchOn{false};     // written by the tap thread
+    std::atomic<bool>  m_tapSyncQueued{false};
     std::atomic<bool>  m_tapAlive{false};
     std::atomic<unsigned> m_tapTimeouts{0};  // times macOS switched a tap off for answering too slowly
     id                 m_activity = nil;     // the NSProcessInfo activity held while running
@@ -959,7 +967,9 @@ private:
 
     // scroll physics (g_mutex)
     ScrollAxis   m_axV, m_axH;
-    bool         m_glideWheel = false;
+    // Changed under g_mutex; read without it where an answer a moment old does no harm (the
+    // move taps, and skipping the lock when there is no glide to stop).
+    std::atomic<bool> m_glideWheel{false};
     int          m_glideMods = 0;
     int          m_glideKeep = 0;
     CGEventFlags m_glideFlags = 0;
@@ -981,6 +991,7 @@ private:
     double m_stopAt = 0; int m_stopDir = 0, m_stopAcc = 0;
     double m_tiltLastAt = 0, m_tiltNextAt = 0; int m_tiltDir = 0;
     double m_moveSinceNotch = 0;
+    double m_glideStopPx = kGlideLeavePx;    // tap thread: travel that stops a glide (kGlideNudgePx with stopMove)
     double m_seenAt = 0; int m_seenCode = 0;
 
     // the active press. m_pm guards the hand-over between the tap thread and the hold timer.
@@ -1057,6 +1068,9 @@ static CGEventRef mainTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, vo
 static CGEventRef moveTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, void* ctx) {
     return static_cast<MacEngine*>(ctx)->onMove(type, ev);
 }
+static CGEventRef watchTapCb(CGEventTapProxy, CGEventType type, CGEventRef ev, void* ctx) {
+    return static_cast<MacEngine*>(ctx)->onWatch(type, ev);
+}
 static void hidValueCb(void* ctx, IOReturn, void*, IOHIDValueRef v) { static_cast<MacEngine*>(ctx)->onHidValue(v); }
 static void hidDeviceCb(void* ctx, IOReturn, void*, IOHIDDeviceRef) { static_cast<MacEngine*>(ctx)->onHidDevice(); }
 static void hidDeviceRemoveCb(void* ctx, IOReturn, void*, IOHIDDeviceRef d) { static_cast<MacEngine*>(ctx)->onHidDeviceRemoved(d); }
@@ -1107,10 +1121,15 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         if (error) *error = L"macOS refused smooly's event tap. " "Turn on smooly in System Settings > Privacy & Security > Accessibility. If it is already on, macOS is remembering an older copy: select smooly there, remove it with the minus button, and allow it again.";
         return false;
     }
+    // Listen only: macOS hands it a copy and sends the event on without waiting for us. If
+    // macOS refuses it, the move tap watches glides instead, as it used to.
+    m_watchTap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap, kCGEventTapOptionListenOnly, moveMask, watchTapCb, this);
     m_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_tap, 0);
     m_moveSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_moveTap, 0);
+    m_watchSrc = m_watchTap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_watchTap, 0) : nullptr;
     CGEventTapEnable(m_moveTap, false);
-    m_moveOn = false;
+    if (m_watchTap) CGEventTapEnable(m_watchTap, false);
+    m_moveOn = false; m_watchOn.store(false); m_tapSyncQueued.store(false);
     m_mainH.store(CGDisplayBounds(CGMainDisplayID()).size.height);
     m_hover = HoverCache{}; m_winPid.clear(); m_pidAsked.clear(); m_appsAsked = -1;
     m_apps = buildApps();   // in place before the tap sees its first event
@@ -1129,9 +1148,12 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
         pthread_setname_np("smooly event tap");
         // Every event the taps see waits for this thread: never queue it behind work that can wait.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        m_rl = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(m_rl, m_src, kCFRunLoopCommonModes);
-        CFRunLoopAddSource(m_rl, m_moveSrc, kCFRunLoopCommonModes);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRetain(rl);
+        m_rl.store(rl);
+        CFRunLoopAddSource(rl, m_src, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(rl, m_moveSrc, kCFRunLoopCommonModes);
+        if (m_watchSrc) CFRunLoopAddSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         CGEventTapEnable(m_tap, true);
         m_tapAlive.store(true);
         // Mice coming and going, and (only while a device rule exists) which one is in use.
@@ -1142,18 +1164,19 @@ bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
             IOHIDManagerRegisterDeviceMatchingCallback(m_hid, hidDeviceCb, this);
             IOHIDManagerRegisterDeviceRemovalCallback(m_hid, hidDeviceRemoveCb, this);
             IOHIDManagerRegisterInputValueCallback(m_hid, hidValueCb, this);
-            IOHIDManagerScheduleWithRunLoop(m_hid, m_rl, kCFRunLoopDefaultMode);
+            IOHIDManagerScheduleWithRunLoop(m_hid, rl, kCFRunLoopDefaultMode);
             refreshHidWatch();
         }
         ready.set_value();
         while (m_running.load()) CFRunLoopRun();
         if (m_hid) {
             if (m_hidOpen) IOHIDManagerClose(m_hid, kIOHIDOptionsTypeNone);
-            IOHIDManagerUnscheduleFromRunLoop(m_hid, m_rl, kCFRunLoopDefaultMode);
+            IOHIDManagerUnscheduleFromRunLoop(m_hid, rl, kCFRunLoopDefaultMode);
             CFRelease(m_hid); m_hid = nullptr; m_hidOpen = false; m_lastDev = nullptr;
         }
-        CFRunLoopRemoveSource(m_rl, m_src, kCFRunLoopCommonModes);
-        CFRunLoopRemoveSource(m_rl, m_moveSrc, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, m_src, kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, m_moveSrc, kCFRunLoopCommonModes);
+        if (m_watchSrc) CFRunLoopRemoveSource(rl, m_watchSrc, kCFRunLoopCommonModes);
         m_tapAlive.store(false);
     });
     readyF.wait();
@@ -1199,16 +1222,19 @@ void MacEngine::stop() {
     if (m_spaceObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_spaceObs]; m_spaceObs = nil; }
     if (m_launchObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_launchObs]; m_launchObs = nil; }
     if (m_quitObs) { [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:m_quitObs]; m_quitObs = nil; }
-    if (m_rl) {   // queued, so it can't be lost if the loop hasn't started running yet
-        CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
-        CFRunLoopWakeUp(m_rl);
+    if (CFRunLoopRef rl = m_rl.load()) {   // queued, so it can't be lost if the loop hasn't started running yet
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
+        CFRunLoopWakeUp(rl);
     }
     if (m_thread.joinable()) m_thread.join();
-    m_rl = nullptr;
+    CFRunLoopRef oldRl = m_rl.exchange(nullptr);   // released at the end, once the queues are drained
     if (m_tap) { CGEventTapEnable(m_tap, false); CFMachPortInvalidate(m_tap); CFRelease(m_tap); m_tap = nullptr; }
     if (m_moveTap) { CGEventTapEnable(m_moveTap, false); CFMachPortInvalidate(m_moveTap); CFRelease(m_moveTap); m_moveTap = nullptr; }
+    if (m_watchTap) { CGEventTapEnable(m_watchTap, false); CFMachPortInvalidate(m_watchTap); CFRelease(m_watchTap); m_watchTap = nullptr; }
     if (m_src) { CFRelease(m_src); m_src = nullptr; }
     if (m_moveSrc) { CFRelease(m_moveSrc); m_moveSrc = nullptr; }
+    if (m_watchSrc) { CFRelease(m_watchSrc); m_watchSrc = nullptr; }
+    m_watchOn.store(false);
     // Let go of everything: the press, the glide, held keys and buttons, the pointer.
     { std::lock_guard<std::mutex> l(g_mutex); stopAxis(m_axV); stopAxis(m_axH); m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false; m_glideKeep = 0; m_clearAcc = true; m_gestAdd = 0.0;
       m_swAdd = 0.0; m_swMotion = 0; m_swEnd = 0; }
@@ -1234,6 +1260,8 @@ void MacEngine::stop() {
     dispatch_async(m_axQ, ^{ axDrop(); });
     vsyncThreadStop();
     if (m_activity) { [[NSProcessInfo processInfo] endActivity:m_activity]; m_activity = nil; }
+    dispatch_sync(m_hoverQ, ^{});   // the last queue that may still hold the run loop
+    if (oldRl) CFRelease(oldRl);
 }
 
 // ======================================================================= taps
@@ -1248,6 +1276,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
 
     if (type == kCGEventFlagsChanged) {
         // A modifier pressed mid-glide (or releasing a Smooth Zoom modifier) stops the glide.
+        if (!m_glideWheel.load()) return ev;   // no glide: nothing to stop, no lock
         std::lock_guard<std::mutex> l(g_mutex);
         if (m_glideWheel && ((mods & ~m_glideMods) != 0 || (m_glideKeep && (mods & m_glideKeep) != m_glideKeep)))
             stopGlideLocked();
@@ -1301,9 +1330,8 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         // A plain left / right click is never ours: pass it before any lookup. Only the
         // modifier and chord variants (and the release of a press we took) go further.
         if (btn <= 2 && !m_pBtn.load()) {
-            if (down && !mods && !with) {
-                std::lock_guard<std::mutex> l(g_mutex);   // ...but it stops a wheel glide, like a tap on a trackpad
-                if (m_glideWheel) stopGlideLocked();
+            if (down && !mods && !with) {   // ...but it stops a wheel glide, like a tap on a trackpad
+                if (m_glideWheel.load()) { std::lock_guard<std::mutex> l(g_mutex); if (m_glideWheel) stopGlideLocked(); }
                 return ev;
             }
             if (!down && !(m_swallowUp & bit) && btn != m_pauseUp) return ev;
@@ -1373,7 +1401,7 @@ pid_t MacEngine::hoverPid(CGEventRef ev) {
 }
 void MacEngine::hoverRefresh(CGPoint p, int gen) {   // tap thread
     if (m_hoverBusy.exchange(true)) return;
-    CFRunLoopRef rl = m_rl;
+    CFRunLoopRef rl = m_rl.load();
     if (!rl) { m_hoverBusy.store(false); return; }
     CFRetain(rl);   // the answer comes back on this run loop, which may be gone by then
     const double ax = m_hover.x, ay = m_hover.y, h = m_mainH.load();
@@ -1426,18 +1454,51 @@ int MacEngine::heldOther(int btn) const {
     return 0;
 }
 
-// Pointer motion goes through the move tap only while it is wanted: a held button with a
-// Click + Drag action, or a wheel glide that moving the mouse should stop.
-void MacEngine::updateMoveTap() {
-    bool want = false;
-    if (m_capBtn.load()) want = true;   // watch a captured press for a drag
-    else if (m_pBtn.load() && m_pDragAct.load() != 0) want = true;
-    else if (m_pBtn.load() && m_pBtn.load() <= 2) want = true;   // retype the swallowed button's drags
-    else {
-        std::lock_guard<std::mutex> l(g_mutex);
-        want = m_glideWheel;            // moving away stops a glide (sooner with stopMove)
+// Pointer motion reaches us only while something needs it:
+//   m_moveTap   (filtering: every move waits for us) a captured press, or a managed press
+//               whose drags are changed or swallowed: Click + Drag, and a left or right
+//               button we took (its drags are retyped)
+//   m_watchTap  (listen only: macOS sends the move on without waiting) a wheel glide that
+//               moving the mouse should stop
+// Called after every event the taps handle, so it reads atomics only: a lock or a window
+// server call here would be paid per wheel notch. CGEventTapEnable runs only on a change.
+void MacEngine::updateMoveTap() {   // tap thread
+    const int pb = m_pBtn.load();
+    bool filter = m_capBtn.load() != 0 || (pb && (m_pDragAct.load() != 0 || pb <= 2));
+    bool watch = !filter && !pb && m_glideWheel.load();
+    if (!m_watchTap) { filter = filter || watch; watch = false; }   // no listening tap: the move tap watches
+    if (filter != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, filter); m_moveOn = filter; }
+    if (watch != m_watchOn.load() && m_watchTap) { CGEventTapEnable(m_watchTap, watch); m_watchOn.store(watch); }
+}
+// A glide that ended elsewhere (the frame loop, a click, another app in front) switches the
+// watch tap off now, not on the next move. Safe under g_mutex: it only queues a block.
+void MacEngine::requestMoveTapSync() {   // any thread
+    if (m_tapSyncQueued.exchange(true)) return;
+    CFRunLoopRef rl = m_rl.load();
+    if (!rl) { m_tapSyncQueued.store(false); return; }
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ m_tapSyncQueued.store(false); updateMoveTap(); });
+    CFRunLoopWakeUp(rl);
+}
+// "Moving the mouse stops the glide": after kGlideLeavePx of travel (kGlideNudgePx with
+// stopMove, read at the notch). The lock is taken once per glide, when it stops.
+void MacEngine::glideMoved(int dx, int dy) {   // tap thread
+    m_moveSinceNotch += std::abs(dx) + std::abs(dy);
+    if (m_moveSinceNotch <= m_glideStopPx) return;
+    m_moveSinceNotch = -1e12;   // once per glide
+    if (!m_glideWheel.load()) return;
+    std::lock_guard<std::mutex> l(g_mutex);
+    if (m_glideWheel) stopGlideLocked();
+}
+CGEventRef MacEngine::onWatch(CGEventType type, CGEventRef ev) {   // tap thread; the event has gone on already
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
+        if (m_running.load() && m_watchTap && m_watchOn.load()) CGEventTapEnable(m_watchTap, true);
+        return ev;
     }
-    if (want != m_moveOn && m_moveTap) { CGEventTapEnable(m_moveTap, want); m_moveOn = want; }
+    if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;
+    if (!m_glideWheel.load() || m_pBtn.load() || m_capBtn.load()) { updateMoveTap(); return ev; }   // normally off already
+    glideMoved((int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaX), (int)CGEventGetIntegerValueField(ev, kCGMouseEventDeltaY));
+    return ev;
 }
 
 // Every mode: 6 Precision warps the detached cursor, 11 / 12 go through the Accessibility
@@ -1468,16 +1529,9 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         }
         return ev;
     }
-    if (!pb) {   // "Moving the mouse stops the glide"
-        m_moveSinceNotch += std::abs(dx) + std::abs(dy);
-        if (m_moveSinceNotch > kGlideNudgePx) {
-            std::lock_guard<std::mutex> l(g_mutex);
-            if (m_moveSinceNotch > (g_cfg.stopMove ? kGlideNudgePx : kGlideLeavePx)) {
-                m_moveSinceNotch = -1e12;   // once per glide
-                if (m_glideWheel) stopGlideLocked();
-            }
-        }
-        updateMoveTap();   // switches this tap off once the glide is over
+    if (!pb) {   // the watch tap's job, unless macOS refused it; or a press that just ended
+        if (!m_watchTap && m_glideWheel.load()) glideMoved(dx, dy);
+        updateMoveTap();   // switches this tap off once nothing needs it
         return ev;
     }
     // The app never saw the managed button go down, so its drags reach it as plain moves.
@@ -2007,6 +2061,8 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl) {
       c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
       c.modCmd = g_cfg.modCmd; c.slowPrecise = g_cfg.slowPrecise; }
 
+    m_glideStopPx = c.stopMove ? kGlideNudgePx : kGlideLeavePx;
+
     if (horizWheel && c.tilt >= 1) {   // tilt wheel used as buttons
         if (c.tilt == 1 || (excl & 3)) return ev;
         int dir = sv > 0 ? -1 : 1;     // +1 = right
@@ -2103,6 +2159,7 @@ void MacEngine::stopGlideLocked() {   // caller holds g_mutex
     stopAxis(m_axV); stopAxis(m_axH);
     m_glideWheel = false; m_glideFlags = 0; m_glideWhole = false; m_glideKeep = 0;
     m_clearAcc = true;
+    if (m_watchOn.load()) requestMoveTapSync();
 }
 
 void MacEngine::flushPendingClick() {   // tap thread
@@ -2174,7 +2231,7 @@ void MacEngine::dropPressEffects() {   // tap thread: end what the active press 
 }
 
 CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
-    if (btn <= 2) {   // a click stops a wheel glide dead, the way a tap stops a trackpad fling
+    if (btn <= 2 && m_glideWheel.load()) {   // a click stops a wheel glide dead, the way a tap stops a trackpad fling
         std::lock_guard<std::mutex> l(g_mutex);
         if (m_glideWheel) stopGlideLocked();
     }
@@ -2837,6 +2894,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         if (swEnd) { m_swMotion = 0; m_swEnd = 0; }
         distMul = deskMulOf(g_cfg);
     }
+    if (!m_glideWheel.load() && m_watchOn.load()) requestMoveTapSync();   // the glide is over: stop watching moves
     if (clearAcc) { m_nv.acc = m_nh.acc = 0.0; m_out.reset(); }
     const bool autoOn = m_autoOn.load();
     const int ax = autoOn ? m_autoX.load() : 0, ay = autoOn ? m_autoY.load() : 0;
@@ -2922,7 +2980,7 @@ void MacEngine::settingsChanged() {
     bool on;
     { std::lock_guard<std::mutex> l(g_mutex); on = g_cfg.enabled != 0; }
     if (!on) setMaster(false);
-    if (m_rl) { CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{ refreshHidWatch(); }); CFRunLoopWakeUp(m_rl); }
+    if (CFRunLoopRef rl = m_rl.load()) { CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ refreshHidWatch(); }); CFRunLoopWakeUp(rl); }
     refreshFront();
 }
 void MacEngine::setMaster(bool on) {
@@ -2931,15 +2989,15 @@ void MacEngine::setMaster(bool on) {
     { std::lock_guard<std::mutex> l(m_mediaMx); m_volSteps.clear(); m_brightSteps.clear(); }
     m_autoClickLatch.store(false);
     m_appSwBtn.store(0);
-    if (m_rl) {   // the press state belongs to the tap thread
-        CFRunLoopPerformBlock(m_rl, kCFRunLoopDefaultMode, ^{
+    if (CFRunLoopRef rl = m_rl.load()) {   // the press state belongs to the tap thread
+        CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{
             if (m_pBtn.load()) {
                 dropPressEffects();
                 { std::lock_guard<std::mutex> p(m_pm); m_swallowUp |= 1u << m_pBtn.load(); m_pBtn.store(0); m_pHasMap = false; m_pressGen++; }
                 m_pDragAct.store(0); updateMoveTap();
             }
         });
-        CFRunLoopWakeUp(m_rl);
+        CFRunLoopWakeUp(rl);
     }
     dispatch_async(m_actQ, ^{ releaseHeld(); });
 }
@@ -2971,7 +3029,7 @@ std::shared_ptr<const AppTable> MacEngine::snapshotApps() {   // main thread
     return t;
 }
 void MacEngine::publishApps(std::shared_ptr<const AppTable> t) {   // main thread
-    CFRunLoopRef rl = m_rl;
+    CFRunLoopRef rl = m_rl.load();
     if (!rl) return;
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ m_apps = t; });
     CFRunLoopWakeUp(rl);
