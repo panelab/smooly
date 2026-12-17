@@ -269,7 +269,6 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 // To the control window.
 #define WM_APP_NOTIFY   (WM_APP + 4)   // lParam = new std::wstring: a notification
 #define WM_APP_SPEEDCYC (WM_APP + 5)   // "Cycle pointer speed" fired
-#define WM_APP_SEEN     (WM_APP + 6)   // the hook saw a button (live tester)
 #define WM_APP_OVERLAY  (WM_APP + 7)   // overlay: wParam 0 hide · 1 trail · 2 autoscroll anchor · 3 hold ring · 4 refresh
 #define WM_APP_CAPTURED (WM_APP + 8)   // capture mode: wParam = button | mods<<4 | with<<8
 #define WM_APP_WHOLE    (WM_APP + 9)   // lParam = top-level window that moves a full notch per wheel message
@@ -305,6 +304,8 @@ static int modMask() {
     if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) m |= 8;
     return m;
 }
+// modMask at most once per hook event: `cache` starts at -1.
+static int modsOnce(int& cache) { if (cache < 0) cache = modMask(); return cache; }
 
 // ------------------------------------------------------------------ autostart
 // Autostart has exactly ONE owner: the HKCU\...\Run value below. Installers up to
@@ -1456,7 +1457,6 @@ static bool              g_appSwAlt = false;       // anim: Alt is held for the 
 static std::atomic<int>  g_custSteps{0};           // Click + Scroll custom actions: + down / - up
 static int               g_custAct[2] = {}, g_custKey[2] = {}; std::wstring g_custTxt[2];   // snapshotted T_SUP/T_SDN (g_mutex)
 static std::atomic<bool> g_maskKey{false};         // tap a no-op key so a released Alt doesn't open the menu bar
-static std::atomic<int>  g_seen{0};                // live tester: button | mods<<4 (6/7 = tilt left/right)
 static std::atomic<int>  g_ovlX{0}, g_ovlY{0};     // overlay anchor, screen px
 static std::atomic<ULONGLONG> g_hookBeat{0};       // GetTickCount64 of the last event the hook saw
 static LONG     g_pressX = 0, g_pressY = 0;        // where the active press went down (hook only)
@@ -1494,14 +1494,6 @@ static int dblMsFor(const BtnMap* m) {
     return i == 3 ? (int)GetDoubleClickTime() : kDblClickMs[i];
 }
 static void overlay(int mode) { if (g_wnd) PostMessageW(g_wnd, WM_APP_OVERLAY, mode, 0); }
-static void noteSeen(int code) {
-    static LONGLONG last = 0; static int lastCode = 0;
-    if (!g_wnd) return;
-    LONGLONG now = nowTicks();
-    if (code == lastCode && ticksToMs(now - last) < 120.0) return;   // a held tilt streams messages
-    last = now; lastCode = code;
-    g_seen.store(code); PostMessageW(g_wnd, WM_APP_SEEN, 0, 0);
-}
 
 // Capture mode (the app's "+" capture area is hovered, Engine::setCapture): the next
 // press of a button smooly can manage is reported through EngineEvents::captured and
@@ -1514,7 +1506,7 @@ static unsigned g_capUp = 0;           // bit b: button b's press was captured, 
 static int  g_capBtn = 0, g_capCode = 0, g_capMoved = 0;   // the captured press, watched for drag / wheel / release
 static bool g_capWheeled = false;
 static POINT g_capPt = {};
-static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp) {
+static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool isDown, bool isUp, int& modsCache) {
     if (g_capBtn) {
         if (wParam == WM_MOUSEMOVE) {             // travels far enough: Click and Drag (the pointer still moves)
             if (g_capMoved >= 0 && std::abs(ms->pt.x - g_capPt.x) + std::abs(ms->pt.y - g_capPt.y) >= kCapDragPx) {
@@ -1537,8 +1529,7 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
     if (wParam == WM_MOUSEHWHEEL) {
         short delta = (short)HIWORD(ms->mouseData);
         if (!delta) return -1;
-        int code = (delta > 0 ? 7 : 6) | (modMask() << 4);
-        noteSeen(code);
+        int code = (delta > 0 ? 7 : 6) | (modsOnce(modsCache) << 4);
         // A held tilt streams messages: report it once, then again only after a pause.
         static LONGLONG last = 0; static int lastCode = 0;
         LONGLONG now = nowTicks();
@@ -1548,7 +1539,7 @@ static int captureHook(WPARAM wParam, const MSLLHOOKSTRUCT* ms, int btn, bool is
         return 1;
     }
     if (!isDown || !btn) return -1;
-    const int mods = modMask();
+    const int mods = modsOnce(modsCache);
     int with = 0;
     int pb = g_pBtn.load();
     if (pb && pb != btn && pb <= 5) with = pb;
@@ -1720,11 +1711,13 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     const bool isDown = wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN;
     const bool isUp   = wParam == WM_LBUTTONUP || wParam == WM_RBUTTONUP || wParam == WM_MBUTTONUP || wParam == WM_XBUTTONUP;
     const int  btn    = (isDown || isUp) ? (g_virtBtn ? g_virtBtn : btnFromMsg(wParam, ms)) : 0;
-    if (isDown) noteSeen(btn | (modMask() << 4));
+    // Held modifiers (five GetAsyncKeyState calls), read at most once per event and only
+    // by the paths that look at them.
+    int evMods = -1;
     // Capture mode first: it has to see presses even while smooly is paused or the
     // button is remapped, like the old capture box did.
     if (isDown || isUp || wParam == WM_MOUSEHWHEEL || (g_capBtn && (wParam == WM_MOUSEMOVE || wParam == WM_MOUSEWHEEL))) {
-        int c = captureHook(wParam, ms, btn, isDown, isUp);
+        int c = captureHook(wParam, ms, btn, isDown, isUp, evMods);
         if (c == 1) { if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) { g_pageWheelAcc = 0; g_pageWheelMod = 0; } return 1; }
         if (c == 0) return PASS;
     }
@@ -1945,7 +1938,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_glideWheel) stopGlideLocked();
         }
-        const int mods = modMask();
+        const int mods = modsOnce(evMods);
         const bool altDrag = btn == 1 && g_cfg.altDrag && mods == 4 && !g_pBtn.load();
         const int with = heldOther(btn);
         // Only a press something could act on pays for the window under the cursor: a
@@ -2169,8 +2162,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         short delta      = (short)HIWORD(ms->mouseData);
         if (!delta) break;
         g_moveSinceNotch = 0.0;
-        if (horizWheel) noteSeen(delta > 0 ? 7 : 6);
-        const int mods   = modMask();
+        const int mods   = modsOnce(evMods);
         bool  ctrl = mods & 1, shift = mods & 2, alt = mods & 4;
         // Modifier Keys page. Ctrl wins over Alt when both are down; 0 = leave the
         // modifier's native meaning alone (so Ctrl+wheel still zooms by default).
@@ -2188,12 +2180,10 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         int sa = 0, sbtn = 0;
         if (int pb = g_pBtn.load()) {
             if (g_pHasMap) { sMap = g_pMapSnap; sHasMap = true; sa = sMap.scroll; sbtn = pb; }
-        } else {
+        } else if (int pb2 = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0) {
+            const int with2 = heldOther(pb2);              // key-state reads stay outside the lock
             std::lock_guard<std::mutex> lock(g_mutex);
-            int pb2 = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0;
-            if (pb2) {
-                if (BtnMap* m = mapAt(pickMap(pb2, mods, heldOther(pb2)))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
-            }
+            if (BtnMap* m = mapAt(pickMap(pb2, mods, with2))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
         }
         if (!horizWheel && sa != 0) {
             clearPageWheel();
@@ -4207,7 +4197,6 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_APP_SPEEDCYC: OnSpeedCycle(); return 0;
-    case WM_APP_SEEN: if (g_ev.seen) g_ev.seen(); return 0;          // live tester (g_seen holds the code)
     case WM_APP_CAPTURED: if (g_ev.captured) g_ev.captured((int)wParam); return 0;
     case WM_APP_LEFTHINT: notifyNow(L"The left button can only be added with a modifier or another button held"); return 0;
     case WM_APP_TOGGLE: ToggleMaster(); return 0;
