@@ -20,7 +20,7 @@ struct FakeHost : Host {
     std::vector<Ev> log;
     std::vector<input_event> keys;        // EV_KEY on the pointer
     std::vector<Cmd> cmds;
-    int modState = 0, shakes = 0, captures = 0, lastCapture = 0, seens = 0;
+    int modState = 0, shakes = 0, captures = 0, lastCapture = 0, modsCalls = 0;
     void pointer(const input_event* ev, int n) override {
         writes++;
         CHECK(n > 0 && ev[n - 1].type == EV_SYN);          // every batch is a whole frame
@@ -41,10 +41,9 @@ struct FakeHost : Host {
             if (ev[i].type == EV_KEY && ev[i].code == KEY_LEFTCTRL) log.push_back({ g_t, 'c', ev[i].value });
     }
     void run(Cmd&& c) override { cmds.push_back(std::move(c)); }
-    int  mods() override { return modState; }
+    int  mods() override { modsCalls++; return modState; }
     void shake(double) override { shakes++; }
     void captured(int code) override { captures++; lastCapture = code; }
-    void seen() override { seens++; }
     void notify(const std::wstring&) override {}
     int acts(int a) const { int n = 0; for (auto& c : cmds) if (c.kind == Cmd::Act && c.a == a) n++; return n; }
 };
@@ -1353,8 +1352,93 @@ static void testRtPolicy() {
     CHECK(rt::isRealtimePolicy(sched_getscheduler(0)) == (sched_getscheduler(0) == SCHED_RR || sched_getscheduler(0) == SCHED_FIFO));
 }
 
+// The engine samples the modifiers outside its lock, only when tickNeedsMods() says a
+// frame reads them, and passes them to tick(). kModsUnknown (not sampled) must never
+// stop a glide or press Ctrl; the next frame decides.
+static void testModsSampling() {
+    {   // glide guard
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        CHECK(!core.tickNeedsMods());
+        core.onReport(wheel(-120), 0);
+        CHECK(core.tickNeedsMods());                        // a wheel glide: the guards read modifiers
+        const int asked = h.modsCalls;
+        core.tick(8, 8, 0);
+        core.tick(16, 8, kModsUnknown);
+        CHECK_EQ(h.modsCalls, asked);                       // a sampled or unknown value: Host::mods() isn't asked
+        CHECK(core.axV.rem != 0.0);                         // unknown never stops it
+        core.tick(24, 8, 1);                                // Ctrl went down mid-glide
+        CHECK(core.axV.rem == 0.0);
+        frames(core, 32, 300);
+        CHECK(!core.tickNeedsMods());                       // idle: nothing to sample
+    }
+    {   // zoom waits a frame for an unknown Ctrl instead of pressing ours blindly
+        BtnMap m; m.button = 4; m.scroll = 2;
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(120), 5);
+        CHECK(core.tickNeedsMods());
+        g_t = 8;  CHECK(core.tick(8, 8, kModsUnknown) == 0.0);   // still busy
+        CHECK(h.log.empty());                                     // no Ctrl, no wheel yet
+        g_t = 16; core.tick(16, 8, 0);                            // the user holds nothing: our Ctrl goes down
+        CHECK(!h.log.empty() && h.log.front().kind == 'c' && h.log.front().v == 1);
+        CHECK(!core.tickNeedsMods());                             // ours is down: no more asking
+        g_t = 25; core.tick(25, 9, kModsUnknown);
+        long w = 0; for (auto& e : h.log) if (e.kind == 'w') w += e.v;
+        CHECK_EQ(w, 120L);                                        // zoomed once Ctrl had led by 8 ms
+    }
+    {   // the user's own Ctrl: no virtual Ctrl at all
+        BtnMap m; m.button = 4; m.scroll = 2;
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), { m });
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(wheel(120), 5);
+        g_t = 8; core.tick(8, 8, 1);
+        CHECK(!h.log.empty() && h.log.front().kind == 'w');
+        for (auto& e : h.log) CHECK(e.kind != 'c');
+    }
+}
+
+static void testSwapSettings() {
+    FakeHost h; Core core(h);
+    Config a = baseCfg(); a.speedPx = 222;
+    std::vector<BtnMap> ma = backMap(2, 3, 25);
+    core.setSettings(a, ma);
+    Config b = baseCfg(); b.speedPx = 333;
+    std::vector<BtnMap> mb;
+    core.swapSettings(b, mb);
+    CHECK_EQ(core.cfg().speedPx, 333);
+    CHECK_EQ(b.speedPx, 222);                               // the old ones come back to be freed by the caller
+    CHECK_EQ(mb.size(), ma.size());
+}
+
+// The batch a locked pass fills: order kept, same-device writes merged, full means full.
+static void testOutBatch() {
+    auto mk = [](int code) { input_event e{}; e.type = EV_REL; e.code = (uint16_t)code; return e; };
+    static OutBatch b;                                      // ~12 KB: not on the stack
+    b.clear();
+    input_event p3[3] = { mk(1), mk(2), mk(3) }, p2[2] = { mk(4), mk(5) }, k2[2] = { mk(6), mk(7) }, p1[1] = { mk(8) };
+    CHECK(b.add(false, p3, 3) && b.add(false, p2, 2) && b.add(true, k2, 2) && b.add(false, p1, 1));
+    CHECK(b.add(false, p1, 0));                             // nothing to add is fine
+    std::vector<std::pair<bool, int>> runs; std::vector<int> codes;
+    b.each([&](bool kbd, const input_event* e, int n) { runs.push_back({ kbd, n }); for (int i = 0; i < n; i++) codes.push_back(e[i].code); });
+    CHECK_EQ(runs.size(), 3u);
+    CHECK(runs[0] == std::make_pair(false, 5) && runs[1] == std::make_pair(true, 2) && runs[2] == std::make_pair(false, 1));
+    for (int i = 0; i < 8; i++) CHECK_EQ(codes[i], i + 1);
+    b.clear();
+    int added = 0;
+    while (b.add(false, p1, 1)) added++;
+    CHECK_EQ(added, OutBatch::kWrites);                     // out of write slots before events
+    b.clear();
+    static input_event big[OutBatch::kEvents + 1];
+    CHECK(!b.add(false, big, OutBatch::kEvents + 1));
+    CHECK(b.add(false, big, OutBatch::kEvents));
+    CHECK(!b.add(true, big, 1));
+}
+
 int main() {
     testRtPolicy();
+    testModsSampling();
+    testSwapSettings();
+    testOutBatch();
     testWheelEmission();
     testGlideLeave();
     testZoomCtrl();

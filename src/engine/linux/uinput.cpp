@@ -41,7 +41,8 @@ static void setupKeyboard(int fd) {
 }
 
 bool VirtualDevices::open(std::string* err) {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<PiMutex> lp(pm_);
+    std::lock_guard<PiMutex> lk(km_);
     if (ptr_ >= 0) return true;
     ptr_ = createUinput(kPointerName, setupPointer);
     if (ptr_ < 0) { if (err) *err = std::strerror(errno); return false; }
@@ -55,14 +56,15 @@ bool VirtualDevices::open(std::string* err) {
 }
 
 void VirtualDevices::close() {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<PiMutex> lp(pm_);
+    std::lock_guard<PiMutex> lk(km_);
     for (int* fd : { &ptr_, &kbd_ })
         if (*fd >= 0) { ioctl(*fd, UI_DEV_DESTROY); ::close(*fd); *fd = -1; }
 }
 
-void VirtualDevices::write(bool pointer, const input_event* ev, int n) {
-    std::lock_guard<std::mutex> lk(m_);
-    const int fd = pointer ? ptr_ : kbd_;
+void VirtualDevices::write(PiMutex& m, const int& fdRef, const input_event* ev, int n) {
+    std::lock_guard<PiMutex> lk(m);
+    const int fd = fdRef;
     if (fd < 0 || n <= 0) return;           // closed (stop) or nothing to send
     const char* p = reinterpret_cast<const char*>(ev);
     size_t left = sizeof(input_event) * (size_t)n;

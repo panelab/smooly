@@ -97,14 +97,13 @@ public:
     void setMaster(bool on) override {
         (void)on;                  // the app has already set g_cfg.enabled
         refreshSnapshot();
-        std::lock_guard<std::mutex> lk(coreMx_);
-        core_.reset();
+        Pass p; CoreLock(*this, p)->reset();
     }
     void reloadAll() override {
-        { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }
+        { Pass p; CoreLock(*this, p)->reset(); }
         refreshSnapshot(); reapplyFront();
     }
-    void setCapture(bool on) override { std::lock_guard<std::mutex> lk(coreMx_); core_.setCapture(on); }
+    void setCapture(bool on) override { Pass p; CoreLock(*this, p)->setCapture(on); }
     void applyProfileRules() override {
         bool swapped;
         { std::lock_guard<std::mutex> lk(g_mutex); swapped = SwapProfile(g_rules.wanted()); }
@@ -119,37 +118,67 @@ public:
     void setStartup(bool on) override;
 
 private:
-    // ---- Host (called by Core under coreMx_) ----
-    void pointer(const input_event* ev, int n) override { out_->pointer(ev, n); }
-    void keyboard(const input_event* ev, int n) override { out_->keyboard(ev, n); }
-    void run(Cmd&& c) override {
-        {
-            std::lock_guard<std::mutex> lk(qMx_);
-            if (q_.size() >= 256 && c.kind == Cmd::Act) return;   // a runaway spin: drop, never block
-            q_.push_back(std::move(c));
-        }
-        qCv_.notify_one();
-    }
+    // ---- Host: called by Core, always inside a CoreLock ----
+    // Nothing here writes, posts or wakes anything while coreMx_ is held: it all lands in
+    // the lock holder's Pass and goes out once the lock is released (CoreLock's end).
+    void pointer(const input_event* ev, int n) override { emit(false, ev, n); }
+    void keyboard(const input_event* ev, int n) override { emit(true, ev, n); }
+    void run(Cmd&& c) override { pass_->cmds.push_back(std::move(c)); }
+    // Only onReport asks (a press or a notch), so only on the input thread, which is the
+    // one thread that changes kbds_: it reads the list without a lock. The frame thread
+    // samples with sampleMods() before taking coreMx_ and passes the result to tick().
     int mods() override {
         int m = actions_ ? actions_->heldMods() : 0;
-        std::lock_guard<std::mutex> lk(kbMx_);
         for (int fd : kbds_) m |= keyboardMods(fd);
         return m;
     }
-    void shake(double holdMs) override {
-        if (!effect_.joinable()) return;
-        { std::lock_guard<std::mutex> lk(fxMx_); fxUntil_ = std::max(fxUntil_, monoMs() + holdMs); }
-        fxCv_.notify_one();
-    }
-    void captured(int code) override { if (ev_.captured) ev_.captured(code); }
-    void seen() override { if (ev_.seen) ev_.seen(); }
-    void notify(const std::wstring& t) override { if (ev_.notify) ev_.notify(t); }
+    void shake(double holdMs) override { pass_->shakeMs = std::max(pass_->shakeMs, holdMs); }
+    void captured(int code) override { if (pass_->ncap < 8) pass_->captured[pass_->ncap++] = code; }
+    void notify(const std::wstring& t) override { pass_->note = t; pass_->hasNote = true; }
+
+    // What one locked pass through Core produced (Host calls), delivered after the lock.
+    struct Pass {
+        OutBatch out;
+        std::vector<Cmd> cmds;
+        int captured[8]; int ncap = 0;
+        std::wstring note; bool hasNote = false;
+        double shakeMs = 0.0;
+        Pass() { cmds.reserve(16); }
+        void clear() { out.clear(); cmds.clear(); ncap = 0; hasNote = false; shakeMs = 0.0; }
+    };
+    // Holds coreMx_ for one pass. On the way out it takes outMx_ before letting go of
+    // coreMx_ and makes the uinput writes after: the other real-time thread can run Core
+    // while this one writes, and writes still leave in the order Core made them.
+    class CoreLock {
+    public:
+        CoreLock(LinuxEngine& e, Pass& p) : e_(e), p_(p), lk_(e.coreMx_) { p_.clear(); e_.pass_ = &p_; }
+        ~CoreLock() { e_.pass_ = nullptr; e_.deliver(lk_, p_); }
+        Core* operator->() { return &e_.core_; }
+        CoreLock(const CoreLock&) = delete;
+        CoreLock& operator=(const CoreLock&) = delete;
+    private:
+        LinuxEngine& e_; Pass& p_; std::unique_lock<PiMutex> lk_;
+    };
+    Pass* pass_ = nullptr;                      // the coreMx_ holder's
+    Pass inPass_, framePass_;                   // the input and frame threads' own, reused
+    std::atomic<bool> frameWantsMods_{false};   // the next tick reads the modifiers
+    // Write order between passes. PI: mostly the two real-time threads, but the app and the
+    // event threads deliver their (rare) passes through it too.
+    PiMutex outMx_;
+    void emit(bool kbd, const input_event* ev, int n);
+    void deliver(std::unique_lock<PiMutex>& core, Pass& p);
+    void enqueue(Cmd&& c);
+    void shakeNow(double holdMs);
+    int sampleMods();
 
     // ---- state ----
     EngineEvents ev_;
     std::shared_ptr<VirtualDevices> out_ = std::make_shared<VirtualDevices>();
     std::shared_ptr<Actions> actions_;
-    std::mutex coreMx_;
+    // Core's state. PI: the real-time input and frame threads share it with the app,
+    // Hyprland's and X11's event threads and the action thread (settings, the app in
+    // front, capture, status), any of which can be preempted while holding it.
+    PiMutex coreMx_;
     Core core_;
     std::atomic<bool> running_{false};
     bool hyprland_ = false;
@@ -169,7 +198,7 @@ private:
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
 
     // Why mice aren't driven (access.h): nodes we may not open, mice another program holds,
-    // and what the app is told about it. Written by start() and the input thread.
+    // and what the app is told about it. Written by start() and the aux thread.
     std::mutex accMx_;
     std::map<std::string, std::string> deniedMice_, busyMice_;   // path -> name
     std::set<std::string> deniedKbds_;
@@ -208,7 +237,10 @@ private:
     void raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name);
     void auxLoop();
 
-    std::mutex qMx_; std::condition_variable qCv_; std::deque<Cmd> q_;
+    // The action thread's queue. PI: the real-time threads push, the normal action thread
+    // pops. It waits on qfd_ (an eventfd), so a push never waits for it to wake.
+    PiMutex qMx_; std::deque<Cmd> q_; int qfd_ = -1;
+    std::atomic<bool> workerStop_{false};       // set once everything left to release is queued
     std::mutex stopMx_; std::condition_variable stopCv_;
     std::atomic<int> hyprFd_{-1};
     std::unique_ptr<X11Focus> x11focus_;
@@ -244,6 +276,44 @@ private:
     }
 };
 
+// ---- Core passes ----------------------------------------------------------------------
+void LinuxEngine::emit(bool kbd, const input_event* ev, int n) {
+    if (pass_->out.add(kbd, ev, n)) return;
+    // Full (a long burst in one read): send what is queued first, so the order holds.
+    pass_->out.each([&](bool k, const input_event* e, int m) { k ? out_->keyboard(e, m) : out_->pointer(e, m); });
+    pass_->out.clear();
+    if (!pass_->out.add(kbd, ev, n)) kbd ? out_->keyboard(ev, n) : out_->pointer(ev, n);
+}
+
+void LinuxEngine::deliver(std::unique_lock<PiMutex>& core, Pass& p) {
+    if (!p.out.empty()) {
+        std::lock_guard<PiMutex> order(outMx_);
+        core.unlock();
+        p.out.each([&](bool k, const input_event* e, int m) { k ? out_->keyboard(e, m) : out_->pointer(e, m); });
+    } else {
+        core.unlock();
+    }
+    for (Cmd& c : p.cmds) enqueue(std::move(c));
+    for (int i = 0; i < p.ncap; i++) if (ev_.captured) ev_.captured(p.captured[i]);
+    if (p.hasNote && ev_.notify) ev_.notify(p.note);
+    if (p.shakeMs > 0.0) shakeNow(p.shakeMs);
+}
+
+void LinuxEngine::shakeNow(double holdMs) {
+    if (!effect_.joinable()) return;
+    { std::lock_guard<std::mutex> lk(fxMx_); fxUntil_ = std::max(fxUntil_, monoMs() + holdMs); }
+    fxCv_.notify_one();
+}
+
+// Frame thread, outside coreMx_. kbMx_ keeps a keyboard the input thread is detaching
+// from being asked after it closed.
+int LinuxEngine::sampleMods() {
+    int m = actions_ ? actions_->heldMods() : 0;
+    std::lock_guard<std::mutex> lk(kbMx_);
+    for (int fd : kbds_) m |= keyboardMods(fd);
+    return m;
+}
+
 // ---- start / stop ---------------------------------------------------------------------
 static const wchar_t* kAccessHelp =
     L" Add yourself to the input group (sudo usermod -aG input $USER, then log out and back in), and install "
@@ -273,6 +343,7 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     epfd_ = epoll_create1(EPOLL_CLOEXEC);
     stopfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     framefd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    qfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     auxfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     hpfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     inofd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -325,11 +396,13 @@ void LinuxEngine::stop() {
     if (aux_.joinable()) aux_.join();
     signalFd(stopfd_);
     if (input_.joinable()) input_.join();
-    { std::lock_guard<std::mutex> lk(coreMx_); core_.reset(); }      // queues the release of anything held
+    { Pass p; CoreLock(*this, p)->reset(); }      // queues the release of anything held
     signalFd(framefd_);
     if (frame_.joinable()) frame_.join();
-    { std::lock_guard<std::mutex> lk(qMx_); } qCv_.notify_all();
+    workerStop_ = true;                     // everything to release is queued now
+    signalFd(qfd_);
     if (worker_.joinable()) worker_.join();
+    workerStop_ = false;
     if (actions_) actions_->releaseHeld();
     { std::lock_guard<std::mutex> lk(stopMx_); } stopCv_.notify_all();
     if (int fd = hyprFd_.load(); fd >= 0) ::shutdown(fd, SHUT_RDWR);
@@ -356,7 +429,7 @@ void LinuxEngine::stop() {
     out_->close();
     rt::forget(inputTid_.exchange(0)); rt::forget(frameTid_.exchange(0));
     inputWantsRt_ = false; frameWantsRt_ = false;
-    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_, &hpfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_, &hpfd_, &qfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
     lastReportMs_ = 0.0;
 }
@@ -482,7 +555,7 @@ LinuxEngine::HpRes LinuxEngine::detach(Dev* d) {
         devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
     }
     if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); r.closeFd = fd; }
-    if (r.grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.onDeviceRemoved(devId); }   // its release will never come
+    if (r.grabbed) CoreLock(*this, inPass_)->onDeviceRemoved(devId);   // its release will never come
     return r;
 }
 
@@ -696,12 +769,12 @@ bool LinuxEngine::readDevice(Dev* d) {
         {
             // Process one read() batch atomically against frameLoop(), keeping button timers on
             // readNow (same clock as tick) while passing kernel monotonic evMs for motion velocity.
-            std::lock_guard<std::mutex> lk(coreMx_);
+            CoreLock core(*this, inPass_);
             for (int i = 0; i < n; i++) {
                 if (!d->rd.feed(buf[i])) continue;
                 // The mouse in use decides the device profile.
                 int prof = d->prof.load(std::memory_order_relaxed);
-                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; run(std::move(c)); }
+                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; inPass_.cmds.push_back(std::move(c)); }
                 double ts = readNow;
                 if (d->monoClock && (buf[i].time.tv_sec != 0 || buf[i].time.tv_usec != 0)) {
                     const double evMs = buf[i].time.tv_sec * 1e3 + buf[i].time.tv_usec / 1e3;
@@ -710,9 +783,11 @@ bool LinuxEngine::readDevice(Dev* d) {
                 if (ts < lastReportMs_) ts = lastReportMs_;
                 lastReportMs_ = ts;
                 d->rd.rep.evMs = ts;
-                if (core_.onReport(d->rd.rep, readNow, d->id)) anyWake = true;
+                if (core->onReport(d->rd.rep, readNow, d->id)) anyWake = true;
                 d->rd.rep.clear();
             }
+            // A glide or a zoom this started reads the modifiers on its first frame.
+            if (anyWake && core->tickNeedsMods()) frameWantsMods_.store(true, std::memory_order_relaxed);
         }
         if (anyWake) signalFd(framefd_);
         if (r < (ssize_t)sizeof buf) return true;  // drained: epoll will say when there is more
@@ -731,8 +806,16 @@ void LinuxEngine::frameLoop() {
         // glide starts the moment the notch arrives instead of one frame later.
         double dt = wasParked ? frameMs : std::min(now - prev, 100.0);
         prev = now;
+        // Modifiers only while a glide or a zoom needs them, and sampled before taking
+        // coreMx_: one EVIOCGKEY per keyboard is never done under the lock.
+        const int mods = frameWantsMods_.load(std::memory_order_relaxed) ? sampleMods() : kModsUnknown;
         double wait;
-        { std::lock_guard<std::mutex> lk(coreMx_); wait = core_.tick(now, dt); core_.parked = wait != 0.0; }
+        {
+            CoreLock core(*this, framePass_);
+            wait = core->tick(now, dt, mods);
+            core->parked = wait != 0.0;
+            frameWantsMods_.store(core->tickNeedsMods(), std::memory_order_relaxed);
+        }
         pollfd pf{ framefd_, POLLIN, 0 };
         if (wait == 0.0) {
             // Pace to an absolute deadline so frames go out evenly spaced.
@@ -754,16 +837,27 @@ void LinuxEngine::frameLoop() {
 }
 
 // ---- action thread --------------------------------------------------------------------
+void LinuxEngine::enqueue(Cmd&& c) {
+    {
+        std::lock_guard<PiMutex> lk(qMx_);
+        if (q_.size() >= 256 && c.kind == Cmd::Act) return;   // a runaway spin: drop, never block
+        q_.push_back(std::move(c));
+    }
+    signalFd(qfd_);
+}
+
 void LinuxEngine::workerLoop() {
-    std::unique_lock<std::mutex> lk(qMx_);
     for (;;) {
-        qCv_.wait(lk, [&] { return !q_.empty() || !running_; });
-        if (q_.empty()) return;                  // stopping, and everything is released
-        Cmd c = std::move(q_.front()); q_.pop_front();
-        bool stopping = !running_;
-        lk.unlock();
-        execute(c, stopping);
-        lk.lock();
+        Cmd c; bool have = false, stopping;
+        {
+            std::lock_guard<PiMutex> lk(qMx_);
+            if (!q_.empty()) { c = std::move(q_.front()); q_.pop_front(); have = true; }
+            stopping = !running_;
+        }
+        if (have) { execute(c, stopping); continue; }
+        if (workerStop_) return;                 // stopping, and everything is released
+        pollfd pf{ qfd_, POLLIN, 0 };
+        if (poll(&pf, 1, -1) > 0) drainFd(qfd_);
     }
 }
 
@@ -784,7 +878,7 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
         { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.enabled = !g_cfg.enabled; on = g_cfg.enabled != 0; ps = BuildSave(); }
         WriteSave(ps);
         refreshSnapshot();
-        notify(on ? L"smooly is back on" : L"smooly is paused");
+        if (ev_.notify) ev_.notify(on ? L"smooly is back on" : L"smooly is paused");
         if (ev_.settingsChangedByEngine) ev_.settingsChangedByEngine();
         break;
     }
@@ -817,8 +911,8 @@ void LinuxEngine::refreshSnapshot() {
             for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
     }
     fxFactor_ = c.shakeZoom / 100.0;
-    std::lock_guard<std::mutex> lk(coreMx_);
-    core_.setSettings(std::move(c), std::move(m));
+    { Pass p; CoreLock(*this, p)->swapSettings(c, m); }
+    // c and m hold the old settings now: freed here, after the lock.
 }
 
 // The window in front changed (or the Apps list did): exclusions and the app's profile.
@@ -843,9 +937,9 @@ void LinuxEngine::applyFront(const std::string& cls, const std::string& title) {
         if (!wc.empty()) lastApp_ = wc;
     }
     {
-        std::lock_guard<std::mutex> lk(coreMx_);
-        core_.setExcl(flags);
-        if (moved) core_.stopGlide();           // momentum never carries into another window
+        Pass p; CoreLock core(*this, p);
+        core->setExcl(flags);
+        if (moved) core->stopGlide();           // momentum never carries into another window
     }
     if (swapped && ev_.profileChanged) ev_.profileChanged();
     if (moved && !wc.empty() && ev_.frontApp) ev_.frontApp(wc);
@@ -1092,7 +1186,7 @@ std::wstring LinuxEngine::status() {
     if (!frontCls_.empty()) st += L" In front: " + fromUtf8(frontCls_) + L".";
     else if (!hyprland_ && !x11focus_) st += L" The app in front isn't visible to smooly on this desktop, so app rules don't apply.";
     {
-        std::lock_guard<std::mutex> lk2(coreMx_);
+        std::lock_guard<PiMutex> lk2(coreMx_);
         if (!core_.cfg().enabled) st += L" Paused.";
     }
     return st;

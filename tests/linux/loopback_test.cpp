@@ -283,7 +283,19 @@ int main() {
         std::vector<Frame> f; collectFrames(sink, 600, &f);
     }
 
-    // 3c. Hotplug while moving: other devices appearing and going (a dock, a receiver
+    // 3c. Motion while a glide runs: the frame thread ticks and writes every frame, and
+    // must not hold the pointer up.
+    {
+        std::vector<double> l;
+        for (int round = 0; round < 4; round++) {
+            emit(src, { ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120) });
+            for (int i = 0; i < 60; i++) { double v = roundTrip(src, sink); if (v >= 0) l.push_back(v); usleep(1500); }
+        }
+        printLatency("motion latency during a glide", l);
+        std::vector<Frame> f; collectFrames(sink, 1200, &f);
+    }
+
+    // 3d. Hotplug while moving: other devices appearing and going (a dock, a receiver
     // waking) must not hold up the grabbed mouse.
     {
         std::vector<double> l;
