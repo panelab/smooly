@@ -35,6 +35,10 @@ extern std::atomic<int>     g_exclGen;      // bumped whenever the Apps list cha
 inline int clampIdx(int v, int n, int def) { return (v >= 0 && v < n) ? v : def; }
 
 std::wstring cfgDir();                      // created on first use
+// Cursor themes smooly draws from its vectors or downloads, one folder per theme (Windows
+// %LOCALAPPDATA%\smooly\cursors: machine-local, rebuilt if lost). Under SMOOLY_HOME it is
+// SMOOLY_HOME/cursors-cache, so tests never touch the real one. Created on first use.
+std::wstring cursorCacheDir();
 std::wstring cfgPath();                     // config.ini
 std::wstring profPath(int id);
 std::wstring profileName(int id);
