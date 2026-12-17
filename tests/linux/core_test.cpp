@@ -461,6 +461,30 @@ static void testButtons() {
         core.onReport(hwheel(-120), 20);
         CHECK_EQ(h.lastCapture, 6);
     }
+    {   // Capture mode, left and right: a plain click stays the app's (the field explains it),
+        // a modifier or a chord makes it a combination to add, as on Windows and macOS.
+        FakeHost h; Core core(h); core.setSettings(baseCfg(), {});
+        core.setCapture(true);
+        h.modState = 0;
+        core.onReport(button(BTN_LEFT, 1), 0); core.onReport(button(BTN_LEFT, 0), 5);
+        CHECK_EQ(h.captures, 0);
+        CHECK_EQ((int)h.keys.size(), 2);                     // passed through
+        h.modState = 1;                                      // Ctrl
+        core.onReport(button(BTN_LEFT, 1), 10);
+        CHECK_EQ(h.captures, 1);
+        CHECK_EQ(h.lastCapture, 1 | (1 << 4));
+        core.onReport(button(BTN_LEFT, 0), 20);
+        CHECK_EQ(h.lastCapture, 1 | (1 << 4) | kCapUp);
+        CHECK_EQ((int)h.keys.size(), 2);                     // neither half reached the app
+        h.modState = 0;
+        core.onReport(button(BTN_LEFT, 1), 30);              // plain left held: native...
+        core.onReport(button(BTN_RIGHT, 1), 40);             // ...so Right is the chord Left + Right
+        CHECK_EQ(h.lastCapture, 2 | (1 << 8));
+        core.onReport(button(BTN_RIGHT, 0), 50);
+        CHECK_EQ(h.lastCapture, 2 | (1 << 8) | kCapUp);
+        core.onReport(button(BTN_LEFT, 0), 60);
+        CHECK_EQ((int)h.keys.size(), 4);                     // only the plain left press and release
+    }
     {   // Debounce: a bounce within the window is dropped with its release.
         FakeHost h; Core core(h);
         Config c = baseCfg(); c.debounce = 1;                // 35 ms

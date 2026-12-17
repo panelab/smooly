@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <atomic>
+#include <mutex>
 #include <poll.h>
 #include <sched.h>
 #include <set>
@@ -23,6 +24,8 @@
 #include <vector>
 
 static const char* kSource = "smooly loopback mouse";
+static std::mutex g_capMx;
+static std::vector<int> g_capCodes;   // EngineEvents::captured, from the engine's thread
 
 static double nowMs() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -179,6 +182,7 @@ int main() {
 
     auto engine = smooly::createEngine();
     smooly::EngineEvents evs;
+    evs.captured = [](int code) { std::lock_guard<std::mutex> lk(g_capMx); g_capCodes.push_back(code); };
     std::wstring err;
     if (!engine->start(evs, &err)) { std::printf("skipped: %ls\n", err.c_str()); close(src); return 77; }
 
@@ -307,6 +311,36 @@ int main() {
         }
         printLatency("motion latency while devices come and go", l);
         usleep(1000000);              // the engine reports the access state once a hotplug burst settles
+    }
+
+    // 3e. Capture mode (the Buttons page's "+" field): a Back press is reported, not
+    // passed on, followed by its drag, wheel and release.
+    {
+        g_capCodes.clear();
+        engine->setCapture(true);
+        while (read(sink, buf, sizeof buf) > 0) {}
+        emit(src, { ev(EV_KEY, BTN_SIDE, 1) });
+        emit(src, { ev(EV_REL, REL_X, 20) });
+        emit(src, { ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120) });
+        emit(src, { ev(EV_KEY, BTN_SIDE, 0) });
+        usleep(100000);
+        int leaked = 0;
+        for (ssize_t r; (r = read(sink, buf, sizeof buf)) > 0;)
+            for (ssize_t k = 0; k < r / (ssize_t)sizeof(input_event); k++) if (buf[k].type == EV_KEY && buf[k].code == BTN_SIDE) leaked++;
+        engine->setCapture(false);
+        std::vector<int> got;
+        { std::lock_guard<std::mutex> lk(g_capMx); got = g_capCodes; }
+        std::printf("capture: %zu codes:", got.size());
+        for (int c : got) std::printf(" 0x%x", c);
+        std::printf("\n");
+        CHECK_EQ(leaked, 0);
+        CHECK(got.size() == 4);
+        if (got.size() == 4) {
+            CHECK_EQ(got[0], 4);
+            CHECK_EQ(got[1], 4 | kCapDrag);
+            CHECK_EQ(got[2], 4 | kCapScroll);
+            CHECK_EQ(got[3], 4 | kCapUp);
+        }
     }
 
     // 4. Idle: with nothing moving, the engine's threads don't wake at all.
