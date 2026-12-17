@@ -7,11 +7,14 @@
 #include "check.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/uinput.h>
+#include <atomic>
 #include <poll.h>
+#include <sched.h>
 #include <set>
 #include <string>
 #include <sys/ioctl.h>
@@ -54,6 +57,83 @@ static void emit(int fd, std::initializer_list<input_event> evs) {
     ssize_t r = write(fd, v.data(), v.size() * sizeof(input_event)); (void)r;
 }
 static input_event ev(int type, int code, int value) { input_event e{}; e.type = (uint16_t)type; e.code = (uint16_t)code; e.value = value; return e; }
+static double evMs(const input_event& e) { return e.time.tv_sec * 1e3 + e.time.tv_usec / 1e3; }
+static double pct(std::vector<double> v, int p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, v.size() * (size_t)p / 100)];
+}
+
+// One move through the engine, in ms (-1: never arrived): from just before the source
+// write to the kernel's timestamp on the engine's output (both CLOCK_MONOTONIC), so how
+// fast this test thread wakes up to read it doesn't count.
+static double roundTrip(int src, int sink) {
+    input_event buf[256];
+    const double t0 = nowMs();
+    emit(src, { ev(EV_REL, REL_X, 3) });
+    while (nowMs() - t0 < 500) {
+        pollfd pf{ sink, POLLIN, 0 };
+        poll(&pf, 1, 100);
+        ssize_t r = read(sink, buf, sizeof buf);
+        for (ssize_t k = 0; k < r / (ssize_t)sizeof(input_event); k++)
+            if (buf[k].type == EV_REL && buf[k].code == REL_X) return std::max(0.0, evMs(buf[k]) - t0);
+    }
+    return -1.0;
+}
+static void printLatency(const char* what, const std::vector<double>& lat) {
+    std::printf("%s: median %.3f ms, p99 %.3f ms, max %.3f ms (%zu moves)\n", what, pct(lat, 50), pct(lat, 99), pct(lat, 100), lat.size());
+}
+
+// Read wheel frames from the sink for `ms`, with their kernel timestamps (CLOCK_MONOTONIC).
+struct Frame { double t; int v; };
+static void collectFrames(int sink, double ms, std::vector<Frame>* out) {
+    input_event buf[256];
+    const double until = nowMs() + ms;
+    while (nowMs() < until) {
+        pollfd pf{ sink, POLLIN, 0 };
+        poll(&pf, 1, 20);
+        for (ssize_t r; (r = read(sink, buf, sizeof buf)) > 0;)
+            for (ssize_t k = 0; k < r / (ssize_t)sizeof(input_event); k++)
+                if (buf[k].type == EV_REL && buf[k].code == REL_WHEEL_HI_RES) out->push_back({ evMs(buf[k]), buf[k].value });
+    }
+}
+// Frame spacing while a glide moves fast enough to send something every frame (|v| >= 4 on
+// both sides): the typical period, the worst deviation from it, and frames that came late
+// by half a period or more (a dropped or slipped frame).
+static void printPacing(const char* what, const std::vector<Frame>& f) {
+    std::vector<double> iv;
+    for (size_t i = 1; i < f.size(); i++)
+        if (std::abs(f[i].v) >= 4 && std::abs(f[i - 1].v) >= 4) iv.push_back(f[i].t - f[i - 1].t);
+    if (iv.size() < 4) { std::printf("%s: too few frames (%zu)\n", what, iv.size()); return; }
+    const double med = pct(iv, 50);
+    std::vector<double> dev; int late = 0;
+    for (double d : iv) { dev.push_back(std::fabs(d - med)); if (d > med * 1.5) late++; }
+    std::printf("%s: period %.3f ms (%.2f Hz), jitter p99 %.3f ms, max %.3f ms, %d of %zu frames late\n",
+                what, med, 1000.0 / med, pct(dev, 99), pct(dev, 100), late, iv.size());
+}
+
+// Scheduling policy of every engine thread (rtkit grants SCHED_RR | SCHED_RESET_ON_FORK).
+static void printPolicies(pid_t skip) {
+    int rr = 0, other = 0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (dirent* de = readdir(d)) {
+            if (de->d_name[0] == '.' || atoi(de->d_name) == skip) continue;
+            int p = sched_getscheduler(atoi(de->d_name));
+            if (p < 0) continue;
+            if ((p & ~SCHED_RESET_ON_FORK) == SCHED_RR || (p & ~SCHED_RESET_ON_FORK) == SCHED_FIFO) rr++; else other++;
+        }
+        closedir(d);
+    }
+    std::printf("engine threads: %d real-time, %d normal\n", rr, other);
+}
+
+// Busy threads at normal priority on every core, the way a compile or a game loads the CPU.
+struct Load {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> t;
+    explicit Load(unsigned n) { for (unsigned i = 0; i < n; i++) t.emplace_back([this] { volatile unsigned long x = 0; while (!stop.load(std::memory_order_relaxed)) x = x + 1; }); }
+    ~Load() { stop = true; for (auto& th : t) th.join(); }
+};
 
 // Voluntary + involuntary context switches of this process's threads except `skip`.
 static long long ctxSwitches(pid_t skip) {
@@ -118,27 +198,21 @@ int main() {
     int sink = open(sinkPath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     CHECK(sink >= 0);
     if (!grabbed || sink < 0) { engine->stop(); return finish("linux_loopback"); }
+    { int clk = CLOCK_MONOTONIC; ioctl(sink, EVIOCSCLOCKID, &clk); }
     input_event buf[256];
     usleep(100000);
     while (read(sink, buf, sizeof buf) > 0) {}
 
+    printPolicies((pid_t)getpid());
     // 1. Motion passes straight through: latency from the source write to the sink read.
     std::vector<double> lat;
     for (int i = 0; i < 300; i++) {
-        double t0 = nowMs();
-        emit(src, { ev(EV_REL, REL_X, 3) });
-        bool got = false;
-        while (!got && nowMs() - t0 < 500) {
-            pollfd pf{ sink, POLLIN, 0 };
-            poll(&pf, 1, 100);
-            ssize_t r = read(sink, buf, sizeof buf);
-            for (ssize_t k = 0; k < r / (ssize_t)sizeof(input_event); k++) if (buf[k].type == EV_REL && buf[k].code == REL_X) got = true;
-        }
-        CHECK(got);
-        lat.push_back(nowMs() - t0);
+        double l = roundTrip(src, sink);
+        CHECK(l >= 0);
+        lat.push_back(l);
     }
     std::sort(lat.begin(), lat.end());
-    std::printf("motion passthrough latency (source write -> sink read, 300 moves): median %.3f ms, p99 %.3f ms, max %.3f ms\n",
+    std::printf("motion passthrough latency (source write -> engine output, 300 moves): median %.3f ms, p99 %.3f ms, max %.3f ms\n",
                 lat[lat.size() / 2], lat[lat.size() * 99 / 100], lat.back());
 
     // 2. A plain middle click passes through untouched.
@@ -152,6 +226,7 @@ int main() {
 
     // 3. Three detents become a smooth glide adding up to exactly 3 * speedPx.
     long hi = 0, lo = 0, frames = 0;
+    std::vector<Frame> glide;
     double first = -1, last = 0, start = nowMs();
     for (int d = 0; d < 3; d++) {
         emit(src, { ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120) });
@@ -162,6 +237,7 @@ int main() {
             for (ssize_t r; (r = read(sink, buf, sizeof buf)) > 0;)
                 for (ssize_t k = 0; k < r / (ssize_t)sizeof(input_event); k++) {
                     if (buf[k].type == EV_REL && buf[k].code == REL_WHEEL_HI_RES) {
+                        glide.push_back({ evMs(buf[k]), buf[k].value });
                         hi += buf[k].value; frames++;
                         if (first < 0) first = nowMs() - start;
                         last = nowMs() - start;
@@ -186,6 +262,40 @@ int main() {
     CHECK_EQ(lo, -3L);
     CHECK(frames > 10);              // smoothed, not passed through
     CHECK(first >= 0 && first < 20); // the glide starts within about a frame
+    printPacing("glide pacing", glide);
+
+    // 3b. The same under load: every core busy at normal priority. Motion and frames
+    // should still go out on time when the input and frame threads are real-time.
+    {
+        Load load(std::max(1u, std::thread::hardware_concurrency()));
+        usleep(100000);
+        std::vector<double> l;
+        for (int i = 0; i < 150; i++) { double v = roundTrip(src, sink); if (v >= 0) l.push_back(v); usleep(2000); }
+        printLatency("motion latency, all cores busy", l);
+        std::vector<Frame> f;
+        emit(src, { ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120) });
+        collectFrames(sink, 300, &f);
+        emit(src, { ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120) });
+        collectFrames(sink, 900, &f);
+        printPacing("glide pacing, all cores busy", f);
+    }
+    {   // let the loaded glide finish
+        std::vector<Frame> f; collectFrames(sink, 600, &f);
+    }
+
+    // 3c. Hotplug while moving: other devices appearing and going (a dock, a receiver
+    // waking) must not hold up the grabbed mouse.
+    {
+        std::vector<double> l;
+        for (int round = 0; round < 8; round++) {
+            int extra = smooly::lnx::createUinput("smooly loopback churn", setupSource, BUS_USB);
+            for (int i = 0; i < 15; i++) { double v = roundTrip(src, sink); if (v >= 0) l.push_back(v); usleep(1000); }
+            if (extra >= 0) { ioctl(extra, UI_DEV_DESTROY); close(extra); }
+            for (int i = 0; i < 15; i++) { double v = roundTrip(src, sink); if (v >= 0) l.push_back(v); usleep(1000); }
+        }
+        printLatency("motion latency while devices come and go", l);
+        usleep(200000);
+    }
 
     // 4. Idle: with nothing moving, the engine's threads don't wake at all.
     usleep(300000);
