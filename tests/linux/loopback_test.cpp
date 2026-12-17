@@ -294,7 +294,7 @@ int main() {
             for (int i = 0; i < 15; i++) { double v = roundTrip(src, sink); if (v >= 0) l.push_back(v); usleep(1000); }
         }
         printLatency("motion latency while devices come and go", l);
-        usleep(200000);
+        usleep(1000000);              // the engine reports the access state once a hotplug burst settles
     }
 
     // 4. Idle: with nothing moving, the engine's threads don't wake at all.

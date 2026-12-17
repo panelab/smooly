@@ -2,8 +2,9 @@
 // works the same under X11 and every Wayland compositor.
 //
 // Threads, each blocked in the kernel while there is nothing to do (0 wakeups at idle):
-//   input   epoll over the grabbed mice + inotify on /dev/input + a stop eventfd. Reads a
-//           report, runs it through Core (motion goes straight back out), done.
+//   input   epoll over the grabbed mice + a hotplug eventfd + a stop eventfd. Reads a
+//           report, runs it through Core (motion goes straight back out), done. Hotplug
+//           work reaches it ready to use: it only grabs a new mouse and adds it to epoll.
 //   frame   the wheel glide / hold timers. Parked on an eventfd while nothing is in
 //           flight; runs at the display's frame rate only while an axis is moving.
 //   action  everything slow: key combos, Hyprland IPC, starting programs, settings writes.
@@ -11,7 +12,9 @@
 //   x11     the same for X11 (_NET_ACTIVE_WINDOW), when there is no Hyprland.
 //   effect  shake to locate: grows the pointer along a bezier curve (Hyprland only), parked until a shake.
 //   aux     normal priority helper for what the real-time threads must never wait on: the
-//           rtkit request that makes them real-time (busctl). Parked on an eventfd.
+//           rtkit request that makes them real-time (busctl), and hotplug (inotify on
+//           /dev/input: opening and probing new nodes, the access problem report). Parked
+//           in poll() on inotify and an eventfd.
 #include "engine.h"
 #include "store.h"
 #include "ini.h"
@@ -26,6 +29,7 @@
 #include "ease.h"
 #include "shakecursor.h"
 #include "rt.h"
+#include "pimutex.h"
 
 #include <algorithm>
 #include <cctype>
@@ -71,6 +75,7 @@ struct Dev {
     int fd = -1;
     bool grabbed = false;
     bool monoClock = false;
+    bool want = false;             // a mouse to grab (wantMouse), decided when it was probed
     ReportReader rd;
     std::atomic<int> prof{-1};     // profile its device: rule asks for (-1 none)
 };
@@ -127,7 +132,7 @@ private:
     }
     int mods() override {
         int m = actions_ ? actions_->heldMods() : 0;
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<std::mutex> lk(kbMx_);
         for (int fd : kbds_) m |= keyboardMods(fd);
         return m;
     }
@@ -150,10 +155,16 @@ private:
     bool hyprland_ = false;
     std::atomic<int> frameHz_{kFrameHz};
 
-    std::mutex devMx_;                          // devs_ / kbds_ structure (the input thread is the only writer)
+    // devs_ structure. The input thread is the only writer (start() before it runs); the
+    // app reads it for mice() and status(). PI: the input thread takes it on a hotplug,
+    // and a preempted app thread holding it would otherwise freeze the pointer.
+    PiMutex devMx_;
     std::vector<std::unique_ptr<Dev>> devs_;
-    std::vector<int> kbds_;                     // nodes asked for modifier state
-    uint32_t nextDevId_ = 1;                    // monotonic id per opened device (start / input thread)
+    // Keyboard nodes asked for modifier state. Written by the input thread under kbMx_;
+    // both real-time threads read it, so no priority inheritance is needed.
+    std::mutex kbMx_;
+    std::vector<int> kbds_;
+    std::atomic<uint32_t> nextDevId_{1};        // monotonic id per opened device
     double lastReportMs_ = 0.0;                 // input thread: monotonic floor for kernel event timestamps
     int curDevProf_ = -1;                       // input thread: the profile the mouse in use asked for
 
@@ -168,9 +179,28 @@ private:
     void forgetAccess(const std::string& path);
     void noteDenied(const std::string& path, int err);
     void updateProblem();
+    double problemDue_ = 0;                     // aux thread: when to recompute it after a hotplug burst
 
-    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1, auxfd_ = -1;
-    char stopTag_ = 0, inoTag_ = 0;
+    // Hotplug, across threads. The aux thread opens and probes a new node (discover) and
+    // queues it; the input thread grabs it and adds it to epoll (attach), or takes one out
+    // (detach), and queues back what happened for the aux thread to report.
+    struct HpReq { std::unique_ptr<Dev> dev; std::string gone; };    // a device to attach, or a path that went away
+    // closeFd: a node the input thread is done with. close() on an evdev fd waits out an RCU
+    // grace period in the kernel (evdev_detach_client -> synchronize_rcu, often several ms),
+    // so the aux thread closes it.
+    struct HpRes { std::string path, name; bool mouse = false, grabbed = false, busy = false, removed = false; int closeFd = -1; };
+    PiMutex hpMx_;                               // aux (normal) <-> input (real-time)
+    std::vector<HpReq> hpIn_;
+    std::vector<HpRes> hpOut_;
+    std::unique_ptr<Dev> discover(const std::string& path);
+    HpRes attach(std::unique_ptr<Dev> d);
+    HpRes detach(Dev* d);
+    void takeHotplug();
+    void postResults(std::vector<HpRes>& res);
+    void reportResults(std::vector<HpRes>& res);
+
+    int epfd_ = -1, inofd_ = -1, stopfd_ = -1, framefd_ = -1, auxfd_ = -1, hpfd_ = -1;
+    char stopTag_ = 0, hpTag_ = 0;
     std::thread input_, frame_, worker_, hyprThr_, effect_, x11_, aux_;
     // The real-time threads, and whether they still want the aux thread to ask rtkit.
     std::atomic<pid_t> inputTid_{0}, frameTid_{0};
@@ -196,10 +226,8 @@ private:
     void applyTrackpad(bool force = false);
 
     // ---- pieces ----
-    bool addDevice(const std::string& path);
-    void removeDevice(Dev* d);
     void inputLoop();
-    void handleInotify(Dev** gone, int* ng);
+    void handleInotify();
     bool readDevice(Dev* d);
     void frameLoop();
     void workerLoop();
@@ -246,11 +274,12 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     stopfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     framefd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     auxfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    hpfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     inofd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inofd_ >= 0) inotify_add_watch(inofd_, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
     epoll_event e{}; e.events = EPOLLIN;
     e.data.ptr = &stopTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, stopfd_, &e);
-    if (inofd_ >= 0) { e.data.ptr = &inoTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, inofd_, &e); }
+    e.data.ptr = &hpTag_; epoll_ctl(epfd_, EPOLL_CTL_ADD, hpfd_, &e);
 
     refreshSnapshot();
     // Nodes we may not open are not an error here: updateProblem() says which mice they
@@ -258,7 +287,11 @@ bool LinuxEngine::start(const EngineEvents& ev, std::wstring* error) {
     DIR* dir = opendir("/dev/input");
     if (dir) {
         while (dirent* de = readdir(dir))
-            if (!std::strncmp(de->d_name, "event", 5)) addDevice(std::string("/dev/input/") + de->d_name);
+            if (!std::strncmp(de->d_name, "event", 5))
+                if (auto d = discover(std::string("/dev/input/") + de->d_name)) {   // no input thread yet: attach here
+                    std::vector<HpRes> res{ attach(std::move(d)) };
+                    reportResults(res);
+                }
         closedir(dir);
     }
     updateProblem();
@@ -307,15 +340,23 @@ void LinuxEngine::stop() {
     if (x11_.joinable()) x11_.join();
     x11focus_.reset();
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
-        devs_.clear(); kbds_.clear();
+        devs_.clear();
     }
+    { std::lock_guard<std::mutex> lk(kbMx_); kbds_.clear(); }
+    {
+        std::lock_guard<PiMutex> lk(hpMx_);                // discovered but never attached
+        for (auto& r : hpIn_) if (r.dev && r.dev->fd >= 0) ::close(r.dev->fd);
+        for (auto& r : hpOut_) if (r.closeFd >= 0) ::close(r.closeFd);
+        hpIn_.clear(); hpOut_.clear();
+    }
+    problemDue_ = 0;
     { std::lock_guard<std::mutex> lk(accMx_); deniedMice_.clear(); busyMice_.clear(); deniedKbds_.clear(); }
     out_->close();
     rt::forget(inputTid_.exchange(0)); rt::forget(frameTid_.exchange(0));
     inputWantsRt_ = false; frameWantsRt_ = false;
-    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+    for (int* fd : { &epfd_, &inofd_, &stopfd_, &framefd_, &auxfd_, &hpfd_ }) if (*fd >= 0) { ::close(*fd); *fd = -1; }
     curDevProf_ = -1;
     lastReportMs_ = 0.0;
 }
@@ -374,23 +415,41 @@ Capabilities LinuxEngine::caps() const {
 }
 
 // ---- devices --------------------------------------------------------------------------
-bool LinuxEngine::addDevice(const std::string& path) {
+// Aux thread (or start()): open and classify a node, everything that may block or take a
+// lock the app holds. nullptr when there is nothing to attach.
+std::unique_ptr<Dev> LinuxEngine::discover(const std::string& path) {
     {
-        std::lock_guard<std::mutex> lk(devMx_);
-        for (auto& d : devs_) if (d->path == path) return true;
+        std::lock_guard<PiMutex> lk(devMx_);
+        for (auto& d : devs_) if (d->path == path) return nullptr;
     }
     forgetAccess(path);
     int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) { noteDenied(path, errno); return false; }
+    if (fd < 0) { noteDenied(path, errno); return nullptr; }
     auto d = std::make_unique<Dev>();
     d->id = nextDevId_++;
     d->path = path;
-    if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return true; }
+    if (!probeDevice(fd, &d->caps) || d->caps.ours || (!d->caps.mouse && !d->caps.keyboard)) { ::close(fd); return nullptr; }
     d->fd = fd;
     d->rd.hiresV = d->caps.hiresV; d->rd.hiresH = d->caps.hiresH;
+    d->want = d->caps.mouse && wantMouse(d->caps);
+    if (!d->want && !d->caps.keyboard) { ::close(fd); d->fd = -1; }   // a mouse we leave alone: listed, never opened again
+    if (d->caps.mouse) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        d->prof.store(deviceProfileFor(g_cfg, fromUtf8(d->caps.name)));
+    }
+    return d;
+}
+
+// Input thread (or start()): grab it and start reading. Only syscalls on the fd, and the
+// device lists' own locks.
+LinuxEngine::HpRes LinuxEngine::attach(std::unique_ptr<Dev> d) {
+    HpRes r; r.path = d->path; r.name = d->caps.name; r.mouse = d->caps.mouse;
+    // The input thread is devs_'s only writer, so it reads it without the lock. The same
+    // node can be queued twice (IN_CREATE, then IN_ATTRIB before this ran).
+    for (auto& x : devs_) if (x->path == d->path) { r.closeFd = d->fd; r.mouse = false; return r; }
+    const int fd = d->fd;
     epoll_event e{}; e.data.ptr = d.get();
-    const bool want = d->caps.mouse && wantMouse(d->caps);
-    if (want && ioctl(fd, EVIOCGRAB, 1) == 0) {
+    if (d->want && ioctl(fd, EVIOCGRAB, 1) == 0) {
         d->grabbed = true;
         int clk = CLOCK_MONOTONIC;
         d->monoClock = (ioctl(fd, EVIOCSCLOCKID, &clk) == 0);
@@ -401,26 +460,71 @@ bool LinuxEngine::addDevice(const std::string& path) {
         // epoll still reports its unplug (EPOLLHUP) while typing wakes nothing.
         e.events = 0;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
-    } else {
-        if (want && errno == EBUSY) {   // another program grabbed it first: say so, don't just pass it by
-            std::lock_guard<std::mutex> lk(accMx_);
-            busyMice_[path] = d->caps.name;
-            std::fprintf(stderr, "smooly: %s (%s) is grabbed by another program\n", path.c_str(), d->caps.name.c_str());
-        }
-        ::close(fd); d->fd = -1;      // a mouse we leave alone: listed, not driven
+    } else if (fd >= 0) {
+        r.busy = errno == EBUSY;              // another program grabbed it first: say so, don't just pass it by
+        r.closeFd = fd; d->fd = -1;           // a mouse we leave alone: listed, not driven
     }
-    if (d->caps.mouse) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        d->prof.store(deviceProfileFor(g_cfg, fromUtf8(d->caps.name)));
-    }
-    bool mouse = d->caps.mouse;
+    r.grabbed = d->grabbed;
+    if (d->caps.keyboard && d->fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.push_back(d->fd); }
+    std::lock_guard<PiMutex> lk(devMx_);
+    devs_.push_back(std::move(d));
+    return r;
+}
+
+// Input thread: take a device out (unplugged, or its node went away).
+LinuxEngine::HpRes LinuxEngine::detach(Dev* d) {
+    HpRes r; r.path = d->path; r.name = d->caps.name; r.mouse = d->caps.mouse; r.grabbed = d->grabbed; r.removed = true;
+    const uint32_t devId = d->id;
+    const int fd = d->fd;
+    if (fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end()); }
     {
-        std::lock_guard<std::mutex> lk(devMx_);
-        if (d->caps.keyboard && d->fd >= 0) kbds_.push_back(d->fd);
-        devs_.push_back(std::move(d));
+        std::lock_guard<PiMutex> lk(devMx_);           // out of the lists first, so nobody asks a closed fd
+        devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
     }
-    if (mouse && running_ && ev_.devicesChanged) ev_.devicesChanged();
-    return true;
+    if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); r.closeFd = fd; }
+    if (r.grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.onDeviceRemoved(devId); }   // its release will never come
+    return r;
+}
+
+// Input thread: the aux thread queued new devices or gone nodes.
+void LinuxEngine::takeHotplug() {
+    drainFd(hpfd_);
+    std::vector<HpReq> reqs;
+    { std::lock_guard<PiMutex> lk(hpMx_); reqs.swap(hpIn_); }
+    std::vector<HpRes> res;
+    for (auto& q : reqs) {
+        if (q.dev) { res.push_back(attach(std::move(q.dev))); continue; }
+        Dev* gone = nullptr;
+        for (auto& d : devs_) if (d->path == q.gone) gone = d.get();
+        if (gone) res.push_back(detach(gone));
+    }
+    postResults(res);
+}
+
+// Input thread: hand what happened to the aux thread, which reports it.
+void LinuxEngine::postResults(std::vector<HpRes>& res) {
+    if (res.empty()) return;
+    {
+        std::lock_guard<PiMutex> lk(hpMx_);
+        for (auto& r : res) hpOut_.push_back(std::move(r));
+    }
+    signalFd(auxfd_);
+}
+
+// Aux thread (or start()): log and announce attach / detach results.
+void LinuxEngine::reportResults(std::vector<HpRes>& res) {
+    bool mice = false;
+    for (auto& r : res) {
+        if (r.closeFd >= 0) ::close(r.closeFd);
+        if (r.busy) {
+            std::lock_guard<std::mutex> lk(accMx_);
+            busyMice_[r.path] = r.name;
+            std::fprintf(stderr, "smooly: %s (%s) is grabbed by another program\n", r.path.c_str(), r.name.c_str());
+        }
+        if (r.removed) forgetAccess(r.path);
+        if (r.mouse) mice = true;
+    }
+    if (mice && running_ && ev_.devicesChanged) ev_.devicesChanged();
 }
 
 void LinuxEngine::forgetAccess(const std::string& path) {
@@ -446,7 +550,7 @@ void LinuxEngine::noteDenied(const std::string& path, int err) {
 void LinuxEngine::updateProblem() {
     AccessFacts f;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->grabbed) f.drivenMice++;
     }
     {
@@ -475,23 +579,6 @@ void LinuxEngine::updateProblem() {
     if (ev_.problemChanged) ev_.problemChanged();
 }
 
-void LinuxEngine::removeDevice(Dev* d) {
-    bool mouse = d->caps.mouse, grabbed = d->grabbed;
-    uint32_t devId = d->id;
-    int fd = d->fd;
-    const std::string path = d->path;              // d is freed below
-    {
-        std::lock_guard<std::mutex> lk(devMx_);      // out of the lists first, so nobody asks a closed fd
-        kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end());
-        devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
-    }
-    if (fd >= 0) { epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); ::close(fd); }
-    if (grabbed) { std::lock_guard<std::mutex> lk(coreMx_); core_.onDeviceRemoved(devId); }   // its release will never come
-    forgetAccess(path);
-    if (mouse) updateProblem();
-    if (mouse && ev_.devicesChanged) ev_.devicesChanged();
-}
-
 // Real-time the direct way when that works (instant), else through rtkit on the aux thread:
 // the caller goes straight on to its loop instead of waiting on busctl.
 void LinuxEngine::raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, int prio, const char* name) {
@@ -504,6 +591,11 @@ void LinuxEngine::raiseSelf(std::atomic<pid_t>& tid, std::atomic<bool>& wants, i
     signalFd(auxfd_);
 }
 
+// A hotplug burst (udev adds a node, then fixes its permissions; a receiver brings up
+// several nodes) is reported once it settles, so a node that is briefly unreadable
+// between IN_CREATE and udev's chmod doesn't flash an access problem.
+static const double kProblemSettleMs = 500.0;
+
 void LinuxEngine::auxLoop() {
     while (running_) {
         if (inputWantsRt_.exchange(false)) {
@@ -514,8 +606,19 @@ void LinuxEngine::auxLoop() {
             const std::string how = rt::raiseOther(frameTid_, 10, "scroll frame");
             if (std::getenv("SMOOLY_DEBUG")) std::fprintf(stderr, "smooly: scroll frame thread: %s\n", how.c_str());
         }
-        pollfd pf{ auxfd_, POLLIN, 0 };
-        if (poll(&pf, 1, -1) > 0) drainFd(auxfd_);
+        std::vector<HpRes> res;
+        { std::lock_guard<PiMutex> lk(hpMx_); res.swap(hpOut_); }
+        if (!res.empty()) {
+            reportResults(res);
+            if (problemDue_ == 0) problemDue_ = monoMs() + kProblemSettleMs;
+        }
+        if (problemDue_ != 0 && monoMs() >= problemDue_) { problemDue_ = 0; updateProblem(); }
+
+        pollfd pf[2] = { { auxfd_, POLLIN, 0 }, { inofd_, POLLIN, 0 } };
+        const int timeout = problemDue_ == 0 ? -1 : std::max(0, (int)std::ceil(problemDue_ - monoMs()));
+        if (poll(pf, inofd_ >= 0 ? 2 : 1, timeout) <= 0) continue;
+        if (pf[0].revents) drainFd(auxfd_);
+        if (pf[1].revents) handleInotify();
     }
 }
 
@@ -525,41 +628,58 @@ void LinuxEngine::inputLoop() {
     for (;;) {
         int n = epoll_wait(epfd_, evs, 16, -1);
         if (n < 0) { if (errno == EINTR) continue; return; }
-        Dev* gone[32]; int ng = 0;
+        Dev* gone[16]; int ng = 0;
+        bool hotplug = false;
         for (int i = 0; i < n; i++) {
             void* p = evs[i].data.ptr;
             if (p == &stopTag_) return;
-            if (p == &inoTag_) { handleInotify(gone, &ng); continue; }
+            if (p == &hpTag_) { hotplug = true; continue; }
             Dev* d = static_cast<Dev*>(p);
             bool alive = !(evs[i].events & (EPOLLHUP | EPOLLERR));
             if (alive && (evs[i].events & EPOLLIN)) alive = readDevice(d);
-            if (!alive && ng < 32 && std::find(gone, gone + ng, d) == gone + ng) gone[ng++] = d;
+            if (!alive && std::find(gone, gone + ng, d) == gone + ng) gone[ng++] = d;
         }
-        for (int i = 0; i < ng; i++) removeDevice(gone[i]);
+        if (ng) {
+            std::vector<HpRes> res;
+            for (int i = 0; i < ng; i++) res.push_back(detach(gone[i]));
+            postResults(res);
+        }
+        if (hotplug) takeHotplug();
     }
 }
 
-void LinuxEngine::handleInotify(Dev** gone, int* ng) {
+// Aux thread: nodes appeared, changed permissions or went away under /dev/input.
+void LinuxEngine::handleInotify() {
     alignas(inotify_event) char buf[4096];
+    std::vector<HpReq> reqs;
     for (;;) {
         ssize_t len = ::read(inofd_, buf, sizeof buf);
-        if (len <= 0) return;
+        if (len <= 0) break;
         for (char* p = buf; p < buf + len;) {
             auto* ie = reinterpret_cast<inotify_event*>(p);
             p += sizeof(inotify_event) + ie->len;
             if (!ie->len || std::strncmp(ie->name, "event", 5)) continue;
             std::string path = std::string("/dev/input/") + ie->name;
+            HpReq q;
             if (ie->mask & IN_DELETE) {
                 forgetAccess(path);
-                std::lock_guard<std::mutex> lk(devMx_);
-                for (auto& d : devs_)
-                    if (d->path == path && *ng < 32 && std::find(gone, gone + *ng, d.get()) == gone + *ng) gone[(*ng)++] = d.get();
-            } else {
-                addDevice(path);     // IN_CREATE, or IN_ATTRIB once udev has set its permissions (or an ACL)
+                q.gone = path;              // usually EPOLLHUP got there first; then this finds nothing
+            } else if (!(q.dev = discover(path))) {
+                continue;                   // IN_CREATE, or IN_ATTRIB once udev has set its permissions (or an ACL)
             }
+            reqs.push_back(std::move(q));
         }
     }
-    updateProblem();
+    if (!reqs.empty()) {
+        {
+            std::lock_guard<PiMutex> lk(hpMx_);
+            for (auto& q : reqs) hpIn_.push_back(std::move(q));
+        }
+        signalFd(hpfd_);
+    }
+    // Recompute the access problem once the burst settles (a node that was denied, or a
+    // denial that IN_ATTRIB just cleared).
+    if (problemDue_ == 0) problemDue_ = monoMs() + kProblemSettleMs;
 }
 
 bool LinuxEngine::readDevice(Dev* d) {
@@ -682,7 +802,7 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
 void LinuxEngine::refreshSnapshot() {
     std::vector<std::pair<Dev*, std::wstring>> names;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) if (d->caps.mouse) names.emplace_back(d.get(), fromUtf8(d->caps.name));
     }
     Config c; std::vector<BtnMap> m; std::vector<int> profs;
@@ -692,7 +812,7 @@ void LinuxEngine::refreshSnapshot() {
         for (auto& n : names) profs.push_back(deviceProfileFor(g_cfg, n.second));
     }
     {
-        std::lock_guard<std::mutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
+        std::lock_guard<PiMutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
         for (size_t i = 0; i < names.size(); i++)
             for (auto& d : devs_) if (d.get() == names[i].first) d->prof.store(profs[i]);
     }
@@ -922,7 +1042,7 @@ void LinuxEngine::effectLoop() {
 // ---- queries --------------------------------------------------------------------------
 std::vector<DeviceInfo> LinuxEngine::mice() {
     std::vector<DeviceInfo> out;
-    std::lock_guard<std::mutex> lk(devMx_);
+    std::lock_guard<PiMutex> lk(devMx_);
     for (auto& d : devs_) {
         if (!d->caps.mouse) continue;
         DeviceInfo di; di.name = fromUtf8(d->caps.name); di.id = di.name; di.grabbed = d->grabbed;
@@ -947,7 +1067,7 @@ std::vector<std::wstring> LinuxEngine::runningApps() {
 std::wstring LinuxEngine::status() {
     std::wstring grabbed, left;
     {
-        std::lock_guard<std::mutex> lk(devMx_);
+        std::lock_guard<PiMutex> lk(devMx_);
         for (auto& d : devs_) {
             if (!d->caps.mouse) continue;
             std::wstring& s = d->grabbed ? grabbed : left;
