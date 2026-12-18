@@ -252,10 +252,8 @@ jobs:
           curl -fsSLo linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage
           curl -fsSLo linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20240109-1/linuxdeploy-plugin-qt-x86_64.AppImage
           chmod +x linuxdeploy linuxdeploy-plugin-qt
-          export QML_SOURCES_PATHS=$PWD/src/app/qml EXTRA_QT_MODULES=svg VERSION=${{ steps.ver.outputs.version }}
-          ./linuxdeploy --appdir AppDir --plugin qt --output appimage
-          want="smooly-${{ steps.ver.outputs.version }}-x86_64.AppImage"
-          for f in smooly-*.AppImage; do [ "$f" = "$want" ] || mv "$f" "$want"; done   # linuxdeploy may already use this name
+          # Native Wayland and X11 plugins; checks the result (scripts/linux_appimage.sh).
+          scripts/linux_appimage.sh AppDir ${{ steps.ver.outputs.version }}
           tar -C packaging/linux -czf "smooly-${{ steps.ver.outputs.version }}-linux-setup-files.tar.gz" 99-smooly-uinput.rules 70-smooly-mice.rules smooly.service
       - name: Update feed (appcast-linux.xml)
         env:

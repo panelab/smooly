@@ -260,6 +260,10 @@ Your mice reach the desktop as `smooly virtual pointer`. On Hyprland, a `device 
 block keyed to the old mouse name no longer applies: move those settings to `input { }`.
 Pick **one** place to reverse scrolling (smooly or the desktop), not both.
 
+On Wayland (Hyprland, GNOME, KDE, Sway…) the window is a native Wayland window; XWayland
+is only the fallback, so smooly opens even when XWayland is off or its socket is gone.
+`QT_QPA_PLATFORM=xcb` forces X11 if you ever need it.
+
 The one-line installer does all of this for the AppImage: it puts it in
 `~/.local/share/smooly`, adds `smooly` to `~/.local/bin` and your app launcher, installs the
 udev rules, adds you to `input` (asks for sudo once) and starts smooly with your session.
@@ -331,7 +335,14 @@ ctest --test-dir build --output-on-failure
   Add `-DSMOOLY_CODESIGN_IDENTITY="Apple Development: …"` to sign every build the same
   way, so the Accessibility permission survives rebuilds.
 - Linux (Debian/Ubuntu): `apt install qt6-base-dev qt6-declarative-dev qt6-svg-dev
-  qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs`.
+  qt6-wayland qml6-module-qtquick-controls qml6-module-qtquick-layouts
+  qml6-module-qtquick-dialogs`.
+  Fedora/RHEL: `dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel
+  qt6-qtwayland`. Arch: `pacman -S qt6-base qt6-declarative qt6-svg qt6-wayland`.
+  Without the Qt Wayland plugin the app needs XWayland on a Wayland desktop.
+- Linux AppImage: `DESTDIR=AppDir cmake --install build`, then
+  `scripts/linux_appimage.sh AppDir <version>` with linuxdeploy and linuxdeploy-plugin-qt
+  next to it (what the release job runs).
 - `-DSMOOLY_STUB_ENGINE=ON` builds the app with an engine that touches no device,
   for UI work. `SMOOLY_HOME=<dir>` keeps every run's settings away from your real
   ones; `SMOOLY_SHOT_DIR=<dir>` screenshots each page and prints how long it took.

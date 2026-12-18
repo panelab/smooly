@@ -720,6 +720,17 @@ int main(int argc, char* argv[]) {
     if (qEnvironmentVariableIsSet("SMOOLY_HOME") && qEnvironmentVariableIsSet("SMOOLY_TEST_VERSION"))
         QApplication::setApplicationVersion(qEnvironmentVariable("SMOOLY_TEST_VERSION"));
     QApplication::setQuitOnLastWindowClosed(false);
+#ifdef Q_OS_LINUX
+    // On a Wayland session, draw natively and keep XWayland only as the fallback. Qt picks
+    // its platform from XDG_SESSION_TYPE, which a systemd user service or a compositor
+    // started from a TTY often lacks, and then it goes to XWayland alone; if XWayland's
+    // socket is gone the app aborts. A list makes Qt try the next platform when one fails.
+    // QT_QPA_PLATFORM set by the user always wins.
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") && !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"))
+        qputenv("QT_QPA_PLATFORM", "wayland;xcb");
+    // The Wayland app_id: docks, taskbars and the window switcher find the icon through it.
+    QGuiApplication::setDesktopFileName(QStringLiteral("com.smooly.Smooly"));
+#endif
     QApplication app(argc, argv);
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Smooly/icons/smooly.svg")));
 #if defined(Q_OS_MACOS) && QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
