@@ -330,6 +330,72 @@ static void testGesturePointerMoves() {
     }
 }
 
+static void testGestureCombinations() {
+    for (int drag : {1, 2, 3, 4, 5, 7, 8, 9, 10, 14, 15, 17, 18}) {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = drag; m.act[T_CLICK] = 2; m.act[T_HOLD] = 3;
+        core.setSettings(baseCfg(), {m});
+        for (int t : {0, 500}) {
+            core.onReport(button(BTN_SIDE, 1), t);
+            for (int i = 1; i <= 40; ++i) core.onReport(motion(i % 2 ? 1 : -1, 0), t + i);
+            if (t) core.tick(t + 250, 8);
+            core.onReport(button(BTN_SIDE, 0), t + (t ? 260 : 50));
+        }
+        CHECK_EQ(h.acts(2), 1);
+        CHECK_EQ(h.acts(3), 1);
+    }
+    {
+        FakeHost h; Core core(h);
+        core.setCapture(true);
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 1; i <= 40; ++i) core.onReport(motion(i % 2 ? 1 : -1, 0), i);
+        CHECK_EQ(h.captures, 1);
+        core.onReport(motion(14, 0), 45);
+        core.onReport(motion(20, 0), 46);
+        CHECK_EQ(h.captures, 2);
+        CHECK_EQ(h.lastCapture, 4 | kCapDrag);
+    }
+    {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 7; m.scroll = 10;
+        m.act[T_CLICK] = 2; m.act[T_GR] = 3; m.act[T_SUP] = 18; m.act[T_SDN] = 19;
+        BtnMap other = m; other.button = 5; other.act[T_SUP] = ACT_SHORTCUT; other.key[T_SUP] = 321;
+        core.setSettings(baseCfg(), {m, other});
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int i = 1; i <= 8; ++i) core.onReport(wheel(15), i);
+        core.onReport(motion(50, 0), 9);
+        core.onReport(wheel(-120), 10);
+        core.onReport(button(BTN_SIDE, 0), 11);
+        core.onReport(button(BTN_EXTRA, 1), 12);
+        core.onReport(wheel(120), 13);
+        core.onReport(button(BTN_EXTRA, 0), 14);
+        frames(core, 15, 150);
+        CHECK_EQ(h.cmds.size(), 3u);
+        if (h.cmds.size() == 3) {
+            CHECK_EQ(h.cmds[0].a, 18); CHECK_EQ(h.cmds[1].a, 19);
+            CHECK_EQ(h.cmds[2].a, ACT_SHORTCUT); CHECK_EQ(h.cmds[2].b, 321);
+        }
+    }
+    const int slots[] = {T_GR, T_GDR, T_GD, T_GDL, T_GL, T_GUL, T_GU, T_GUR};
+    const int dx[] = {1,1,0,-1,-1,-1,0,1}, dy[] = {0,1,1,1,0,-1,-1,-1};
+    for (int d = 0; d < 8; ++d) {
+        FakeHost h; Core core(h);
+        BtnMap m; m.button = 4; m.drag = 7; m.act[T_CLICK] = 2; m.act[T_HOLD] = 3;
+        for (int i = 0; i < 8; ++i) m.act[slots[i]] = 20 + i;
+        core.setSettings(baseCfg(), {m});
+        core.onReport(button(BTN_SIDE, 1), 0);
+        core.onReport(motion(8, 0), 5);
+        core.onReport(button(BTN_SIDE, 0), 10);
+        CHECK_EQ(h.acts(2), 1);
+        core.onReport(button(BTN_SIDE, 1), 100);
+        for (int j = 1; j <= 40; ++j) core.onReport(motion(dx[d], dy[d]), 100 + j);
+        core.tick(400, 8);
+        core.onReport(button(BTN_SIDE, 0), 410);
+        CHECK_EQ(h.acts(20 + d), 1);
+        CHECK_EQ(h.cmds.size(), 2u);
+    }
+}
+
 static void testButtons() {
     {   // Click with a double mapped: deferred until the double-click window closes.
         FakeHost h; Core core(h); core.setSettings(baseCfg(), backMap(2, 3, 25));
@@ -390,6 +456,42 @@ static void testButtons() {
         core.onReport(button(BTN_SIDE, 1), 0);
         core.onReport(button(BTN_SIDE, 0), 80);
         CHECK_EQ(h.acts(4), 1);                              // Back
+    }
+    for (int a : { ACT_MUTE, ACT_PLAYPAUSE, ACT_MICMUTE }) {
+        // A plain click acts immediately. A repeat report and release add nothing.
+        FakeHost clickHost; Core clicks(clickHost);
+        clicks.setSettings(baseCfg(), backMap(a, 0, 0));
+        clicks.onReport(button(BTN_SIDE, 1), 0);
+        CHECK_EQ(clickHost.acts(a), 1);
+        clicks.onReport(button(BTN_SIDE, 2), 60);
+        clicks.onReport(button(BTN_SIDE, 0), 80);
+        CHECK_EQ(clickHost.acts(a), 1);
+        clicks.onReport(button(BTN_SIDE, 1), 150);
+        clicks.onReport(button(BTN_SIDE, 0), 200);
+        CHECK_EQ(clickHost.acts(a), 2);
+
+        FakeHost h; Core core(h);
+        auto maps = backMap(0, 0, a); maps[0].rep = 1;
+        core.setSettings(baseCfg(), maps);
+        core.onReport(button(BTN_SIDE, 1), 0);
+        for (int t = 220; t < 1000; t += kHoldRepeatMs) core.tick(t, 0);
+        core.onReport(button(BTN_SIDE, 0), 1000);
+        CHECK_EQ(h.acts(a), 1);
+
+        BtnMap tilt; tilt.button = 7; tilt.act[T_CLICK] = a;
+        BtnMap flick; flick.button = 4; flick.drag = 7; flick.act[T_GR] = a;
+        core.setSettings(baseCfg(), { tilt, flick });
+        for (int t = 1100; t < 2200; t += 50) core.onReport(hwheel(120), t);
+        CHECK_EQ(h.acts(a), 2);
+        core.onReport(hwheel(120), 2500);
+        CHECK_EQ(h.acts(a), 3);
+        for (int t : { 3000, 4000 }) {
+            core.onReport(button(BTN_SIDE, 1), t);
+            core.onReport(motion(60, 0), t + 10);
+            core.onReport(motion(60, 0), t + 210);
+            core.onReport(button(BTN_SIDE, 0), t + 250);
+        }
+        CHECK_EQ(h.acts(a), 5);
     }
     {   // Hold repeat.
         FakeHost h; Core core(h);
@@ -1471,6 +1573,7 @@ int main() {
     testScrollNavigate();
     testGesturePointerMoves();
     testButtons();
+    testGestureCombinations();
     testShake();
     testRules();
     testMigration();

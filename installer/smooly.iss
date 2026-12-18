@@ -24,12 +24,14 @@ UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName=smooly
 OutputDir=..\dist
 OutputBaseFilename=smooly-{#AppVersion}-setup
-Compression=lzma2/max
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 CloseApplications=force
+; The Run section already launches the updated app.
+RestartApplications=no
 MinVersion=10.0
 
 [Files]

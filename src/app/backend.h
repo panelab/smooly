@@ -117,6 +117,7 @@ class Backend : public QObject {
     Q_PROPERTY(int cursorThemesRevision READ cursorThemesRevision NOTIFY cursorThemesListChanged)
     // What smooly is doing to make the chosen cursor theme ready ("Drawing Onyx…",
     // "Downloading Amber… 40 %"); empty when nothing.
+    Q_PROPERTY(QString pendingTheme READ pendingTheme NOTIFY pendingThemeChanged)
     Q_PROPERTY(QString cursorWork READ cursorWork NOTIFY cursorWorkChanged)
     Q_PROPERTY(QString frontApp READ frontApp NOTIFY frontAppChanged)
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY capturingChanged)
@@ -169,10 +170,12 @@ public:
     QString dragLabel(int action) const;     // kDragActions
     QString platformWords(const QString& s) const;
     Q_INVOKABLE QStringList cursorThemes() const;
+    Q_INVOKABLE QStringList cursorThemeLabels(const QStringList& themes) const;
     // Copy a cursor pack folder the user picks (Windows .cur/.ani, or an svg theme) into
     // their own themes folder, then switch to it. Returns at once; the copy runs off the GUI thread.
     Q_INVOKABLE void addCursorPack();
     int cursorThemesRevision() const { return themesRev_; }
+    QString pendingTheme() const { return pendingTheme_; }
     QString cursorWork() const { return cursorWork_; }
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;
@@ -201,6 +204,7 @@ public:
 
     // Called by SettingsMap / models after they changed g_cfg / g_maps.
     void touched(bool structural = false);
+    void buttonsTouched();
     void suggestionClicked();
 
 signals:
@@ -212,6 +216,7 @@ signals:
     void cursorThemeChanged();
     void cursorThemesListChanged();
     void cursorWorkChanged();
+    void pendingThemeChanged();
     void frontAppChanged();
     void capturingChanged();
     void titleBarInsetChanged();
@@ -230,6 +235,11 @@ private:
     // pick) or apply it again (the theme in use, at start). A newer call cancels an older one.
     void prepareTheme(const QString& theme, bool select);
     void setCursorWork(const QString& w) { if (w != cursorWork_) { cursorWork_ = w; emit cursorWorkChanged(); } }
+    void setPendingTheme(const QString& t) {
+        if (pendingTheme_ != t) { pendingTheme_ = t; emit pendingThemeChanged(); }
+    }
+    QString pendingTheme_;
+    bool cursorsStarted_ = false;
     QString cursorWork_;
     std::shared_ptr<std::atomic<int>> cursorGen_ = std::make_shared<std::atomic<int>>(0);
 

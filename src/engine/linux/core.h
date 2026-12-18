@@ -18,6 +18,7 @@
 #include "config.h"
 #include "physics.h"
 #include "draglock.h"
+#include "buttonmotion.h"
 #include "shapes.h"
 
 namespace smooly { namespace lnx {
@@ -200,7 +201,8 @@ private:
     bool pPrecision_ = false;
     double holdRepNext_ = 0;
     int heldBtn_ = 0, heldKey_ = 0;             // a mouse button / modifier key a press keeps down
-    int dragTotal_ = 0, dragAccX_ = 0, dragAccY_ = 0;
+    DragStart dragStart_;
+    int dragAccX_ = 0, dragAccY_ = 0;
     DragLock lock_;                                // Scroll & Navigate: scroll or swipe, per drag
     // Zoom = Ctrl + wheel. Ctrl goes out on the virtual keyboard and the wheel on the virtual
     // mouse: two devices, which the compositor doesn't promise to read in order, so a Ctrl
@@ -212,9 +214,11 @@ private:
     double zoomCtrlAt_ = 0, zoomCtrlUntil_ = 0;
     void   zoomKey(bool down);
     bool   zoomReady(double now, int& mods);       // Ctrl is down (ours, long enough, or the user's)
-    int capBtn_ = 0, capCode_ = 0, capMoved_ = 0; uint32_t capDev_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
+    DragStart capStart_; bool capDragged_ = false;
+    int capBtn_ = 0, capCode_ = 0; uint32_t capDev_ = 0; bool capWheeled_ = false;   // a press taken by capture mode
     double dragVX_ = 0, dragVY_ = 0, dragLastT_ = 0;
     double dragWinT_ = 0, dragWinX_ = 0, dragWinY_ = 0;
+    FlickActions flicks_;
     int gestDx_ = 0, gestDy_ = 0; bool gestFired_ = false, gestArmed_ = true; double gestLastT_ = 0;
     long trailX_ = 0, trailY_ = 0;
     std::vector<ShapePt> shapePts_;
@@ -226,8 +230,8 @@ private:
     int pendAct_ = 0, pendCombo_ = 0; std::wstring pendText_; double pendDeadline_ = 0;
     void flushPendingClick();
     // step queues, drained a step per frame
-    int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, custQ_ = 0, appSwQ_ = 0;
-    int custAct_[2] = {}, custKey_[2] = {}; std::wstring custTxt_[2];
+    int volQ_ = 0, tabQ_ = 0, deskQ_ = 0, pageQ_ = 0, undoQ_ = 0, brightQ_ = 0, appSwQ_ = 0;
+    WheelActions customWheel_;
     bool appSwAlt_ = false, appSwEnd_ = false; int appSwBtn_ = 0; uint32_t appSwDev_ = 0;
     // pointer
     bool precToggle_ = false;
@@ -256,7 +260,7 @@ private:
     void fire(int a, int combo, const std::wstring& text);
     void queueScroll(ScrollAxis& ax, double dist, double cap, const Curve& c);
     int  gestSlot(const BtnMap* m, double dx, double dy) const;
-    bool tiltDue(int dir, double now);
+    bool tiltDue(int dir, double now, int action = 0);
 };
 
 }} // namespace smooly::lnx

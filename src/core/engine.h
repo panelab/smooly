@@ -85,6 +85,8 @@ public:
     virtual Capabilities caps() const = 0;
     virtual std::wstring platformName() const = 0;
 
+    // Engines that snapshot button maps need the new bindings before the debounced save.
+    virtual void buttonsChanged() {}
     virtual void settingsChanged() = 0;            // g_cfg / g_maps were edited (already saved)
     virtual void setMaster(bool on) = 0;           // master switch: off lets go of everything mid-flight
     virtual void reloadAll() = 0;                  // after Import: everything came from disk again

@@ -26,7 +26,7 @@ namespace {
 const int kStaticSizes[] = { 32, 40, 48, 56, 64, 72, 80, 96, 128, 160, 192, 256 };
 const int kAnimSizes[] = { 32, 40, 48, 56, 64, 80, 96, 128 };
 // Bumped whenever this code would draw a theme differently, so older builds are redone.
-const char kVersion[] = "cursorbuild 1";
+const char kVersion[] = "cursorbuild 2";
 
 // install.inf's registry values, in the order of Bibata's (and tools/cursorgen's).
 const char* const kReg[][2] = {
@@ -185,20 +185,27 @@ bool readTheme(const QString& themeDir, Theme* out) {
     return true;
 }
 
-QImage render(const QString& file, const Placement& p, int px) {
-    QImage img(px, px, QImage::Format_ARGB32_Premultiplied);
-    img.fill(Qt::transparent);
-    QSvgRenderer svg(file);
+static QImage renderFrame(QSvgRenderer& svg, const Placement& p, int px) {
     if (!svg.isValid()) return {};
+    // Supersample thin outlines at desktop sizes, before unpremultiplying alpha.
+    const int side = px <= 64 ? px * 2 : px;
+    QImage img(side, side, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
     QPainter g(&img);
     g.setRenderHint(QPainter::Antialiasing);
     g.setRenderHint(QPainter::SmoothPixmapTransform);
-    g.scale(px / 32.0, px / 32.0);                  // the art is a 32-unit grid
+    g.scale(side / 32.0, side / 32.0);                  // the art is a 32-unit grid
     g.translate(p.tx, p.ty);
     g.scale(p.scale, p.scale);
     svg.render(&g, QRectF(0, 0, 32, 32));
     g.end();
+    if (side != px) img = img.scaled(px, px, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     return img.convertToFormat(QImage::Format_ARGB32);
+}
+
+QImage render(const QString& file, const Placement& p, int px) {
+    QSvgRenderer svg(file);
+    return renderFrame(svg, p, px);
 }
 
 QString stampFor(const QString& themeDir) {
@@ -238,11 +245,12 @@ bool build(const QString& themeDir, const QString& outDir, QString* error, const
             QList<QByteArray> curs;
             for (int f = 0; f < r.frames; f++) {
                 const QString src = svgFile(themeDir, r, f);
+                QSvgRenderer svg(src);
                 QList<Entry> entries;
                 const int* sizes = anim ? kAnimSizes : kStaticSizes;
                 const int n = anim ? int(std::size(kAnimSizes)) : int(std::size(kStaticSizes));
                 for (int i = 0; i < n; i++) {
-                    const QImage img = render(src, p, sizes[i]);
+                    const QImage img = renderFrame(svg, p, sizes[i]);
                     if (img.isNull()) { QDir(tmp).removeRecursively(); return fail(QStringLiteral("Couldn't draw %1.").arg(QFileInfo(src).fileName())); }
                     entries << Entry{ sizes[i], hotPx(p.hotX, sizes[i]), hotPx(p.hotY, sizes[i]), pngOf(img) };
                 }

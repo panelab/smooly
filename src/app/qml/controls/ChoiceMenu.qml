@@ -150,6 +150,7 @@ FocusScope {
         Keys.onSpacePressed: pick(currentIndex)
         Keys.onPressed: (e) => { if (e.text.length === 1 && e.text > " ") { root.typeAhead(e.text); e.accepted = true } }
         function pick(i) {
+            if (!root.opened) return
             const cb = root.onPick
             root.close()
             if (cb && i >= 0) cb(i)

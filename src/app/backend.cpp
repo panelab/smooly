@@ -8,7 +8,6 @@
 #include "cursorcache.h"
 #endif
 #include <QClipboard>
-#include <QCursor>
 #include <QDesktopServices>
 #include <QProcess>
 #include <QFileDialog>
@@ -216,6 +215,7 @@ void Backend::fixAccess() {
 }
 
 Backend::~Backend() {
+    ++*cursorGen_;
     if (saveTimer_.isActive()) { saveTimer_.stop(); saveNow(); }
     QThreadPool::globalInstance()->waitForDone();
     stopEngine();
@@ -247,16 +247,18 @@ bool Backend::startEngine() {
     setEngineError(ok ? QString() : W(err));
     refreshProblem();     // valid after a failed start too (Linux: why /dev/uinput was refused)
     syncHealth();
-    applyCursors();   // Hyprland and Sway forget a cursor theme set at run time: assert it again
+    // Retrying device permissions must not restart an in-flight theme download.
+    if (!cursorsStarted_) {
+        cursorsStarted_ = true;
 #ifdef SMOOLY_CURSOR_CACHE
-    // The theme in use whose files aren't there (yet, or any more: a new version's vectors,
-    // a cleared cache): make them, then have the engine apply it again.
-    if (ok) {
         const QString t = cursorTheme();
         const auto n = smooly::cursorcache::need(t);
-        if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download) prepareTheme(t, false);
-    }
+        if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download)
+            prepareTheme(t, false);
+        else
 #endif
+            applyCursors();
+    }
     if (ok) {
         bool st = engine_->isStartupOn();
         { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.startup = st ? 1 : 0; }
@@ -281,11 +283,16 @@ void Backend::touched(bool structural) {
     saveTimer_.start();
 }
 
+void Backend::buttonsTouched() {
+    engine_->buttonsChanged();
+    touched();
+}
+
 void Backend::saveNow() {
     PendingSave ps;
     { std::lock_guard<std::mutex> lk(g_mutex); ps = BuildSave(); }
     QThreadPool::globalInstance()->start([ps] { WriteSave(ps); });
-    applyCursors();
+    if (cursorWork_.isEmpty()) applyCursors();
     if (engine_) engine_->settingsChanged();
 }
 
@@ -392,9 +399,10 @@ QString Backend::dragLabel(int a) const { return platformWords(QString::fromWCha
 
 QStringList Backend::cursorThemes() const {
 #ifdef SMOOLY_LINUX_CURSORS
-    return smooly::cursors::themes();
+    QStringList l = smooly::cursors::themes();
 #else
     QStringList l; for (auto& t : engine_->cursorThemes()) l << W(t);
+#endif
 #ifdef SMOOLY_CURSOR_CACHE
     // The engine lists the themes whose files exist; smooly's own are drawn or downloaded
     // when first picked, so they are offered before that too. Windows Default stays first.
@@ -402,7 +410,19 @@ QStringList Backend::cursorThemes() const {
     if (l.size() > 2) std::sort(l.begin() + 1, l.end(), [](const QString& a, const QString& b) { return a.compare(b, Qt::CaseInsensitive) < 0; });
 #endif
     return l;
+}
+
+QStringList Backend::cursorThemeLabels(const QStringList& themes) const {
+    QStringList labels = themes;
+#ifdef SMOOLY_CURSOR_CACHE
+    using namespace smooly::cursorcache;
+    for (const Pack& pack : readPacks(bundledDir() + QStringLiteral("/packs.ini"))) {
+        int i = themes.indexOf(pack.name);
+        if (i >= 0 && need(pack.name) == Need::Download)
+            labels[i] += QStringLiteral("  ↓ %1 MB").arg(pack.size / 1000000.0, 0, 'f', 1);
+    }
 #endif
+    return labels;
 }
 
 #ifdef SMOOLY_CURSOR_CACHE
@@ -410,11 +430,12 @@ void Backend::prepareTheme(const QString& theme, bool select) {
     using namespace smooly::cursorcache;
     const int gen = ++*cursorGen_;
     const Need n = need(theme);
+    setPendingTheme(theme);
     setCursorWork(n == Need::Download ? QStringLiteral("Downloading the %1 cursors…").arg(theme)
                                       : QStringLiteral("Drawing the %1 cursors…").arg(theme));
     auto genRef = cursorGen_;
     QPointer<Backend> self(this);
-    QThreadPool::globalInstance()->start([self, genRef, gen, theme, select, n] {
+    QThreadPool::globalInstance()->start([self, genRef, gen, theme, select] {
         auto pct = std::make_shared<std::atomic<int>>(-1);
         QString err;
         const bool ok = prepare(theme, &err,
@@ -426,24 +447,29 @@ void Backend::prepareTheme(const QString& theme, bool select) {
                 }, Qt::QueuedConnection);
             },
             [genRef, gen] { return genRef->load() != gen; });
-        (void)n;
         QMetaObject::invokeMethod(self, [self, genRef, gen, theme, select, ok, err] {
             if (!self || genRef->load() != gen) return;                  // a newer pick took over
             self->setCursorWork({});
-            self->themesRev_++;
-            emit self->cursorThemesListChanged();
             if (!ok) {
+                self->setPendingTheme({});
                 if (!err.isEmpty()) emit self->notify(err);
                 emit self->cursorThemeChanged();                         // the picker goes back to the theme in use
                 return;
             }
-            if (select) {
+            if (select && self->cursorTheme() != theme) {
                 { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.theme = WS(theme); }
                 emit self->cursorThemeChanged();
                 self->touched();
             } else {
+#ifdef SMOOLY_LINUX_CURSORS
+                self->applyCursors();
+#else
                 self->engine_->reapplyCursors();
+#endif
             }
+            self->setPendingTheme({});
+            self->themesRev_++;
+            emit self->cursorThemesListChanged();
         }, Qt::QueuedConnection);
     });
 }
@@ -525,49 +551,38 @@ void Backend::addCursorPack() {
 // Linux: the desktop owns the cursor, so the app (not the engine) builds the chosen theme
 // and points the desktop at it, on a worker thread; only when theme or size changed.
 void Backend::applyCursors() {
+#ifdef SMOOLY_LINUX_CURSORS
     QString theme; int pct;
     { std::lock_guard<std::mutex> lk(g_mutex); theme = W(g_cfg.theme); pct = g_cfg.cursorScale; }
     QString key = theme + u'|' + QString::number(pct);
     if (key == cursorsApplied_) return;
-    bool first = cursorsApplied_.isEmpty();
+    const bool first = cursorsApplied_.isEmpty();
     cursorsApplied_ = key;
-#ifndef SMOOLY_LINUX_CURSORS
-    // Windows: the engine swaps the system cursors (settingsChanged, before this save), but
-    // a pointer resting on smooly's own window keeps the cursor it was given until it moves.
-    // A blank frame and back sets it again, now the new one.
-    if (!first && caps_.value(QStringLiteral("cursorThemes")).toBool()) {
-        QTimer::singleShot(150, this, [] {
-            QGuiApplication::setOverrideCursor(QCursor(Qt::BlankCursor));
-            QTimer::singleShot(60, [] { QGuiApplication::restoreOverrideCursor(); });
-        });
-    }
-#else
-    if (first && (theme.isEmpty() || theme == smooly::cursors::defaultName())) return;   // nothing of ours to assert
-    QThreadPool::globalInstance()->start([this, theme, pct] {
+    if (first && (theme.isEmpty() || theme == smooly::cursors::defaultName())) return;
+    QThreadPool::globalInstance()->start([this, theme, pct, key] {
         QString err;
         const bool ok = smooly::cursors::apply(theme, pct, &err);
-        QMetaObject::invokeMethod(this, [this, ok, err] {
-            if (!ok) { if (!err.isEmpty()) emit notify(err); return; }
-            // Qt asks the compositor for a cursor *shape* (wp_cursor_shape_v1) and only says
-            // so again when the shape changes, so the pointer resting on smooly's own window
-            // kept the old theme until it left and came back. A blank frame and back makes
-            // Qt send the shape again, which the compositor draws with the new theme.
-            QGuiApplication::setOverrideCursor(QCursor(Qt::BlankCursor));
-            QTimer::singleShot(60, this, [] { QGuiApplication::restoreOverrideCursor(); });
+        QMetaObject::invokeMethod(this, [this, key, ok, err] {
+            if (key != cursorsApplied_ || ok) return;
+            cursorsApplied_.clear();
+            if (!err.isEmpty()) emit notify(err);
         }, Qt::QueuedConnection);
     });
 #endif
 }
 QString Backend::cursorTheme() const { std::lock_guard<std::mutex> lk(g_mutex); return W(g_cfg.theme); }
 void Backend::setCursorTheme(const QString& t) {
+    if (!pendingTheme_.isEmpty() && pendingTheme_ == t) return;
 #ifdef SMOOLY_CURSOR_CACHE
     ++*cursorGen_;                                     // any pick cancels one still being prepared
-    setCursorWork({});
     const auto n = smooly::cursorcache::need(t);
     if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download) { prepareTheme(t, true); return; }
+    setCursorWork({});
 #endif
-    { std::lock_guard<std::mutex> lk(g_mutex); if (g_cfg.theme == WS(t)) return; g_cfg.theme = WS(t); }
+    if (cursorTheme() == t) { setPendingTheme({}); applyCursors(); return; }
+    { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.theme = WS(t); }
     emit cursorThemeChanged();
+    setPendingTheme({});
     touched();
 }
 

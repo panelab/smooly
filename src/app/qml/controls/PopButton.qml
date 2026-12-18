@@ -10,6 +10,7 @@ Rectangle {
     id: root
     property var model: []                 // list of strings
     property int currentIndex: 0
+    property bool activateCurrent: false
     property string displayText: (currentIndex >= 0 && currentIndex < model.length) ? model[currentIndex] : ""
     property int minWidth: 120
     signal activated(int index)
@@ -27,7 +28,7 @@ Rectangle {
     Accessible.name: displayText
     Accessible.onPressAction: open()
 
-    function open() { choiceMenu.openFor(root, root.model, root.currentIndex, function (i) { if (i !== root.currentIndex) root.activated(i) }) }
+    function open() { choiceMenu.openFor(root, root.model, root.currentIndex, function (i) { if (root.activateCurrent || i !== root.currentIndex) root.activated(i) }) }
     function step(d) {               // skips entries this platform hides (empty strings)
         for (let i = currentIndex + d; i >= 0 && i < model.length; i += d)
             if (model[i] !== "") { activated(i); return }

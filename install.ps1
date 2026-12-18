@@ -42,7 +42,7 @@ Invoke-WebRequest -UseBasicParsing "$gh/releases/download/v$version/$name" -OutF
 
 Say 'Installing'
 Get-Process smooly -ErrorAction SilentlyContinue | Stop-Process -Force
-$p = Start-Process $out -ArgumentList '/SILENT', '/NORESTART' -Wait -PassThru
+$p = Start-Process $out -ArgumentList '/VERYSILENT', '/NORESTART' -Wait -PassThru
 Remove-Item $out -ErrorAction SilentlyContinue
 if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
 

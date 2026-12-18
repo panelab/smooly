@@ -271,7 +271,8 @@ void Core::reset() {
     autoClickLatch_ = false; precToggle_ = false;
     pendAct_ = 0; pendCombo_ = 0; pendText_.clear(); pendDeadline_ = 0;
     lastClickBtn_ = 0; lastClickMods_ = 0; lastClickWith_ = 0; clickLevel_ = 0;
-    volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = custQ_ = appSwQ_ = 0;
+    volQ_ = tabQ_ = deskQ_ = pageQ_ = undoQ_ = brightQ_ = appSwQ_ = 0;
+    customWheel_.clear();
     btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
     pageWheelAcc_ = 0; pageWheelMod_ = 0;
     stopAxis(axV); stopAxis(axH); glideWheel_ = glideZoom_ = glideWhole_ = false; glideKeep_ = 0;
@@ -285,7 +286,7 @@ void Core::reset() {
 
 bool Core::busy() const {
     return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoMoving() || autoClickHeld_ || autoClickLatch_
-        || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_
+        || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || !customWheel_.empty() || appSwQ_ || appSwEnd_
         || zoomQ_ || zoomCtrl_;
 }
 
@@ -383,7 +384,7 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     // the app's (the field says why it can't be added); with a modifier or another button
     // held it is a combination to add, as on Windows and macOS.
     if (capture_ && (b >= 3 || mods || with)) {
-        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capDev_ = devId; capMoved_ = 0; capWheeled_ = false;
+        capCode_ = b | (mods << 4) | (with << 8); capBtn_ = b; capDev_ = devId; capStart_ = {}; capDragged_ = false; capWheeled_ = false;
         h_.captured(capCode_);
         dev.swallowUp |= 1u << b;
         return true;
@@ -403,7 +404,7 @@ bool Core::onPress(int b, double now, uint32_t devId) {
     pHoldFired_ = pScrolled_ = pDragged_ = pPressFired_ = false;
     pHoldAct_ = pMap_.act[T_HOLD]; pHoldCombo_ = pMap_.key[T_HOLD]; pDrag_ = pMap_.drag;
     if (actTakesText(pHoldAct_)) pHoldText_ = pMap_.txt[T_HOLD]; else pHoldText_.clear();
-    pHoldMs_ = holdMs(&pMap_); pHoldRep_ = pMap_.rep != 0 || actRepeats(pMap_.act[T_HOLD]);
+    pHoldMs_ = holdMs(&pMap_); pHoldRep_ = repeatHold(pMap_.act[T_HOLD], pMap_.rep);
     pPrecision_ = false; holdRepNext_ = 0;
     // Fire a click as early as possible: when nothing else this
     // button could become (no double/triple, hold, release, drag or scroll), act on the press.
@@ -417,15 +418,15 @@ bool Core::onPress(int b, double now, uint32_t devId) {
         else fire(a, pMap_.key[T_CLICK], pMap_.txt[T_CLICK]);
         return true;
     }
-    dragTotal_ = dragAccX_ = dragAccY_ = 0;
+    dragStart_ = {}; dragAccX_ = dragAccY_ = 0;
     lock_.reset();
-    gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
+    flicks_ = {}; gestDx_ = gestDy_ = 0; gestFired_ = false; gestArmed_ = true; gestLastT_ = now;
     trailX_ = trailY_ = 0;
     autoX_ = autoY_ = 0;
     btnWheelAcc_ = 0; btnWheelBtn_ = 0; btnWheelAct_ = 0; btnWheelDev_ = 0;
     shapePts_.clear(); shapeOverflow_ = false;
     if (pDrag_ == 14) shapePts_.push_back({ 0, 0 });
-    if (pDrag_ == 6 || pDrag_ == 7 || pDrag_ == 13 || pDrag_ == 14) pHoldAct_ = 0;   // these own the button: no Hold
+    if (pDrag_ == 6 || pDrag_ == 13) pHoldAct_ = 0;   // these own the button: no Hold
     if (pDrag_ == 6) { pPrecision_ = true; precRX_ = precRY_ = 0; }
     if (pHoldAct_) kick_ = true;
     return true;
@@ -463,7 +464,10 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
     autoClickHeld_ = false; autoOn_ = false; holdRepNext_ = 0;
     if (wasAuto && (accV_ != 0.0 || accH_ != 0.0)) kick_ = true;
     if (da == 6) { pPrecision_ = false; return true; }        // dedicated Precision button: no click
-    if (da == 7 && gestFired_) return true;                   // a flick already fired mid-drag
+    if (da == 7) {
+        if (gestFired_) return true;
+        pDragged_ = false;   // a wobble too short to flick is still a click
+    }
     if (da == 14 && pDragged_) {                              // Shapes: read what was drawn
         int slot = -1;
         if (m && !shapeOverflow_) {
@@ -533,9 +537,9 @@ bool Core::onRelease(int b, double now, uint32_t devId, double evNow) {
 }
 
 void Core::onMotion(int& dx, int& dy, double now) {
-    if (capBtn_ && capMoved_ >= 0) {                          // a captured press that travels is Click and Drag
-        capMoved_ += iabs(dx) + iabs(dy);
-        if (capMoved_ >= kCapDragPx) { capMoved_ = -1; h_.captured(capCode_ | kCapDrag); }
+    if (capBtn_ && !capDragged_ && capStart_.feed(dx, dy, kCapDragPx)) {
+        capDragged_ = true;
+        h_.captured(capCode_ | kCapDrag);
     }
     bool inDrag = false;
     if (pBtn_) {                                              // a managed button is held
@@ -545,7 +549,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
             return;
         }
         const int da = pDrag_;
-        if (da != 0) {
+        if (da != 0 && dragLive(pScrolled_, pDragged_)) {
             const int zone = dragPx();
             const int inv = s_.invertDrag ? -1 : 1;
             const BtnMap* m = pHasMap_ ? &pMap_ : nullptr;
@@ -555,7 +559,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
                 gestDx_ += dx; gestDy_ += dy;
                 if (gestArmed_ && std::hypot((double)gestDx_, (double)gestDy_) >= gestPx()) {
                     int sl = gestSlot(m, gestDx_, gestDy_);
-                    if (m->act[sl] > 0) fire(m->act[sl], m->key[sl], m->txt[sl]);   // act the moment the direction is clear
+                    if (flicks_.accept(m->act[sl])) fire(m->act[sl], m->key[sl], m->txt[sl]);   // act the moment the direction is clear
                     gestFired_ = true; gestArmed_ = false;
                 }
             }
@@ -563,8 +567,7 @@ void Core::onMotion(int& dx, int& dy, double now) {
                 trailX_ += dx; trailY_ += dy;
                 recordShapePt();
             }
-            dragTotal_ += iabs(dx) + iabs(dy);
-            if (dragTotal_ >= zone || pDragged_) {
+            if (pDragged_ || dragStart_.feed(dx, dy, zone)) {
                 inDrag = true;
                 bool first = !pDragged_;
                 pDragged_ = true;
@@ -704,10 +707,10 @@ void Core::onMotion(int& dx, int& dy, double now) {
 }
 
 // A held tilt streams events: the first fires, the rest autorepeat like a held key.
-bool Core::tiltDue(int dir, double now) {
+bool Core::tiltDue(int dir, double now, int action) {
     bool fresh = dir != tiltDir_ || now - tiltLast_ > kTiltGapMs;
     tiltLast_ = now;
-    if (!fresh && now < tiltNext_) return false;
+    if (!fresh && (mediaToggle(action) || now < tiltNext_)) return false;
     tiltDir_ = dir;
     tiltNext_ = now + (fresh ? 2 * kTiltRepeatMs : kTiltRepeatMs);
     return true;
@@ -787,11 +790,8 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
                     break;                                    // down = next app (Alt+Tab held until release)
                 case 9: undoQ_ += n; kick_ = true; break;     // up = undo, down = redo
                 case 10:
-                    if (sm) {
-                        custAct_[0] = sm->act[T_SUP]; custKey_[0] = sm->key[T_SUP]; custTxt_[0] = sm->txt[T_SUP];
-                        custAct_[1] = sm->act[T_SDN]; custKey_[1] = sm->key[T_SDN]; custTxt_[1] = sm->txt[T_SDN];
-                    }
-                    custQ_ -= n; kick_ = true;
+                    customWheel_.push(*sm, n);
+                    kick_ = true;
                     break;
                 case 11: break;                               // Rotate (touch): no touch injection on Linux
                 }
@@ -805,7 +805,7 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
         if (const BtnMap* m = mapAt(pickMap(tb, mods, 0))) {
             if (m->act[T_CLICK]) {
                 clearPageWheel();
-                if (tiltDue(tb == 7 ? 1 : -1, now)) fire(m->act[T_CLICK], m->key[T_CLICK], m->txt[T_CLICK]);
+                if (tiltDue(tb == 7 ? 1 : -1, now, m->act[T_CLICK])) fire(m->act[T_CLICK], m->key[T_CLICK], m->txt[T_CLICK]);
                 return;
             }
         }
@@ -938,10 +938,9 @@ double Core::tick(double now, double dtMs, int mods) {
     if (deskQ_)   runAct(one(deskQ_) > 0 ? 23 : 22);
     if (undoQ_)   runAct(one(undoQ_) > 0 ? 34 : 35);
     if (brightQ_) runAct(one(brightQ_) > 0 ? ACT_BRIGHTUP : ACT_BRIGHTDN);
-    if (custQ_) {
-        int o = one(custQ_);
-        int idx = o > 0 ? 1 : 0;                              // 0 = T_SUP, 1 = T_SDN
-        fire(custAct_[idx], custKey_[idx], custTxt_[idx]);
+    if (!customWheel_.empty()) {
+        auto a = customWheel_.pop();
+        fire(a.action, a.combo, a.text);
     }
     if (appSwQ_) {                                            // Alt held, Tab per notch
         int o = one(appSwQ_);
@@ -1036,7 +1035,7 @@ double Core::tick(double now, double dtMs, int mods) {
     }
 
     // How long until something needs this thread again.
-    if (scrollBusy || zoomTailWait || autoMoving() || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || custQ_ || appSwQ_ || appSwEnd_ || zoomQ_)
+    if (scrollBusy || zoomTailWait || autoMoving() || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || !customWheel_.empty() || appSwQ_ || appSwEnd_ || zoomQ_)
         return 0.0;
     double wait = kIdle;
     if (zoomCtrl_) wait = std::min(wait, zoomCtrlUntil_ - now);

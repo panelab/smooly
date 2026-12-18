@@ -19,7 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
-#include "config.h"
+#include "buttonmotion.h"
 #include "pacing.h"
 
 namespace smooly { namespace mac {
@@ -112,11 +112,6 @@ struct GestureEase {
     }
     void reset() { rem = 0.0; quiet = 0.0; active = false; }
 };
-
-// A button with both a Click and Scroll and a Click and Drag action does one of them per
-// press: once the wheel has turned, the hand's small movements while it turns are not a
-// drag. A drag already under way keeps going.
-inline bool dragLive(bool wheelUsed, bool dragging) { return dragging || !wheelUsed; }
 
 // "Scroll in whole notches": the glide's timing, but sent as whole line events (one line
 // event per 120 units), for apps that move a full step for any wheel event.

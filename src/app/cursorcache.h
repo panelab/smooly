@@ -1,6 +1,6 @@
-// cursorcache.h: the cursor themes smooly makes ready on the user's PC (Windows).
+// cursorcache.h: the cursor themes smooly makes ready on Windows and Linux.
 //
-// smooly ships its vector themes as vectors (cursors/<Theme>/svg) and draws their .cur /
+// Windows ships vector themes as vectors (cursors/<Theme>/svg) and draws their .cur /
 // .ani files the first time one is picked (cursorbuild.h). The few themes that exist only
 // as finished files are listed in cursors/packs.ini and downloaded when first picked,
 // checked against the size and SHA-256 written there. Both end up in cursorCacheDir()

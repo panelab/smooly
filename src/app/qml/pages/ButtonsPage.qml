@@ -155,7 +155,9 @@ Page {
                     const o = App.buttons.buttonOptions(m)
                     const items = ["Rename…", (o.rep ? "✓ " : "") + "Keep repeating Press and Hold", "Press and Hold after: " + ["Global", "Short", "Normal", "Long", "Very long"][o.holdDly],
                                    "Double-click speed: " + ["Global", "Fast", "Normal", "Relaxed", "System"][o.dblSpd], "Remove this button"]
+                    if (o.toggle) items.splice(1, 1)
                     choiceMenu.openFor(this, items, -1, function (i) {
+                        if (o.toggle && i >= 1) ++i
                         if (i === 0) prompt.ask("Name this button", "Shown in the table (empty = the default name).", App.buttons.buttonName(m), function (t) { App.buttons.renameButton(m, t) })
                         else if (i === 1) App.buttons.setButtonOption(m, "rep", o.rep ? 0 : 1)
                         else if (i === 2) choiceMenu.openFor(this, ["Global setting", "Short", "Normal", "Long", "Very long"], o.holdDly, function (k) { App.buttons.setButtonOption(m, "holdDly", k) })
