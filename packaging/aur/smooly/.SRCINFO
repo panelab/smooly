@@ -14,8 +14,8 @@ pkgbase = smooly
 	depends = qt6-base
 	depends = qt6-declarative
 	depends = qt6-svg
+	depends = qt6-wayland
 	depends = hicolor-icon-theme
-	optdepends = qt6-wayland: native Wayland windows
 	source = smooly-0.6.19.tar.gz::https://github.com/panelab/smooly/archive/v0.6.19.tar.gz
 	sha256sums = b0b75e1a8a749756ed5de29bc0e328f2c6a918a037c31e02a4591a5ddf99a012
 
