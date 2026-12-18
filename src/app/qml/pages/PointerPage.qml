@@ -82,8 +82,10 @@ Page {
             id: themeBtn
             minWidth: 180
             property var themes: App.cursorThemesRevision >= 0 && App.caps.cursorThemes ? App.cursorThemes() : []
-            model: themes
-            currentIndex: Math.max(0, themes.indexOf(App.cursorTheme === "" ? themes[0] : App.cursorTheme))
+            model: App.cursorThemeLabels(themes)
+            displayText: themes[currentIndex] || ""
+            currentIndex: Math.max(0, themes.indexOf(App.pendingTheme || App.cursorTheme || themes[0]))
+            activateCurrent: true
             onActivated: function (i) { App.cursorTheme = themes[i] }
         }
         Btn {
@@ -92,22 +94,16 @@ Page {
         }
     }
     Caption {
-        visible: App.caps.cursorThemes && App.cursorWork !== ""
-        Layout.fillWidth: true
-        text: App.cursorWork
-    }
-    Caption {
         visible: App.caps.cursorThemes
         Layout.fillWidth: true
-        text: "Add any Windows cursor pack (a folder of .cur and .ani files) you've downloaded. smooly lists it here"
-              + (App.platform === "Linux" ? " and converts it for your desktop." : ".")
+        text: App.cursorWork || "Choose a theme or add a folder of .cur and .ani files."
     }
     SliderRow {
         visible: App.caps.cursorThemes
         key: "cursorScale"; text: "Pointer size"; from: 50; to: 400; stepSize: 5
         minText: "Small"; maxText: "Large"
         format: function (v) { return Math.round(v) === 100 ? "Normal" : (v / 100).toFixed(2).replace(/0$/, "") + "×" }
-        caption: "Cursors are drawn from vector art, so every size stays sharp."
+        caption: "Vector themes scale with your pointer size."
     }
 
     Divider { visible: App.platform === "Windows" }

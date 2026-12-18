@@ -43,7 +43,13 @@ const Pack* findPack(const QList<Pack>& packs, const QString& name) {
 QString bundledDir() {
     const QString o = qEnvironmentVariable("SMOOLY_CURSORS_DIR");
     if (!o.isEmpty()) return o;
+#ifdef SMOOLY_DOWNLOAD_PACKS
+    const QString local = QCoreApplication::applicationDirPath() + QStringLiteral("/../share/smooly/cursors");
+    if (QFileInfo::exists(local + QStringLiteral("/packs.ini"))) return local;
+    return QStringLiteral(SMOOLY_DATADIR "/smooly/cursors");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/cursors");
+#endif
 }
 QString cacheDir() { return QDir::fromNativeSeparators(QString::fromStdWString(cursorCacheDir())); }
 
@@ -102,8 +108,10 @@ QStringList available() {
 Need need(const QString& theme) {
     const QString b = bundledDir(), dest = cacheDir() + u'/' + theme;
     if (theme.isEmpty() || theme.contains(u'/') || theme.contains(u'\\') || theme.startsWith(u'.')) return Need::Unknown;
+#ifndef SMOOLY_DOWNLOAD_PACKS
     if (QFileInfo::exists(b + u'/' + theme + QStringLiteral("/svg/index.ini")))
         return cursorbuild::isBuilt(b + u'/' + theme, dest) ? Need::Ready : Need::Draw;
+#endif
     const QList<Pack> packs = readPacks(b + QStringLiteral("/packs.ini"));
     if (const Pack* p = findPack(packs, theme)) {
         QFile s(stampPath(dest));
@@ -187,13 +195,13 @@ bool prepare(const QString& theme, QString* error, const std::function<void(qint
         if (data.size() > p->size) { tooBig = true; rep->abort(); }
     });
     QObject::connect(rep, &QNetworkReply::downloadProgress, &loop, [&](qint64 got, qint64) {
-        if (progress) progress(got, p->size);
+        if (progress && got < p->size) progress(got, p->size);
     });
     QTimer poll;                                                             // a newer request cancels this one
     QObject::connect(&poll, &QTimer::timeout, &loop, [&] { if (stale && stale()) { cancelled = true; rep->abort(); } });
     poll.start(100);
     QObject::connect(rep, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    loop.exec();
+    if (!rep->isFinished()) loop.exec();
     if (rep->isOpen()) data += rep->readAll();
     const auto err = rep->error();
     const QString errText = rep->errorString();
@@ -204,7 +212,10 @@ bool prepare(const QString& theme, QString* error, const std::function<void(qint
         if (error) *error = QStringLiteral("Couldn't download the %1 cursors. Check the internet connection and pick it again. (%2)").arg(theme, errText);
         return false;
     }
-    return unpack(data, *p, dest, error);
+    if (!unpack(data, *p, dest, error)) return false;
+    // Local and cached replies can finish before downloadProgress is connected.
+    if (progress) progress(p->size, p->size);
+    return true;
 }
 
 }  // namespace smooly::cursorcache

@@ -162,7 +162,7 @@ QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
     // · 2 repeats by itself (volume, brightness, arrows... autorepeat like their keys).
     case RepeatRole:
         if (slot != T_HOLD || value <= 0) return -1;
-        return actRepeats(value) ? 2 : m.rep ? 1 : 0;
+        return mediaToggle(value) ? -1 : actRepeats(value) ? 2 : m.rep ? 1 : 0;
     case ListRole: return slot == SLOT_SCROLL ? 1 : slot == SLOT_DRAG ? 2 : 0;
     case NeedsKeyRole: return slot < T_NUM && value == ACT_SHORTCUT;
     case NeedsTextRole: return slot < T_NUM && actTakesText(value);
@@ -214,7 +214,7 @@ void ButtonsModel::addTrigger(int map, int slot) {
         else if (slot == SLOT_DRAG) m.drag = 15;   // Desktops & Task View: works with no further setup
         else if (slot >= 0 && slot < T_NUM && !m.act[slot]) m.act[slot] = slot == T_HOLD ? 2 : slot == T_DBL ? 25 : 6;
     }
-    rebuild(); b_->touched();
+    rebuild(); b_->buttonsTouched();
 }
 void ButtonsModel::removeTrigger(int map, int slot) {
     {
@@ -225,7 +225,7 @@ void ButtonsModel::removeTrigger(int map, int slot) {
         else if (slot == SLOT_DRAG) m.drag = 0;
         else if (slot >= 0 && slot < T_NUM) { m.act[slot] = 0; m.key[slot] = 0; m.txt[slot].clear(); }
     }
-    rebuild(); b_->touched();
+    rebuild(); b_->buttonsTouched();
 }
 void ButtonsModel::setValue(int map, int slot, int value) {
     bool structural = false;
@@ -238,27 +238,27 @@ void ButtonsModel::setValue(int map, int slot, int value) {
         else if (slot >= 0 && slot < T_NUM) { m.act[slot] = clampIdx(value, kNumButtonActions, 0); }
     }
     if (structural) rebuild(); else changedRow(map, slot);
-    b_->touched();
+    b_->buttonsTouched();
 }
 void ButtonsModel::setKey(int map, int slot, int packed) {
     { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size() || slot < 0 || slot >= T_NUM) return; g_maps[map].key[slot] = packed; }
-    changedRow(map, slot); b_->touched();
+    changedRow(map, slot); b_->buttonsTouched();
 }
 void ButtonsModel::setText(int map, int slot, const QString& text) {
     { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size() || slot < 0 || slot >= T_NUM) return; g_maps[map].txt[slot] = text.left(500).toStdWString(); }
-    changedRow(map, slot); b_->touched();
+    changedRow(map, slot); b_->buttonsTouched();
 }
 void ButtonsModel::removeButton(int map) {
     { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size()) return; g_maps.erase(g_maps.begin() + map); }
     std::vector<Row> rows;                       // the same rows minus this button's, later maps one lower
     for (const Row& r : rows_) if (r.map != map) rows.push_back({ r.kind, r.map > map ? r.map - 1 : r.map, r.slot });
     applyRows(std::move(rows), -1);
-    b_->touched();
+    b_->buttonsTouched();
 }
 void ButtonsModel::renameButton(int map, const QString& name) {
     { std::lock_guard<std::mutex> lk(g_mutex); if (map < 0 || map >= (int)g_maps.size()) return; g_maps[map].name = name.trimmed().left(60).toStdWString(); }
     for (int i = 0; i < (int)rows_.size(); i++) if (rows_[i].kind == 0 && rows_[i].map == map) { emit dataChanged(index(i), index(i), { TitleRole }); break; }
-    b_->touched();
+    b_->buttonsTouched();
 }
 QString ButtonsModel::buttonName(int map) const {
     std::lock_guard<std::mutex> lk(g_mutex);
@@ -269,7 +269,7 @@ QVariantMap ButtonsModel::buttonOptions(int map) const {
     std::lock_guard<std::mutex> lk(g_mutex);
     if (map < 0 || map >= (int)g_maps.size()) return {};
     const BtnMap& m = g_maps[map];
-    return { { "holdDly", m.holdDly }, { "dblSpd", m.dblSpd }, { "rep", m.rep } };
+    return { { "holdDly", m.holdDly }, { "dblSpd", m.dblSpd }, { "rep", m.rep }, { "toggle", mediaToggle(m.act[T_HOLD]) } };
 }
 void ButtonsModel::setButtonOption(int map, const QString& key, int v) {
     {
@@ -281,14 +281,14 @@ void ButtonsModel::setButtonOption(int map, const QString& key, int v) {
         else if (key == "rep") m.rep = v ? 1 : 0;
     }
     if (key == "rep") changedRow(map, T_HOLD);
-    b_->touched();
+    b_->buttonsTouched();
 }
 void ButtonsModel::restoreDefaults() {
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         DefaultMaps(g_maps);
     }
-    rebuild(); b_->touched();
+    rebuild(); b_->buttonsTouched();
 }
 
 // Capture codes arrive as the gesture happens in the "+" field: the press, then (flagged)
@@ -389,7 +389,7 @@ void ButtonsModel::capCommit(int code, int slot) {
         else if (had) msg = QStringLiteral("info|<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
         else msg = QStringLiteral("ok|Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
     }
-    rebuild(); b_->touched();
+    rebuild(); b_->buttonsTouched();
     if (!msg.isEmpty()) emit message(msg);
 }
 

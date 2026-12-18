@@ -59,15 +59,17 @@ if(UNIX AND NOT APPLE)
     FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
 endif()
 
-# Windows ships smooly's cursor themes as vectors and draws (or, for the few without
-# vectors, downloads) their .cur / .ani files on first use (cursorcache.h). The code is
-# plain Qt; the option exists so other platforms can build it to test it.
+# Windows and the Linux AppImage download raster packs on first use. Linux
+# distro packages can keep them offline. Only Windows needs to draw .cur files.
 if(WIN32)
   set(_cursor_cache_default ON)
 else()
   set(_cursor_cache_default OFF)
 endif()
-option(SMOOLY_CURSOR_CACHE "Draw and download cursor themes on first use (Windows)" ${_cursor_cache_default})
+option(SMOOLY_CURSOR_CACHE "Draw and download cursor themes on first use (Windows or Linux)" ${_cursor_cache_default})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SMOOLY_CURSOR_CACHE)
+  target_compile_definitions(smooly PRIVATE SMOOLY_DOWNLOAD_PACKS)
+endif()
 if(SMOOLY_CURSOR_CACHE)
   target_sources(smooly PRIVATE cursorbuild.cpp cursorbuild.h cursorcache.cpp cursorcache.h)
   target_compile_definitions(smooly PRIVATE SMOOLY_CURSOR_CACHE)
@@ -189,19 +191,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     get_filename_component(_theme ${_theme} NAME)
     install(DIRECTORY ${_svgdir} DESTINATION ${CMAKE_INSTALL_DATADIR}/smooly/cursors/${_theme})
   endforeach()
-  # The bundled raster packs (macOS Light / Dark, Linux (Sharp), Amber: Bibata, GPL-3.0)
-  # ship their Regular folder; the app converts it into an XCursor theme the same way as a
-  # pack the user adds. Generated vector themes (an svg/ next to Regular/) are skipped.
-  file(GLOB _pack_infs ${PROJECT_SOURCE_DIR}/cursors/*/Regular/install.inf)
-  foreach(_inf ${_pack_infs})
-    get_filename_component(_regdir ${_inf} DIRECTORY)
-    get_filename_component(_themedir ${_regdir} DIRECTORY)
-    get_filename_component(_theme ${_themedir} NAME)
-    if(NOT EXISTS ${_themedir}/svg/index.ini)
-      install(DIRECTORY ${_regdir} DESTINATION ${CMAKE_INSTALL_DATADIR}/smooly/cursors/${_theme}
-              FILES_MATCHING PATTERN "*.cur" PATTERN "*.ani" PATTERN "*.inf")
-    endif()
-  endforeach()
+  if(SMOOLY_CURSOR_CACHE)
+    install(FILES ${PROJECT_SOURCE_DIR}/cursors/packs.ini ${PROJECT_SOURCE_DIR}/cursors/ATTRIBUTION.txt
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/smooly/cursors)
+  else()
+    # The bundled raster packs (macOS Light / Dark, Linux (Sharp), Amber: Bibata, GPL-3.0)
+    # ship their Regular folder; the app converts it into an XCursor theme the same way as a
+    # pack the user adds. Generated vector themes (an svg/ next to Regular/) are skipped.
+    file(GLOB _pack_infs ${PROJECT_SOURCE_DIR}/cursors/*/Regular/install.inf)
+    foreach(_inf ${_pack_infs})
+      get_filename_component(_regdir ${_inf} DIRECTORY)
+      get_filename_component(_themedir ${_regdir} DIRECTORY)
+      get_filename_component(_theme ${_themedir} NAME)
+      if(NOT EXISTS ${_themedir}/svg/index.ini)
+        install(DIRECTORY ${_regdir} DESTINATION ${CMAKE_INSTALL_DATADIR}/smooly/cursors/${_theme}
+                FILES_MATCHING PATTERN "*.cur" PATTERN "*.ani" PATTERN "*.inf")
+      endif()
+    endforeach()
+  endif()
   install(FILES ${PROJECT_SOURCE_DIR}/packaging/linux/com.smooly.Smooly.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/icons/smooly.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps RENAME com.smooly.Smooly.svg)
   # What a package needs for smooly to reach the mouse without root: /dev/uinput for the

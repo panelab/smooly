@@ -34,9 +34,9 @@ namespace {
 
 // XCursor sizes written for each theme. The desktop asks for nominal size x screen scale
 // and takes the nearest, so these cover the pointer-size slider at 1x and HiDPI screens.
-const int kStaticSizes[] = { 20, 24, 32, 40, 48, 64, 96, 128, 192 };
-const int kAnimSizes[]   = { 20, 24, 32, 48, 64, 96 };
-const char* kStampVersion = "smooly-cursors 1";
+const int kStaticSizes[] = { 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 128, 192 };
+const int kAnimSizes[]   = { 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96 };
+const char* kStampVersion = "smooly-cursors 2";
 const char* kPrefix = "smooly-";
 
 // Role -> XCursor names (CSS names, X11 core names and the hashes old toolkits ask for).
@@ -93,7 +93,11 @@ QStringList themeRoots() {
     if (!app.isEmpty()) r << QDir(app).filePath(QStringLiteral("../share/smooly/cursors"));
     if (*SMOOLY_DATADIR) r << QStringLiteral(SMOOLY_DATADIR "/smooly/cursors");
     r << QDir(dataHome()).filePath(QStringLiteral("smooly/cursors"));
+#ifdef SMOOLY_DOWNLOAD_PACKS
+    r << QString::fromStdWString(cursorCacheDir());
+#else
     if (*SMOOLY_SOURCE_DIR) r << QStringLiteral(SMOOLY_SOURCE_DIR "/cursors");
+#endif
     QStringList out;
     for (auto& p : r) {
         QString c = QDir::cleanPath(p);
@@ -169,13 +173,15 @@ QString svgPath(const QString& themeDir, const RoleInfo& r, int frame) {
 
 // The art is drawn on a 32-unit grid: a size-N cursor is that grid drawn N px wide.
 QImage renderSvg(QSvgRenderer& svg, int px) {
-    QImage img(px, px, QImage::Format_ARGB32_Premultiplied);
+    const int side = px <= 64 ? px * 2 : px;
+    QImage img(side, side, QImage::Format_ARGB32_Premultiplied);
     img.fill(Qt::transparent);
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    svg.render(&p, QRectF(0, 0, px, px));
-    return img;
+    svg.render(&p, QRectF(0, 0, side, side));
+    p.end();
+    return side == px ? img : img.scaled(px, px, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 int hot(double units, int px) { return qBound(0, int(std::floor(units * px / 32.0)), px - 1); }
@@ -672,6 +678,7 @@ QStringList themes() {
     QStringList out{ defaultName() };
     for (auto& root : themeRoots()) {
         for (auto& e : QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+            if (e.fileName().endsWith(QStringLiteral(".building"))) continue;
             if (!isTheme(e.absoluteFilePath())) continue;
             if (!out.contains(e.fileName())) out << e.fileName();
         }

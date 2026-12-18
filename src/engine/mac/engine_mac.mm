@@ -823,7 +823,7 @@ private:
     void requestMoveTapSync();                 // any thread: updateMoveTap on the tap thread soon
     void glideMoved(int dx, int dy);           // tap thread: the pointer moved during a glide
     void freeze(bool on);
-    bool tiltDue(int dir);
+    bool tiltDue(int dir, int action = 0);
     // --- actions
     void fire(int a, int k, const std::wstring& t);
     void after(double ms, dispatch_block_t b);
@@ -896,7 +896,9 @@ private:
     CGRect            m_capRect = CGRectNull;     // the "+" field on screen; null = unknown
     std::atomic<int>  m_capBtn{0};            // a press taken by capture mode, until its release (tap thread)
     std::atomic<bool> m_capWheeled{false};
-    int               m_capCode = 0, m_capMoved = 0;
+    int               m_capCode = 0;
+    DragStart         m_capStart;
+    bool              m_capDragged = false;
     std::atomic<int>  m_cfgGen{0};            // bumped by settingsChanged: drops cached app lookups
     double m_startAt = 0.0;
 
@@ -1044,14 +1046,15 @@ private:
     double   m_lastClickAt = 0;
     std::atomic<unsigned> m_pendGen{0};
     bool     m_frozen = false;
-    int      m_dragTotal = 0, m_dragAccX = 0, m_dragAccY = 0;
+    DragStart m_dragStart;
+    int      m_dragAccX = 0, m_dragAccY = 0;
     int      m_pressDx = 0, m_pressDy = 0;   // the hand's travel since the press
     CGPoint  m_pressAt = CGPointZero;        // where the press was
     int      m_swAxis = 0;                   // this drag's swipe motion, once picked (0 = not a swipe)
     double   m_swSign = 1.0;                 // Mission Control drag: the first direction opens it
     DragLock m_lock;                                   // Scroll & Navigate: scroll or swipe
     RateVel2D m_dragVel;
-    int      m_gestDx = 0, m_gestDy = 0; bool m_gestArmed = true, m_gestFired = false; double m_gestLastT = 0;
+    int      m_gestDx = 0, m_gestDy = 0; FlickActions m_flicks; bool m_gestArmed = true, m_gestFired = false; double m_gestLastT = 0;
     long     m_trailX = 0, m_trailY = 0;
     ShapeRecorder m_shapeRec;
     int      m_wheelAcc = 0;
@@ -1335,7 +1338,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
         if (down && (btn >= 3 || mods || with) && capturesAt(ev)) {
             m_swallowUp |= bit;
             m_capCode = btn | (mods << 4) | (with << 8);
-            m_capMoved = 0; m_capWheeled.store(false); m_capBtn.store(btn);
+            m_capStart = {}; m_capDragged = false; m_capWheeled.store(false); m_capBtn.store(btn);
             if (m_ev.captured) m_ev.captured(m_capCode);
             if (m_ev.seen) m_ev.seen();
             updateMoveTap();
@@ -1554,9 +1557,9 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     const int pb = m_pBtn.load();
 
     if (m_capBtn.load()) {   // a captured press that travels far enough is Click and Drag
-        if (m_capMoved >= 0) {
-            m_capMoved += std::abs(dx) + std::abs(dy);
-            if (m_capMoved >= kCapDragPx) { m_capMoved = -1; if (m_ev.captured) m_ev.captured(m_capCode | kCapDrag); }
+        if (!m_capDragged && m_capStart.feed(dx, dy, kCapDragPx)) {
+            m_capDragged = true;
+            if (m_ev.captured) m_ev.captured(m_capCode | kCapDrag);
         }
         return ev;
     }
@@ -1591,7 +1594,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
             int a = 0, k = 0; std::wstring t;
             { std::lock_guard<std::mutex> p(m_pm);
               if (m_pHasMap) { int sl = gestSlot(m_pMapSnap, m_gestDx, m_gestDy); a = m_pMapSnap.act[sl]; k = m_pMapSnap.key[sl]; t = m_pMapSnap.txt[sl]; } }
-            if (a > 0) fire(a, k, t);
+            if (m_flicks.accept(a)) fire(a, k, t);
             m_gestFired = true; m_gestArmed = false;
         }
     }
@@ -1599,8 +1602,7 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
         m_trailX += dx; m_trailY += dy;
         m_shapeRec.record(m_trailX, m_trailY);
     }
-    m_dragTotal += std::abs(dx) + std::abs(dy);
-    if (m_dragTotal < zone && !m_pDragged.load()) return ev;
+    if (!m_pDragged.load() && !m_dragStart.feed(dx, dy, zone)) return ev;
     bool first = !m_pDragged.exchange(true);
     if (first && holds) freeze(true);
 
@@ -1740,11 +1742,11 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
 }
 
 // ======================================================================= wheel
-bool MacEngine::tiltDue(int dir) {   // a held tilt autorepeats like a held key
+bool MacEngine::tiltDue(int dir, int action) {   // a held tilt autorepeats like a held key
     double now = nowMs();
     bool fresh = dir != m_tiltDir || now - m_tiltLastAt > kTiltGapMs;
     m_tiltLastAt = now;
-    if (!fresh && now < m_tiltNextAt) return false;
+    if (!fresh && (mediaToggle(action) || now < m_tiltNextAt)) return false;
     m_tiltDir = dir;
     m_tiltNextAt = now + (fresh ? 2 * kTiltRepeatMs : kTiltRepeatMs);
     return true;
@@ -2082,7 +2084,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c
         int a = 0, k = 0; std::wstring t;
         { std::lock_guard<std::mutex> l(g_mutex);
           if (const BtnMap* m = mapAt(pickBtn(tb, mods, 0))) { a = m->act[T_CLICK]; k = m->key[T_CLICK]; t = m->txt[T_CLICK]; } }
-        if (a) { if (tiltDue(tb == 7 ? 1 : -1)) fire(a, k, t); return NULL; }
+        if (a) { if (tiltDue(tb == 7 ? 1 : -1, a)) fire(a, k, t); return NULL; }
     }
 
     m_glideStopPx = c.stopMove ? kGlideNudgePx : kGlideLeavePx;
@@ -2284,14 +2286,14 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
             // release is swallowed, since its down never reached the app either.
             if (int old = m_pBtn.load()) { if (old != btn) m_swallowUp |= 1u << old; dropPressEffects(); }
             da = dragSupported(m->drag) ? m->drag : 0;
-            holdAct = (da == 7 || da == 14) ? 0 : m->act[T_HOLD];   // these own the button: no Hold
+            holdAct = m->act[T_HOLD];
             holdMs = holdMsFor(m);
             {
                 std::lock_guard<std::mutex> p(m_pm);
                 m_pBtn.store(btn); m_pressGen++; m_pMapSnap = *m; m_pHasMap = true; m_pGen = curGen; m_pDownAt = nowMs();
                 m_pHoldFired = false; m_pPressFired = false;
                 m_pHoldAct = holdAct; m_pHoldKey = m->key[T_HOLD]; m_pHoldTxt = m->txt[T_HOLD];
-                m_pHoldMs = holdMs; m_pHoldRep = m->rep != 0 || actRepeats(m->act[T_HOLD]);
+                m_pHoldMs = holdMs; m_pHoldRep = repeatHold(m->act[T_HOLD], m->rep);
             }
             m_pScrolled.store(false); m_pDragged.store(false); m_pDragAct.store(da);
             managed = true;
@@ -2317,9 +2319,9 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
         else fire(pa, pk, pt);
         return NULL;   // the release is swallowed too
     }
-    m_dragTotal = 0; m_dragAccX = m_dragAccY = 0; m_lock.reset();
+    m_dragStart = {}; m_dragAccX = m_dragAccY = 0; m_lock.reset();
     m_pressDx = m_pressDy = 0; m_pressAt = CGEventGetLocation(ev); m_swAxis = 0;
-    m_gestDx = m_gestDy = 0; m_gestFired = false; m_gestArmed = true; m_gestLastT = nowMs();
+    m_gestDx = m_gestDy = 0; m_flicks = {}; m_gestFired = false; m_gestArmed = true; m_gestLastT = nowMs();
     m_trailX = m_trailY = 0;
     m_shapeRec.clear(); if (da == 14) m_shapeRec.begin();
     m_autoX.store(0); m_autoY.store(0); m_wheelAcc = 0;

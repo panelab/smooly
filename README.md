@@ -95,12 +95,13 @@ The full list, as the Windows build has it. The table above says what each other
   drawn for smooly, plus **HugeIcons** and **Phosphor** (light and dark) built from those
   open icon sets. Every cursor role is covered: arrow, help, busy, text, resize, move,
   link (a glove hand), pen, pin, person, open and grabbing hands.
-- **Sharp at any size**: each theme is SVG, rendered to every size from 32 to 256 px, so
-  a big pointer, a 4K screen or shake-to-locate never shows enlarged pixels.
+- **Vector themes work offline** and render locally at multiple sizes for standard and high-DPI displays.
 - **Pointer size slider** (50–400 %), like macOS' Pointer size.
 - **Add cursor pack…**: any Windows `.cur`/`.ani` pack you've downloaded. On Linux smooly
   converts it into a cursor theme for your desktop.
-- Also bundled: the Bibata themes (macOS-like light/dark, Linux-sharp) and Amber.
+- On Windows and in the Linux AppImage, Amber, Linux (Sharp), macOS Light and macOS Dark
+  download on first use. The picker shows each download size. The app verifies the pack
+  and caches it locally for later use. Other Linux builds bundle these themes by default.
 
 ### 🔘 Buttons
 Register middle, back, forward, either tilt direction, the **Logitech thumb
@@ -132,6 +133,9 @@ shows the last button pressed. Per button:
   for a second action), or **shapes**: draw an L, a V, a Z, an N or any two-stroke
   turn and the action fires when the button is let go, so shapes never fight the
   instant flicks. A trail follows the pointer while drawing.
+- A stationary hold can share a button with flicks or shapes. Once you use
+  Click + Scroll, small pointer movements won't start a new drag on that press.
+  Mute and Play / Pause fire once per hold or continuous tilt, even with repeat enabled.
 - **Timing**: hold delay and double-click speed globally or per button, drag
   sensitivity, autoscroll speed, desktop switch distance, invert drag, and a
   **debounce** filter for worn switches that double-click on their own.

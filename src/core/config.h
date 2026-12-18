@@ -178,7 +178,7 @@ static const wchar_t* const kButtonActions[] = {
 };
 static const int kNumButtonActions = (int)(sizeof(kButtonActions) / sizeof(kButtonActions[0]));
 enum : int { ACT_SHORTCUT = 7, ACT_TEXT = 8, ACT_OPEN = 9, ACT_HOLD_CTRL = 10, ACT_HOLD_WIN = 13,
-             ACT_SPEEDCYCLE = 55, ACT_FIND = 56, ACT_PRECISION = 57, ACT_PAUSE = 58, ACT_RUN = 59,
+             ACT_MUTE = 16, ACT_PLAYPAUSE = 17, ACT_SPEEDCYCLE = 55, ACT_FIND = 56, ACT_PRECISION = 57, ACT_PAUSE = 58, ACT_RUN = 59,
              ACT_MICMUTE = 60, ACT_AUDIOOUT = 61, ACT_BRIGHTUP = 62, ACT_BRIGHTDN = 63,
              ACT_AUTOCLICK = 64, ACT_MACRO = 65, ACT_APPWINDOWS = 66, ACT_LOOKUP = 67,
              ACT_SMARTZOOM = 68,   // a trackpad's two-finger double tap: zoom to what is under the pointer (macOS)
@@ -195,6 +195,21 @@ static inline bool actIsModifier(int a) { return a >= ACT_HOLD_CTRL && a <= ACT_
 static inline bool actRepeats(int a) {
     return a == 14 || a == 15 || a == 34 || a == 35 || a == 37 || a == 38 || (a >= 47 && a <= 54) || a == 62 || a == 63;
 }
+
+// A stream of repeat events must not immediately undo a media toggle.
+static inline bool mediaToggle(int a) { return a == ACT_MUTE || a == ACT_PLAYPAUSE || a == ACT_MICMUTE; }
+static inline bool repeatHold(int a, bool requested) { return !mediaToggle(a) && (requested || actRepeats(a)); }
+
+// A pause can re-arm a gesture while the same button is still down. Allow a
+// different action, but require a new press to repeat the same media toggle.
+struct FlickActions {
+    int last = 0;
+    bool accept(int action) {
+        if (!action || (action == last && mediaToggle(action))) return false;
+        last = action;
+        return true;
+    }
+};
 
 // Action while the button is held and the wheel is turned (Click and Scroll).
 //   0 None · 1 Horizontal scroll · 2 Zoom (Ctrl+wheel) · 3 Fast (swift) scroll · 4 Volume · 5 Switch tabs · 6 Switch desktop

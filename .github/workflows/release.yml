@@ -131,7 +131,7 @@ jobs:
           python -m pip install -q cryptography
           python scripts/appcast.py "$v" "${{ steps.rel.outputs.dir }}/smooly-$v-setup.exe" \
             "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-setup.exe" appcast-windows.xml \
-            --os windows --installer-args "/SILENT /NORESTART"
+            --os windows --installer-args "/VERYSILENT /NORESTART"
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -204,7 +204,7 @@ jobs:
           # (with the release certificate, or ad-hoc without one).
           scripts/mac_bundle.sh build/src/app/smooly.app
           mkdir -p dmg && cp -R build/src/app/smooly.app dmg/ && ln -s /Applications dmg/Applications   # drag to install
-          hdiutil create -volname smooly -srcfolder dmg -ov -format UDZO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
+          hdiutil create -volname smooly -srcfolder dmg -ov -format ULMO "smooly-${{ steps.ver.outputs.version }}-macos.dmg"
       - name: Update feed (Sparkle appcast)
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
@@ -240,10 +240,13 @@ jobs:
       - name: Build and test
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build libgl-dev libegl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libfuse2
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DSMOOLY_CURSOR_CACHE=ON
           cmake --build build
           ctest --test-dir build --output-on-failure
           DESTDIR=$PWD/AppDir cmake --install build
+          test -f AppDir/usr/share/smooly/cursors/packs.ini
+          test -f AppDir/usr/share/smooly/cursors/Onyx/svg/index.ini
+          test -z "$(find AppDir/usr/share/smooly/cursors -iname '*.cur' -o -iname '*.ani')"
       - name: AppImage
         run: |
           curl -fsSLo linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage

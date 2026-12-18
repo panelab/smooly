@@ -108,6 +108,7 @@ public:
     std::vector<int> unavailableDragActions() const override { return { 11, 12, 13, 16 }; }   // 16 Pinch zoom: macOS only
     std::vector<int> unavailableScrollActions() const override { return { 11, 12, 13, 15 }; }   // Resize window, Desktop & Launchpad: macOS only
     std::wstring platformName() const override { return L"Linux"; }
+    void buttonsChanged() override { refreshSnapshot(); }
     void settingsChanged() override { refreshSnapshot(); reapplyFront(); applyTrackpad(); }
     void setMaster(bool on) override {
         (void)on;                  // the app has already set g_cfg.enabled

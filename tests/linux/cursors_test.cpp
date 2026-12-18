@@ -135,13 +135,13 @@ int main(int argc, char** argv) {
     const QString dir = home.filePath("share/icons/smooly-Onyx");
     CHECK(QFileInfo::exists(dir + "/index.theme"));
     auto arrow = readXcursor(dir + "/cursors/default");
-    CHECK_EQ(arrow.size(), 9);                    // 20 .. 192 px
+    CHECK_EQ(arrow.size(), 16);                   // 12 .. 192 px
     for (auto& e : arrow) {
         CHECK(e.w == e.size && e.h == e.size);
         CHECK(e.hx < e.w / 3 && e.hy < e.h / 3);  // the tip is top-left
     }
     auto busy = readXcursor(dir + "/cursors/wait");
-    CHECK_EQ(busy.size(), 18 * 6);                // 18 frames at 6 sizes
+    CHECK_EQ(busy.size(), 18 * 14);               // 18 frames at 14 sizes
     if (!busy.isEmpty()) CHECK_EQ(busy[0].delay, 50u);
     CHECK(QFileInfo(dir + "/cursors/left_ptr").isSymLink());
     CHECK(QFileInfo(dir + "/cursors/grabbing").exists());
