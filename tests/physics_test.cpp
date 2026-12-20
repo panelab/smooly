@@ -21,12 +21,10 @@ static Run play(ScrollAxis& ax, double hz, double maxMs = 5000) {
     Run r; double acc = 0, dt = 1000.0 / hz;
     while (ax.rem != 0.0 && r.ms < maxMs) {
         acc += stepAxis(ax, dt);
-        int w = (int)acc; acc -= w;
+        int w = ax.rem ? frameUnits(acc) : (int)std::lround(acc); acc -= w;
         if (w) { r.total += w; r.messages++; r.emitted.push_back(w); }
         r.ms += dt;
     }
-    int w = (int)std::lround(acc);   // what the remainder adds up to by the next notch
-    r.total += w;
     return r;
 }
 
@@ -68,6 +66,65 @@ int main() {
             }
         }
         std::printf("  %-10s %8d %8d %8d   %.0f ms\n", names[s], msgs[0], msgs[1], msgs[2], ms120);
+    }
+
+    // Compare one notch with the same input delivered in eight high-resolution
+    // packets before the first frame. Check fractional motion and integer output
+    // through a late frame, including the longest and shortest slider settings.
+    for (double hz : {60., 90., 120., 144., 165., 240.}) {
+        for (double glide : {.4, 1., 2.5}) {
+            double previous = 0;
+            for (int s = 1; s <= 5; ++s) {
+                ScrollAxis one, split;
+                const Curve c = curveFor(s, glide);
+                planScroll(one, 150, 1500, c);
+                for (int i = 0; i < 8; ++i) planScroll(split, -18.75, 1500, c);
+                double elapsed = 0, distance = 0;
+                int emitted = 0;
+                for (int f = 0; f < 500 && one.rem; ++f) {
+                    const double dt = f == 5 ? 31. : 1000. / hz;
+                    const double step = stepAxis(one, dt);
+                    CHECK(std::fabs(step + stepAxis(split, dt)) < 1e-8, "packet-dependent glide");
+                    CHECK(step >= 0 && one.rem >= 0, "reversed in a coast");
+                    if (!f) CHECK(step > 0, "missed first frame");
+                    distance += step;
+                    elapsed += dt;
+                    const double owed = distance - emitted;
+                    emitted += one.rem ? frameUnits(owed) : (int)std::lround(owed);
+                    CHECK(std::fabs(emitted - distance) <= .500001, "frame rounding drift");
+                }
+                CHECK(emitted == 150 && !one.rem && !split.rem, "wrong final distance");
+                CHECK(elapsed >= previous, "higher smoothness ended sooner");
+                previous = elapsed;
+            }
+        }
+    }
+    CHECK(!frameUnits(.5) && !frameUnits(-.5), "half-unit oscillation");
+
+    // Eight evenly spaced turns per second. Check the velocity envelope
+    // after the first second, separately from integer pixel quantization.
+    {
+        ScrollAxis ax;
+        double low = 1e9, high = 0;
+        for (int i = 0; i < 24; ++i) {
+            const double before = ax.vel;
+            planScroll(ax, 150, 1500, curveFor(3));
+            if (i) CHECK(std::fabs(ax.vel - before) < 1e-9, "velocity step on retarget");
+            for (int f = 0; f < 15; ++f) {
+                stepAxis(ax, 1000. / 120);
+                if (i >= 8) { low = std::min(low, ax.vel); high = std::max(high, ax.vel); }
+            }
+        }
+        CHECK(high - low < .12, "steady reading speed varies by %.3f units/ms", high - low);
+        stopAxis(ax);
+        CHECK(stepAxis(ax, 16) == 0 && !ax.vel, "stopped wheel resumed");
+    }
+    {
+        ScrollAxis ax;
+        planScroll(ax, 150, 1500, curveFor(3, 2.5));
+        CHECK(stepAxis(ax, 40) > 18, "long glide starts too slowly");
+        planInertia(ax, -2, 4000, 1.2);
+        CHECK(stepAxis(ax, 8) < 0, "wheel tail leaked into release inertia");
     }
 
     {   // a steady spin (10 notches/s for 1 s, smoothness High, 120 Hz): every unit lands,

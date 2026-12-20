@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <vector>
 #include "buttonmotion.h"
+#include "physics.h"
 #include "pacing.h"
 
 namespace smooly { namespace mac {
@@ -53,12 +54,13 @@ struct FrameOut {
 //       once, and a page stops dead at its end.
 struct GlideOut {
     double accV = 0.0, accH = 0.0;
-    FrameOut step(double unitsV, double unitsH, bool busy) {
+    FrameOut step(double unitsV, double unitsH, bool busy, bool wheel = true) {
         FrameOut o;
         accV += unitsV * kPxPerUnit;
         accH += unitsH * kPxPerUnit;
         if (busy) {
-            o.dy = (int)accV; o.dx = (int)accH;            // truncate toward zero, keep the rest
+            o.dy = wheel ? frameUnits(accV) : (int)accV;
+            o.dx = wheel ? frameUnits(accH) : (int)accH;
             accV -= o.dy; accH -= o.dx;
         } else {                                            // at rest: round off the last fraction
             o.dy = (int)std::lround(accV); o.dx = (int)std::lround(accH);

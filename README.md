@@ -40,22 +40,23 @@ The full list, as the Windows build has it. The table above says what each other
 - **Momentum scrolling**: chunky wheel notches become smooth, eased motion.
   Smoothness from *Low* (snappy) to *Buttery* (long glide), plus a **Glide**
   slider that stretches or shortens any preset. Short scrolls stay responsive.
-- **Physical deceleration**: every notch cruises at a constant speed and then
-  hands off to a drag curve (`v' = -a·v^b`). The tail is integrated in closed
-  form, so a glide ends exactly where it should with no jump on the last frame.
-  Sustained scrolling keeps accelerating from the speed already on the axis, and
-  a direction change resets it instantly.
+- **Glide and momentum**. A short ramp gets the wheel moving on the first frame.
+  Repeated turns build on the current velocity. The cruise lasts longer between
+  reading-speed turns and shortens during a fast spin. The coast eases to zero,
+  with its distance calculated from elapsed time so the same turn travels the
+  same distance across refresh rates. Glide stretches the coast more than the
+  initial response. Dragging and release inertia use separate friction curves.
 - **Paced to the screen**: frames match the refresh rate of the monitor under
   the cursor (60 to 240 Hz). Messages per notch, measured by the test harness in
   `tests/physics_test.cpp`:
 
   | Smoothness | 60 Hz | 120 Hz | 144 Hz | Glide at 120 Hz |
   |---|---|---|---|---|
-  | Low | 10 | 20 | 24 | 167 ms |
-  | Medium | 13 | 26 | 30 | 217 ms |
-  | High | 17 | 34 | 39 | 283 ms |
-  | Very High | 19 | 36 | 42 | 308 ms |
-  | Buttery | 23 | 44 | 52 | 383 ms |
+  | Low | 8 | 16 | 19 | 142 ms |
+  | Medium | 11 | 22 | 26 | 200 ms |
+  | High | 14 | 27 | 32 | 258 ms |
+  | Very High | 18 | 34 | 39 | 325 ms |
+  | Buttery | 22 | 42 | 49 | 417 ms |
 
 - **Hi-res and free-spinning wheels** scroll the right distance: a message worth
   an eighth of a notch moves an eighth of a notch.

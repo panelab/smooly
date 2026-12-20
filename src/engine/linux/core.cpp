@@ -970,6 +970,7 @@ double Core::tick(double now, double dtMs, int mods) {
             stopGlide();
         }
     }
+    const bool wheelV = axV.wheel.tail > 0, wheelH = axH.wheel.tail > 0;
     double emitV = stepAxis(axV, dtMs), emitH = stepAxis(axH, dtMs);
     const bool scrollBusy = axV.rem != 0.0 || axH.rem != 0.0;
     const bool whole = glideWheel_ && glideWhole_;
@@ -992,7 +993,7 @@ double Core::tick(double now, double dtMs, int mods) {
     }
     if (emitV != 0.0) {
         accV_ += emitV;
-        int w = whole ? (int)(accV_ / 120.0) * 120 : (int)accV_;
+        int w = whole ? (int)(accV_ / 120.0) * 120 : wheelV ? frameUnits(accV_) : (int)accV_;
         if (w && zoomGlide) {
             // Smooth zoom (bound to Alt, the app needs Ctrl to read the wheel as zoom): hold
             // the glide back until Ctrl has been down a moment.
@@ -1004,7 +1005,7 @@ double Core::tick(double now, double dtMs, int mods) {
     }
     if (emitH != 0.0) {
         accH_ += emitH;
-        int w = whole ? (int)(accH_ / 120.0) * 120 : (int)accH_;
+        int w = whole ? (int)(accH_ / 120.0) * 120 : wheelH ? frameUnits(accH_) : (int)accH_;
         accH_ -= w;
         wheelOut(true, w);
     }
