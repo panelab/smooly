@@ -2,6 +2,7 @@
 #ifdef SMOOLY_HAVE_UPDATER
 #include "updater.h"
 #endif
+#include "i18n.h"
 #include "keys.h"
 #include "store.h"
 #ifdef SMOOLY_CURSOR_CACHE
@@ -31,7 +32,7 @@
 static QString W(const std::wstring& s) { return QString::fromStdWString(s); }
 static std::wstring WS(const QString& s) { return s.toStdWString(); }
 template <size_t N> static QStringList list(const wchar_t* const (&a)[N]) {
-    QStringList l; for (auto* s : a) l << QString::fromWCharArray(s); return l;
+    QStringList l; for (auto* s : a) l << T(QString::fromWCharArray(s)); return l;
 }
 
 // ---- the simple settings, by name ---------------------------------------------------
@@ -68,6 +69,7 @@ static const Field kFields[] = {
     { "curveSens", &Config::curveSens, 2, 30 },   { "curveAccel", &Config::curveAccel, 0, 50 },
     { "curveCap", &Config::curveCap, 10, 60 },    { "curveOffset", &Config::curveOffset, 0, 10 },
     { "logi", &Config::logi, 0, 1 },              { "smartShift", &Config::smartShift, 0, 5 },
+    { "lang", &Config::lang, 0, smooly::i18n::kNumLanguages - 1 },
 };
 static const Field* fieldByName(const QString& k) {
     for (auto& f : kFields) if (k == QLatin1String(f.name)) return &f;
@@ -102,6 +104,7 @@ QVariant SettingsMap::updateValue(const QString& key, const QVariant& input) {
     else if (key == QLatin1String("autoUpdate")) smooly::updater::setAutomatic(v != 0);
 #endif
     if (key == QLatin1String("onlyListed")) g_exclGen.fetch_add(1);
+    if (key == QLatin1String("lang")) emit b_->languageChanged();
     b_->touched();
     return v;
 }
@@ -191,7 +194,7 @@ void Backend::fixAccess() {
         fixing_ = false; emit fixingAccessChanged();
         if (!ok) {
             qWarning("smooly: Allow access failed: %s", qPrintable(why));
-            emit notify(QStringLiteral("Couldn't allow access (%1). Copy the command and run it in a terminal instead.").arg(why));
+            emit notify(T("Couldn't allow access (%1). Copy the command and run it in a terminal instead.").arg(why));
             return;
         }
         qWarning("smooly: access granted through pkexec");
@@ -317,6 +320,11 @@ bool Backend::isMac() const {
 }
 
 QStringList Backend::choices(const QString& key) const {
+    if (key == "lang") {   // each language in its own words
+        QStringList l; l << T("System");
+        for (int i = 1; i < smooly::i18n::kNumLanguages; i++) l << QString::fromUtf8(smooly::i18n::kLanguages[i].name);
+        return l;
+    }
     static const wchar_t* const kSmooth[6] = { L"Off", L"Low", L"Medium", L"High", L"Very High", L"Buttery" };
     if (key == "smoothness") return list(kSmooth);
     if (key == "tilt") return list(kTiltActions);
@@ -330,7 +338,7 @@ QStringList Backend::choices(const QString& key) const {
     if (key == "holdDelay") return list(kHoldDelayNames);
     if (key == "dblSpeed") {
         QStringList l = list(kDblClickNames);
-        if (platform() != QLatin1String("Windows")) l[3] = QStringLiteral("System setting");
+        if (platform() != QLatin1String("Windows")) l[3] = T("System setting");
         return l;
     }
     if (key == "dragZone") return list(kDragZoneNames);
@@ -363,39 +371,39 @@ QStringList Backend::choices(const QString& key) const {
 QString Backend::actionLabel(int a) const {
     struct L { int id; const char* name; };
     static const L mac[] = {
-        { 10, "Hold Control" }, { 12, "Hold Option" }, { 13, "Hold Command" },
-        { 20, "Mission Control" }, { 22, "Space to the left" }, { 23, "Space to the right" },
-        { 30, "Full screen on / off" }, { 31, "Screenshot (selection)" }, { 32, "Lock screen" },
-        { 41, "Emoji & Symbols" }, { 45, "Spotlight" }, { 66, "App Exposé (app windows)" }, { 67, "Look up & Quick Look" },
+        { 10, I18N_NOOP("Hold Control") }, { 12, I18N_NOOP("Hold Option") }, { 13, I18N_NOOP("Hold Command") },
+        { 20, I18N_NOOP("Mission Control") }, { 22, I18N_NOOP("Space to the left") }, { 23, I18N_NOOP("Space to the right") },
+        { 30, I18N_NOOP("Full screen on / off") }, { 31, I18N_NOOP("Screenshot (selection)") }, { 32, I18N_NOOP("Lock screen") },
+        { 41, I18N_NOOP("Emoji & Symbols") }, { 45, I18N_NOOP("Spotlight") }, { 66, I18N_NOOP("App Exposé (app windows)") }, { 67, I18N_NOOP("Look up & Quick Look") },
     };
     static const L linux_[] = {
-        { 12, "Hold Alt" }, { 13, "Hold Super" }, { 20, "Overview" }, { 22, "Workspace left" },
-        { 23, "Workspace right" }, { 32, "Lock screen" }, { 45, "App launcher" },
+        { 12, I18N_NOOP("Hold Alt") }, { 13, I18N_NOOP("Hold Super") }, { 20, I18N_NOOP("Overview") }, { 22, I18N_NOOP("Workspace left") },
+        { 23, I18N_NOOP("Workspace right") }, { 32, I18N_NOOP("Lock screen") }, { 45, I18N_NOOP("App launcher") },
     };
     a = clampIdx(a, kNumButtonActions, 0);
     const QString p = platform();
-    if (isMac()) { for (auto& e : mac) if (e.id == a) return QString::fromUtf8(e.name); }
-    else if (p == QLatin1String("Linux")) { for (auto& e : linux_) if (e.id == a) return QString::fromUtf8(e.name); }
-    return platformWords(QString::fromWCharArray(kButtonActions[a]));
+    if (isMac()) { for (auto& e : mac) if (e.id == a) return T(e.name); }
+    else if (p == QLatin1String("Linux")) { for (auto& e : linux_) if (e.id == a) return T(e.name); }
+    return T(platformWords(QString::fromWCharArray(kButtonActions[a])));
 }
 
 // The few names the shared action lists borrow from Windows, in this platform's words.
 QString Backend::platformWords(const QString& s) const {
     if (isMac()) {
-        if (s == QLatin1String("Task View")) return QStringLiteral("Mission Control");
-        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch Space");
-        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Spaces & Mission Control");
-        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+        if (s == QLatin1String("Task View")) return QStringLiteral(I18N_NOOP("Mission Control"));
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral(I18N_NOOP("Switch Space"));
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral(I18N_NOOP("Spaces & Mission Control"));
+        if (s == QLatin1String("Lock PC")) return QStringLiteral(I18N_NOOP("Lock screen"));
     } else if (platform() == QLatin1String("Linux")) {
-        if (s == QLatin1String("Task View")) return QStringLiteral("Overview");
-        if (s == QLatin1String("Switch desktop")) return QStringLiteral("Switch workspace");
-        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral("Workspaces & Overview");
-        if (s == QLatin1String("Lock PC")) return QStringLiteral("Lock screen");
+        if (s == QLatin1String("Task View")) return QStringLiteral(I18N_NOOP("Overview"));
+        if (s == QLatin1String("Switch desktop")) return QStringLiteral(I18N_NOOP("Switch workspace"));
+        if (s == QLatin1String("Desktops & Task View")) return QStringLiteral(I18N_NOOP("Workspaces & Overview"));
+        if (s == QLatin1String("Lock PC")) return QStringLiteral(I18N_NOOP("Lock screen"));
     }
     return s;
 }
-QString Backend::scrollLabel(int a) const { return platformWords(QString::fromWCharArray(kScrollActions[clampIdx(a, kNumScrollActions, 0)])); }
-QString Backend::dragLabel(int a) const { return platformWords(QString::fromWCharArray(kDragActions[clampIdx(a, kNumDragActions, 0)])); }
+QString Backend::scrollLabel(int a) const { return T(platformWords(QString::fromWCharArray(kScrollActions[clampIdx(a, kNumScrollActions, 0)]))); }
+QString Backend::dragLabel(int a) const { return T(platformWords(QString::fromWCharArray(kDragActions[clampIdx(a, kNumDragActions, 0)]))); }
 
 QStringList Backend::cursorThemes() const {
 #ifdef SMOOLY_LINUX_CURSORS
@@ -431,8 +439,8 @@ void Backend::prepareTheme(const QString& theme, bool select) {
     const int gen = ++*cursorGen_;
     const Need n = need(theme);
     setPendingTheme(theme);
-    setCursorWork(n == Need::Download ? QStringLiteral("Downloading the %1 cursors…").arg(theme)
-                                      : QStringLiteral("Drawing the %1 cursors…").arg(theme));
+    setCursorWork(n == Need::Download ? T("Downloading the %1 cursors…").arg(theme)
+                                      : T("Drawing the %1 cursors…").arg(theme));
     auto genRef = cursorGen_;
     QPointer<Backend> self(this);
     QThreadPool::globalInstance()->start([self, genRef, gen, theme, select] {
@@ -443,7 +451,7 @@ void Backend::prepareTheme(const QString& theme, bool select) {
                 const int p = total > 0 ? int(done * 100 / total) : 0;
                 if (p == pct->exchange(p)) return;                        // only when the number changes
                 QMetaObject::invokeMethod(self, [self, genRef, gen, theme, p] {
-                    if (self && genRef->load() == gen) self->setCursorWork(QStringLiteral("Downloading the %1 cursors… %2 %").arg(theme).arg(p));
+                    if (self && genRef->load() == gen) self->setCursorWork(T("Downloading the %1 cursors… %2 %").arg(theme).arg(p));
                 }, Qt::QueuedConnection);
             },
             [genRef, gen] { return genRef->load() != gen; });
@@ -497,7 +505,7 @@ static bool holdsCursors(const QString& dir) {
 void Backend::addCursorPack() {
     const QString dest = userCursorDir();
     if (dest.isEmpty()) return;
-    QString src = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("Choose a cursor pack folder"), QDir::homePath());
+    QString src = QFileDialog::getExistingDirectory(nullptr, T("Choose a cursor pack folder"), QDir::homePath());
     if (src.isEmpty()) return;
     // A pack with size folders (Regular / Large ...) is fine too: one level down counts.
     // Packs split by size ("1. Normal", "2. Large" ...) don't share smooly's folder names,
@@ -512,11 +520,11 @@ void Backend::addCursorPack() {
                 pick = e.absoluteFilePath();
             if (n.contains(QStringLiteral("normal")) || n.contains(QStringLiteral("regular"))) break;
         }
-        if (pick.isEmpty()) { emit notify(QStringLiteral("That folder has no cursors (.cur or .ani files) in it.")); return; }
+        if (pick.isEmpty()) { emit notify(T("That folder has no cursors (.cur or .ani files) in it.")); return; }
         src = pick;
     }
     name.remove(QRegularExpression(QStringLiteral("^[0-9]+\\.\\s*")));   // "1. Normal" -> "Normal"
-    if (name.isEmpty()) name = QStringLiteral("My cursors");
+    if (name.isEmpty()) name = T("My cursors");
     QString base = name;
     for (int i = 2; QFileInfo::exists(dest + u'/' + name); i++) name = base + QStringLiteral(" %1").arg(i);
     QThreadPool::globalInstance()->start([this, src, dest, name] {
@@ -538,7 +546,7 @@ void Backend::addCursorPack() {
         QMetaObject::invokeMethod(this, [this, copied, to, name] {
             if (!copied) {
                 QDir(to).removeRecursively();
-                emit notify(QStringLiteral("Couldn't add that cursor pack (it may be over 64 MB)."));
+                emit notify(T("Couldn't add that cursor pack (it may be over 64 MB)."));
                 return;
             }
             themesRev_++;
@@ -600,7 +608,8 @@ bool Backend::isModifierKey(int k) const { return keys::isModifierOnly(k); }
 // ---- profiles -------------------------------------------------------------------------
 QStringList Backend::profiles() const {
     std::lock_guard<std::mutex> lk(g_mutex);
-    QStringList l; for (auto& p : g_profiles) l << W(p.name); return l;
+    QStringList l; for (auto& p : g_profiles) l << (p.id == 0 ? T("Main") : W(p.name));   // the first can't be renamed
+    return l;
 }
 int Backend::editProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_rules.edit; }
 int Backend::activeProfile() const { std::lock_guard<std::mutex> lk(g_mutex); return g_activeProf; }
@@ -653,8 +662,8 @@ int Backend::pinnedProfile() const { std::lock_guard<std::mutex> lk(g_mutex); re
 QUrl Backend::pickSettingsFile(bool saving) {
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     const QString filter = QStringLiteral("smooly settings (*.ini);;All files (*)");
-    QString f = saving ? QFileDialog::getSaveFileName(nullptr, QStringLiteral("Back up settings"), dir + QStringLiteral("/smooly-settings.ini"), filter)
-                       : QFileDialog::getOpenFileName(nullptr, QStringLiteral("Restore settings"), dir, filter);
+    QString f = saving ? QFileDialog::getSaveFileName(nullptr, T("Back up settings"), dir + QStringLiteral("/smooly-settings.ini"), filter)
+                       : QFileDialog::getOpenFileName(nullptr, T("Restore settings"), dir, filter);
     if (f.isEmpty()) return {};
     if (saving && QFileInfo(f).suffix().isEmpty()) f += QStringLiteral(".ini");
     return QUrl::fromLocalFile(f);
@@ -663,7 +672,7 @@ QString Backend::exportSettings(const QUrl& file) {
     if (saveTimer_.isActive()) saveTimer_.stop();
     bool ok;
     ok = ExportSettings(WS(file.toLocalFile()));   // snapshots under g_mutex, copies without it
-    return ok ? QString() : QStringLiteral("Couldn't write the backup file.");
+    return ok ? QString() : T("Couldn't write the backup file.");
 }
 QString Backend::importSettings(const QUrl& file) {
     std::wstring err; bool ok;

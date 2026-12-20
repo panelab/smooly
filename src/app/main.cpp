@@ -3,6 +3,7 @@
 // first open and torn down a minute after it closes, so a smooly that sits in the tray
 // holds no QML engine, no scene graph and no GPU context.
 #include "backend.h"
+#include "i18n.h"
 #include "iconprovider.h"
 #include "store.h"
 #include <QAction>
@@ -309,7 +310,9 @@ public:
         unload_.setSingleShot(true);
         unload_.setInterval(60 * 1000);
         connect(&unload_, &QTimer::timeout, this, [this] { unloadWindow(); });
+        { int lang; { std::lock_guard<std::mutex> lk(g_mutex); lang = g_cfg.lang; } smooly::i18n::apply(lang); }
         buildTray();
+        connect(b_, &Backend::languageChanged, this, [this] { applyLanguage(); }, Qt::QueuedConnection);
         connect(b_, &Backend::showSettingsRequested, this, [this] { showWindow(); });
         connect(b_, &Backend::notify, this, [this](const QString& t) {
             if (tray_ && QSystemTrayIcon::supportsMessages()) tray_->showMessage(QStringLiteral("smooly"), t, QSystemTrayIcon::NoIcon, 6000);
@@ -354,8 +357,8 @@ public:
         restartPending_ = true;
         if (!win_ || !win_->isVisible()) { QCoreApplication::exit(kRestartCode); return; }
         if (tray_ && QSystemTrayIcon::supportsMessages())
-            tray_->showMessage(QStringLiteral("smooly was updated"),
-                               QStringLiteral("Restart to finish updating: smooly restarts into the new version when you close this window."),
+            tray_->showMessage(T("smooly was updated"),
+                               T("Restart to finish updating: smooly restarts into the new version when you close this window."),
                                QSystemTrayIcon::NoIcon, 10000);
     }
 
@@ -609,29 +612,7 @@ private:
 #endif
         trayIcon_ = icon;
         tray_ = new QSystemTrayIcon(icon, this);
-        menu_ = new QMenu();
-        menu_->addAction(QStringLiteral("Open smooly…"), this, [this] { showWindow(); });
-        menu_->addSeparator();
-        enabled_ = menu_->addAction(QStringLiteral("Enabled"));
-        enabled_->setCheckable(true);
-        connect(enabled_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("enabled"), on ? 1 : 0); });
-        // Switch each half off on its own, as in the window (Buttons page / Scrolling page).
-        buttonsOn_ = menu_->addAction(QStringLiteral("Buttons"));
-        buttonsOn_->setCheckable(true);
-        connect(buttonsOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("buttonsOn"), on ? 1 : 0); });
-        scrollOn_ = menu_->addAction(QStringLiteral("Smooth scrolling"));
-        scrollOn_->setCheckable(true);
-        connect(scrollOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("scrollOn"), on ? 1 : 0); });
-        connect(menu_, &QMenu::aboutToShow, this, [this] { syncTray(); });   // changed in the window meanwhile
-        menu_->addSeparator();
-        ignore_ = menu_->addAction(QString());
-        connect(ignore_, &QAction::triggered, this, [this] { qobject_cast<AppsModel*>(b_->apps())->add(b_->frontApp()); });
-        profMenu_ = menu_->addMenu(QStringLiteral("Profile"));
-        menu_->addSeparator();
-        if (b_->caps().value(QStringLiteral("autoUpdate")).toBool())
-            menu_->addAction(QStringLiteral("Check for Updates…"), this, [this] { b_->checkForUpdates(); });
-        menu_->addAction(QStringLiteral("Quit smooly"), qApp, &QCoreApplication::quit);
-        tray_->setContextMenu(menu_);
+        buildMenu();
         connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
 #ifndef Q_OS_MACOS
             if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) showWindow();
@@ -640,9 +621,56 @@ private:
 #endif
         });
         connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] { b_->suggestionClicked(); });
+        tray_->show();
+    }
+
+    // The tray menu, in the current language: built again when the language changes.
+    void buildMenu() {
+        QMenu* old = menu_;
+        menu_ = new QMenu();
+        menu_->addAction(T("Open smooly…"), this, [this] { showWindow(); });
+        menu_->addSeparator();
+        enabled_ = menu_->addAction(T("Enabled"));
+        enabled_->setCheckable(true);
+        connect(enabled_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("enabled"), on ? 1 : 0); });
+        // Switch each half off on its own, as in the window (Buttons page / Scrolling page).
+        buttonsOn_ = menu_->addAction(T("Buttons"));
+        buttonsOn_->setCheckable(true);
+        connect(buttonsOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("buttonsOn"), on ? 1 : 0); });
+        scrollOn_ = menu_->addAction(T("Smooth scrolling"));
+        scrollOn_->setCheckable(true);
+        connect(scrollOn_, &QAction::triggered, this, [this](bool on) { b_->settings()->set(QStringLiteral("scrollOn"), on ? 1 : 0); });
+        connect(menu_, &QMenu::aboutToShow, this, [this] { syncTray(); });   // changed in the window meanwhile
+        menu_->addSeparator();
+        ignore_ = menu_->addAction(QString());
+        connect(ignore_, &QAction::triggered, this, [this] { qobject_cast<AppsModel*>(b_->apps())->add(b_->frontApp()); });
+        profMenu_ = menu_->addMenu(T("Profile"));
+        menu_->addSeparator();
+        if (b_->caps().value(QStringLiteral("autoUpdate")).toBool())
+            menu_->addAction(T("Check for Updates…"), this, [this] { b_->checkForUpdates(); });
+        menu_->addAction(T("Quit smooly"), qApp, &QCoreApplication::quit);
+        tray_->setContextMenu(menu_);
+        if (old) old->deleteLater();
         rebuildProfileMenu();
         syncTray();
-        tray_->show();
+    }
+
+    // Config::lang changed: install the translation, then show the tray menu and the
+    // window in it. The window is loaded again where it was (most of its text is bound once).
+    void applyLanguage() {
+        int lang; { std::lock_guard<std::mutex> lk(g_mutex); lang = g_cfg.lang; }
+        smooly::i18n::apply(lang);
+        if (tray_) buildMenu();
+        if (!qml_) return;
+        const bool shown = win_ && win_->isVisible();
+        const QPoint at = win_ ? win_->position() : QPoint();
+        if (win_) win_->hide();
+        win_ = nullptr;
+        unload_.stop();
+        qml_->deleteLater(); qml_ = nullptr;
+        if (!shown) return;
+        showWindow();
+        if (win_) win_->setPosition(at);
     }
 
     // The tray icon with an amber "!" badge: smooly runs but can't do its job.
@@ -678,16 +706,16 @@ private:
         buttonsOn_->setEnabled(on); scrollOn_->setEnabled(on);   // both follow the master switch
         QString fa = b_->frontApp();
         ignore_->setVisible(!fa.isEmpty());
-        ignore_->setText(QStringLiteral("Ignore %1").arg(b_->frontAppName()));
+        ignore_->setText(T("Ignore %1").arg(b_->frontAppName()));
         QString tip = QStringLiteral("smooly");
         const bool trouble = !b_->trouble().isEmpty();
         if (trouble != troubleShown_) {
             troubleShown_ = trouble;
             tray_->setIcon(trouble ? warningIcon() : trayIcon_);
         }
-        if (trouble) tip += QStringLiteral(": can't reach your mouse. Open smooly to fix it.");
-        else if (!on) tip += QStringLiteral(" (paused)");
-        else if (b_->activeProfile() > 0) tip += QStringLiteral(": ") + b_->profiles().value(b_->activeProfile()) + QStringLiteral(" profile");
+        if (trouble) tip = T("smooly: can't reach your mouse. Open smooly to fix it.");
+        else if (!on) tip = T("smooly (paused)");
+        else if (b_->activeProfile() > 0) tip = T("smooly: %1 profile").arg(b_->profiles().value(b_->activeProfile()));
         tray_->setToolTip(tip);
     }
 
@@ -698,7 +726,7 @@ private:
         profMenu_->menuAction()->setVisible(ps.size() > 1);
         auto* g = new QActionGroup(profMenu_);
         int pin = b_->pinnedProfile();
-        QAction* follow = profMenu_->addAction(QStringLiteral("Follow the Apps list"));
+        QAction* follow = profMenu_->addAction(T("Follow the Apps list"));
         follow->setCheckable(true); follow->setChecked(pin < 0); g->addAction(follow);
         connect(follow, &QAction::triggered, this, [this] { b_->pinProfile(-1); });
         profMenu_->addSeparator();

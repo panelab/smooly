@@ -16,9 +16,9 @@ GridLayout {
 
     // kModActions ids: 1 Turbo · 2 Precise · 3 Scroll sideways · 4 Page by page · 5 Smooth zoom
     readonly property var actions: [
-        { id: 3, name: "Scroll horizontally" }, { id: 5, name: "Zoom in or out" },
-        { id: 1, name: "Scroll swiftly" },      { id: 2, name: "Scroll precisely" },
-        { id: 4, name: "Page by page" }
+        { id: 3, name: qsTr("Scroll horizontally") }, { id: 5, name: qsTr("Zoom in or out") },
+        { id: 1, name: qsTr("Scroll swiftly") },      { id: 2, name: qsTr("Scroll precisely") },
+        { id: 4, name: qsTr("Page by page") }
     ]
     // The keys smooly can read, in the order they are shown when two do the same.
     readonly property var keys: App.isMac ? ["shift", "modCtrl", "modAlt", "modCmd"] : ["shift", "modCtrl", "modAlt"]
@@ -42,7 +42,7 @@ GridLayout {
     }
     // Returns "" or why the key can't do it.
     function assign(act, k) {
-        if (k === "shift" && act !== 3) return "Shift only scrolls horizontally."
+        if (k === "shift" && act !== 3) return qsTr("Shift only scrolls horizontally.")
         clear(act)
         if (k === "shift") S.shiftHoriz = 1
         else S[k] = act
@@ -94,7 +94,7 @@ GridLayout {
                 opacity: tile.bound.length ? (clearHover.hovered ? 0.95 : 0.7) : 0.3
                 Behavior on opacity { NumberAnimation { duration: 120 } }
                 Accessible.role: Accessible.Button
-                Accessible.name: "Remove the key for " + tile.modelData.name
+                Accessible.name: qsTr("Remove the key for %1").arg(tile.modelData.name)
                 Accessible.onPressAction: { root.clear(tile.modelData.id); tile.note = "" }
                 // The cross is drawn, not typed, so it sits dead centre in any font.
                 Repeater {
@@ -124,7 +124,7 @@ GridLayout {
                 border.width: 1
                 activeFocusOnTab: true
                 Accessible.role: Accessible.Button
-                Accessible.name: tile.modelData.name + ": " + (tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : "no key")
+                Accessible.name: tile.modelData.name + ": " + (tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : qsTr("no key"))
                 Text {
                     anchors.centerIn: parent
                     text: tile.listening ? "…" : tile.bound.length ? tile.bound.map(root.keyLabel).join(" ") : ""
@@ -141,7 +141,7 @@ GridLayout {
                     e.accepted = true
                     if (e.key === Qt.Key_Escape) { tile.listening = false; return }
                     const k = root.keyOf(e.key)
-                    if (k === "") { tile.note = App.isMac ? "Use ⇧, ⌃, ⌥ or ⌘" : "Use Shift, Ctrl or Alt"; return }
+                    if (k === "") { tile.note = App.isMac ? qsTr("Use ⇧, ⌃, ⌥ or ⌘") : qsTr("Use Shift, Ctrl or Alt"); return }
                     tile.note = root.assign(tile.modelData.id, k)
                     tile.listening = false
                 }
@@ -154,7 +154,7 @@ GridLayout {
                 anchors.top: field.bottom
                 anchors.topMargin: 4
                 visible: tile.note !== "" || tile.listening
-                text: tile.note !== "" ? tile.note : (App.isMac ? "Press ⇧ ⌃ ⌥ or ⌘" : "Press Shift, Ctrl or Alt")
+                text: tile.note !== "" ? tile.note : (App.isMac ? qsTr("Press ⇧ ⌃ ⌥ or ⌘") : qsTr("Press Shift, Ctrl or Alt"))
             }
         }
     }

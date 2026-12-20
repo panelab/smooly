@@ -24,6 +24,11 @@ add_executable(sigcheck_test sigcheck_test.cpp ${PROJECT_SOURCE_DIR}/src/app/sig
 target_include_directories(sigcheck_test PRIVATE ${PROJECT_SOURCE_DIR}/src/app ${PROJECT_SOURCE_DIR}/third_party/tweetnacl)
 target_link_libraries(sigcheck_test PRIVATE Qt6::Core)
 add_test(NAME sigcheck COMMAND sigcheck_test)
+# Every interface translation covers every string (src/app/i18n, tools/i18n.py).
+add_executable(i18n_test i18n_test.cpp)
+target_compile_definitions(i18n_test PRIVATE SMOOLY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(i18n_test PRIVATE Qt6::Core)
+add_test(NAME i18n COMMAND i18n_test)
 add_executable(pixel_test pixel_test.cpp)
 target_link_libraries(pixel_test PRIVATE smooly_core)
 add_test(NAME pixel COMMAND pixel_test)

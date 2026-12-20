@@ -14,7 +14,7 @@ Rectangle {
     activeFocusOnTab: true
     Text {
         anchors.centerIn: parent
-        text: root.listening ? "Press keys… (Esc cancels)" : root.label
+        text: root.listening ? qsTr("Press keys… (Esc cancels)") : root.label
         color: root.listening ? Theme.text2 : Theme.text
         font.pixelSize: Theme.fontSize
     }

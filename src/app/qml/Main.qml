@@ -21,12 +21,12 @@ ApplicationWindow {
     // pointer speed is the system's, so the tab would hold one line of text).
     readonly property bool pointerPage: App.caps.pointerSpeed || App.caps.pointerCurve || App.caps.shake || App.caps.cursorThemes || App.platform === "Windows"
     readonly property var pages: [
-        { name: "General",   icon: "gear",    src: "pages/GeneralPage.qml" },
-        { name: "Buttons",   icon: "mouse",   src: "pages/ButtonsPage.qml" },
-        { name: "Scrolling", icon: "scroll",  src: "pages/ScrollingPage.qml" }
-    ].concat(pointerPage ? [{ name: "Pointer", icon: "pointer", src: "pages/PointerPage.qml" }] : []).concat([
-        { name: "Apps",      icon: "apps",    src: "pages/AppsPage.qml" },
-        { name: "About",     icon: "info",    src: "pages/AboutPage.qml" }
+        { name: qsTr("General"),   icon: "gear",    src: "pages/GeneralPage.qml" },
+        { name: qsTr("Buttons"),   icon: "mouse",   src: "pages/ButtonsPage.qml" },
+        { name: qsTr("Scrolling"), icon: "scroll",  src: "pages/ScrollingPage.qml" }
+    ].concat(pointerPage ? [{ name: qsTr("Pointer"), icon: "pointer", src: "pages/PointerPage.qml" }] : []).concat([
+        { name: qsTr("Apps"),      icon: "apps",    src: "pages/AppsPage.qml" },
+        { name: qsTr("About"),     icon: "info",    src: "pages/AboutPage.qml" }
     ])
     property int page: App.engineError !== "" || (App.engineProblem.text || "") !== "" ? 0 : 2
     property var built: [false, false, false, false, false, false]

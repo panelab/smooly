@@ -51,8 +51,8 @@ Popup {
         RowLayout {
             Layout.alignment: Qt.AlignRight
             spacing: 8
-            Btn { text: "Cancel"; onClicked: root.close() }
-            Btn { text: "OK"; primary: true; onClicked: root.accept() }
+            Btn { text: qsTr("Cancel"); onClicked: root.close() }
+            Btn { text: qsTr("OK"); primary: true; onClicked: root.accept() }
         }
     }
 }

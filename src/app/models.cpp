@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "i18n.h"
 #include "keys.h"
 #include "store.h"
 
@@ -9,31 +10,32 @@ enum : int { SLOT_SCROLL = 100, SLOT_DRAG = 101 };
 
 static QString slotTitle(int slot) {
     switch (slot) {
-    case T_CLICK: return QStringLiteral("Click");
-    case T_DBL:   return QStringLiteral("Double Click");
-    case T_TRI:   return QStringLiteral("Triple Click");
-    case T_HOLD:  return QStringLiteral("Press and Hold");
-    case T_REL:   return QStringLiteral("Let Go after Holding");
-    case T_GU:    return QStringLiteral("Flick up");
-    case T_GD:    return QStringLiteral("Flick down");
-    case T_GL:    return QStringLiteral("Flick left");
-    case T_GR:    return QStringLiteral("Flick right");
-    case T_GUL:   return QStringLiteral("Flick up-left");
-    case T_GUR:   return QStringLiteral("Flick up-right");
-    case T_GDL:   return QStringLiteral("Flick down-left");
-    case T_GDR:   return QStringLiteral("Flick down-right");
-    case T_SUP:   return QStringLiteral("Scroll up");
-    case T_SDN:   return QStringLiteral("Scroll down");
-    case SLOT_SCROLL: return QStringLiteral("Click and Scroll");
-    case SLOT_DRAG:   return QStringLiteral("Click and Drag");
+    case T_CLICK: return T("Click");
+    case T_DBL:   return T("Double Click");
+    case T_TRI:   return T("Triple Click");
+    case T_HOLD:  return T("Press and Hold");
+    case T_REL:   return T("Let Go after Holding");
+    case T_GU:    return T("Flick up");
+    case T_GD:    return T("Flick down");
+    case T_GL:    return T("Flick left");
+    case T_GR:    return T("Flick right");
+    case T_GUL:   return T("Flick up-left");
+    case T_GUR:   return T("Flick up-right");
+    case T_GDL:   return T("Flick down-left");
+    case T_GDR:   return T("Flick down-right");
+    case T_SUP:   return T("Scroll up");
+    case T_SDN:   return T("Scroll down");
+    case SLOT_SCROLL: return T("Click and Scroll");
+    case SLOT_DRAG:   return T("Click and Drag");
     }
-    if (slot >= T_SH0 && slot < T_SH0 + kNumShapes) return QStringLiteral("Draw ") + QString::fromWCharArray(kShapes[slot - T_SH0].name);
+    if (slot >= T_SH0 && slot < T_SH0 + kNumShapes) return T("Draw %1").arg(T(QString::fromWCharArray(kShapes[slot - T_SH0].name)));
     return QString();
 }
 
 static QString btnBaseName(int b) {
-    static const char* n[10] = { "", "Left", "Right", "Middle", "Back", "Forward", "Tilt left", "Tilt right", "Thumb", "Wheel mode" };
-    return (b >= 1 && b <= 9) ? QString::fromLatin1(n[b]) : QStringLiteral("Button %1").arg(b);
+    static const char* n[10] = { "", I18N_NOOP("Left"), I18N_NOOP("Right"), I18N_NOOP("Middle"), I18N_NOOP("Back"), I18N_NOOP("Forward"),
+                                 I18N_NOOP("Tilt left"), I18N_NOOP("Tilt right"), I18N_NOOP("Thumb"), I18N_NOOP("Wheel mode") };
+    return (b >= 1 && b <= 9) ? T(n[b]) : T("Button %1").arg(b);
 }
 static QString defaultBtnName(const BtnMap& m, bool mac) {
     QString s;
@@ -46,7 +48,7 @@ static QString defaultBtnName(const BtnMap& m, bool mac) {
     if (m.mods & 8) s += mac ? QStringLiteral("⌘ ") : QStringLiteral("Win + ");
 #endif
     s += btnBaseName(m.button);
-    if (m.with) s += QStringLiteral(" while ") + btnBaseName(m.with) + QStringLiteral(" is held");
+    if (m.with) return T("%1 while %2 is held").arg(s, btnBaseName(m.with));
     return s;
 }
 
@@ -168,12 +170,12 @@ QVariant ButtonsModel::data(const QModelIndex& idx, int role) const {
     case NeedsTextRole: return slot < T_NUM && actTakesText(value);
     case TextRole: return slot < T_NUM ? W(m.txt[slot]) : QString();
     case DetailRole:
-        if (slot < T_NUM && value == ACT_SHORTCUT) return m.key[slot] ? keys::label(m.key[slot], b_->isMac()) : QStringLiteral("Press keys…");
+        if (slot < T_NUM && value == ACT_SHORTCUT) return m.key[slot] ? keys::label(m.key[slot], b_->isMac()) : T("Press keys…");
         return QString();
     case ValueTextRole: {
         if (slot == SLOT_SCROLL) return b_->scrollLabel(value);
         if (slot == SLOT_DRAG) return b_->dragLabel(value);
-        if (slot == T_CLICK && value == 0) return QStringLiteral("Default (%1)").arg(btnBaseName(m.button));
+        if (slot == T_CLICK && value == 0) return T("Default (%1)").arg(btnBaseName(m.button));
         return b_->actionLabel(value);
     }
     }
@@ -299,11 +301,11 @@ void ButtonsModel::addCaptured(int code) {
     int btn = code & 15, mods = (code >> 4) & 15, with = (code >> 8) & 15;
     if (btn < 1 || btn > 9) return;
     // Messages are "kind|title\nexplanation" (kind ok / info / warn); the title may bold a part with <b>.
-    const QString keysHint = b_->isMac() ? QStringLiteral("Hold ⌘, ⌥, ⌃ or ⇧ while you click it, or try another button")
-                                         : b_->platform() == QLatin1String("Linux") ? QStringLiteral("Hold Ctrl, Shift, Alt or Super while you click it, or try another button")
-                                         : QStringLiteral("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
-    if (btn == 1 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|<b>Primary button</b> can't be used\n") + keysHint); return; }
-    if (btn == 2 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|<b>Secondary button</b> can't be used\n") + keysHint); return; }
+    const QString keysHint = b_->isMac() ? T("Hold ⌘, ⌥, ⌃ or ⇧ while you click it, or try another button")
+                                         : b_->platform() == QLatin1String("Linux") ? T("Hold Ctrl, Shift, Alt or Super while you click it, or try another button")
+                                         : T("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
+    if (btn == 1 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|") + T("<b>Primary button</b> can't be used\n") + keysHint); return; }
+    if (btn == 2 && !mods && !with) { if (!flags) emit message(QStringLiteral("warn|") + T("<b>Secondary button</b> can't be used\n") + keysHint); return; }
     if (btn == 6 || btn == 7) { capCommit(code, T_CLICK); return; }   // a tilt has no release or drag
     if (!flags) {                                       // a press
         if (capClickTimer_.isActive() && capCode_ == code) capClicks_++;
@@ -352,10 +354,10 @@ void ButtonsModel::addFromWindow(int qtButton, int qtMods, bool missed) {
     const int code = btn | (mods << 4);
     capCommit(code, T_CLICK);
     if (!missed) return;
-    const QString why = mac ? QStringLiteral("macOS isn't passing the mouse to smooly. In System Settings > Privacy & Security > Accessibility, remove smooly with the minus button and allow it again")
-                      : b_->platform() == QLatin1String("Linux") ? QStringLiteral("smooly can't read this mouse. General says what it needs")
-                      : QStringLiteral("Another program took the mouse first. Quit smooly from the tray and start it again");
-    emit message(QStringLiteral("warn|smooly didn't receive that press\n") + why);
+    const QString why = mac ? T("macOS isn't passing the mouse to smooly. In System Settings > Privacy & Security > Accessibility, remove smooly with the minus button and allow it again")
+                      : b_->platform() == QLatin1String("Linux") ? T("smooly can't read this mouse. General says what it needs")
+                      : T("Another program took the mouse first. Quit smooly from the tray and start it again");
+    emit message(QStringLiteral("warn|") + T("smooly didn't receive that press\n") + why);
 }
 
 // Add the captured button (if new) and the trigger the gesture showed, with a useful
@@ -371,7 +373,7 @@ void ButtonsModel::capCommit(int code, int slot) {
         for (size_t i = 0; i < g_maps.size(); i++) if (g_maps[i].button == btn && g_maps[i].mods == mods && g_maps[i].with == with) mi = (int)i;
         const bool fresh = mi < 0;
         if (fresh) {
-            if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("warn|<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
+            if ((int)g_maps.size() >= kMaxMaps) { emit message(QStringLiteral("warn|") + T("<b>No room for more buttons</b>\nRemove one you don't use first")); return; }
             BtnMap nm; nm.button = btn; nm.mods = mods; nm.with = with;
             g_maps.push_back(nm); mi = (int)g_maps.size() - 1;
         }
@@ -385,9 +387,9 @@ void ButtonsModel::capCommit(int code, int slot) {
             had = m.act[slot] != 0;
             if (!had) m.act[slot] = slot == T_HOLD ? 20 : slot == T_DBL ? 25 : 6;
         }
-        if (slot == T_CLICK) msg = fresh ? QStringLiteral("ok|Added <b>%1</b>\nPick what its click does below, or double-click, hold or drag in the field for more").arg(name) : QStringLiteral("info|<b>%1</b> is already in the list\nDouble-click, hold, drag or scroll in the field to add more").arg(name);
-        else if (had) msg = QStringLiteral("info|<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
-        else msg = QStringLiteral("ok|Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
+        if (slot == T_CLICK) msg = fresh ? QStringLiteral("ok|") + T("Added <b>%1</b>\nPick what its click does below, or double-click, hold or drag in the field for more").arg(name) : QStringLiteral("info|") + T("<b>%1</b> is already in the list\nDouble-click, hold, drag or scroll in the field to add more").arg(name);
+        else if (had) msg = QStringLiteral("info|") + T("<b>%1</b> already has %2\nChange what it does in the list below").arg(name, trig);
+        else msg = QStringLiteral("ok|") + T("Added <b>%1</b> to <b>%2</b>\nPick what it does in the list below").arg(trig, name);
     }
     rebuild(); b_->buttonsTouched();
     if (!msg.isEmpty()) emit message(msg);
@@ -410,10 +412,10 @@ int AppsModel::choiceFor(int mode, int profId) const {     // under g_mutex
 
 QStringList AppsModel::modeChoices() const {
     QStringList l;
-    for (auto* s : kExclModes) l << QString::fromWCharArray(s);
+    for (auto* s : kExclModes) l << T(QString::fromWCharArray(s));
     std::lock_guard<std::mutex> lk(g_mutex);
-    for (size_t k = 1; k < g_profiles.size(); k++) l << QStringLiteral("Use profile: ") + W(g_profiles[k].name);
-    if (b_->caps().value("wholeNotch").toBool()) l << QString::fromWCharArray(kExclWholeName);
+    for (size_t k = 1; k < g_profiles.size(); k++) l << T("Use profile: %1").arg(W(g_profiles[k].name));
+    if (b_->caps().value("wholeNotch").toBool()) l << T(QString::fromWCharArray(kExclWholeName));
     return l;
 }
 
@@ -429,9 +431,9 @@ QVariant AppsModel::data(const QModelIndex& idx, int role) const {
     case KindRole: return isDeviceRule(e) ? QStringLiteral("mouse") : QStringLiteral("app");
     case ModeRole: return choiceFor(mode, pid);
     case ModeTextRole:
-        if (mode == kExclUseProfile) return QStringLiteral("Use profile: ") + W(profileName(pid));
-        if (mode == kExclWholeNotch) return QString::fromWCharArray(kExclWholeName);
-        return QString::fromWCharArray(kExclModes[clampIdx(mode, kNumExclModes, 0)]);
+        if (mode == kExclUseProfile) return T("Use profile: %1").arg(W(profileName(pid)));
+        if (mode == kExclWholeNotch) return T(QString::fromWCharArray(kExclWholeName));
+        return T(QString::fromWCharArray(kExclModes[clampIdx(mode, kNumExclModes, 0)]));
     }
     return {};
 }

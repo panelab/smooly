@@ -20,37 +20,37 @@ Page {
             id: errCol
             x: 12; y: 12; width: parent.width - 24
             spacing: 8
-            Label2 { Layout.fillWidth: true; font.weight: Font.DemiBold; text: "smooly can't reach your mouse yet" }
+            Label2 { Layout.fillWidth: true; font.weight: Font.DemiBold; text: qsTr("smooly can't reach your mouse yet") }
             Caption { Layout.fillWidth: true; color: Theme.text; text: trouble.text }
             RowLayout {
                 spacing: 8
                 Btn {
                     visible: App.isMac
                     primary: true
-                    text: "Open Accessibility Settings"
+                    text: qsTr("Open Accessibility Settings")
                     onClicked: App.openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                 }
                 Btn {
                     visible: !!trouble.problem.canFix
                     primary: true
                     enabled: !App.fixingAccess
-                    text: App.fixingAccess ? "Waiting for your password…" : "Allow access…"
+                    text: App.fixingAccess ? qsTr("Waiting for your password…") : qsTr("Allow access…")
                     onClicked: App.fixAccess()
                 }
                 Btn {
                     id: copyBtn
                     property bool done: false
                     visible: (trouble.problem.command || "") !== ""
-                    text: done ? "Copied" : "Copy command"
+                    text: done ? qsTr("Copied") : qsTr("Copy command")
                     onClicked: { App.copyText(trouble.problem.command); done = true; copyReset.restart() }
                     Timer { id: copyReset; interval: 2000; onTriggered: copyBtn.done = false }
                 }
-                Btn { text: "Try again"; onClicked: App.retryEngine() }
+                Btn { text: qsTr("Try again"); onClicked: App.retryEngine() }
             }
             Caption {
                 Layout.fillWidth: true
-                text: trouble.problem.relogin ? "After logging back in, smooly starts working by itself."
-                    : "smooly checks again by itself, and starts working as soon as it has access."
+                text: trouble.problem.relogin ? qsTr("After logging back in, smooly starts working by itself.")
+                    : qsTr("smooly checks again by itself, and starts working as soon as it has access.")
             }
         }
     }
@@ -61,81 +61,82 @@ Page {
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 3
-            Label2 { text: "Enable smooly"; font.weight: Font.DemiBold; font.pixelSize: Theme.title }
+            Label2 { text: qsTr("Enable smooly"); font.weight: Font.DemiBold; font.pixelSize: Theme.title }
             Caption {
                 Layout.fillWidth: true
-                text: App.platform === "Windows" ? "Turn it off to give your mouse straight back. Shortcut: Ctrl+Alt+Shift+S"
-                                                 : "Turn it off to give your mouse straight back. From a shell or a shortcut: smooly&nbsp;‑‑toggle"
+                text: App.platform === "Windows" ? qsTr("Turn it off to give your mouse straight back. Shortcut: Ctrl+Alt+Shift+S")
+                                                 : qsTr("Turn it off to give your mouse straight back. From a shell or a shortcut: smooly&nbsp;‑‑toggle")
             }
         }
-        Switch2 { Accessible.name: "Enable smooly"; checked: !!S.enabled; onToggled: function (on) { S.enabled = on ? 1 : 0 } }
+        Switch2 { Accessible.name: qsTr("Enable smooly"); checked: !!S.enabled; onToggled: function (on) { S.enabled = on ? 1 : 0 } }
     }
     Divider {}
 
     Check {
         key: "startup"
-        text: App.isMac ? "Open at login" : App.platform === "Windows" ? "Start with Windows" : "Start when you log in"
-        caption: "smooly starts quietly in the " + (App.isMac ? "menu bar" : "tray") + "."
+        text: App.isMac ? qsTr("Open at login") : App.platform === "Windows" ? qsTr("Start with Windows") : qsTr("Start when you log in")
+        caption: App.isMac ? qsTr("smooly starts quietly in the menu bar.") : qsTr("smooly starts quietly in the tray.")
     }
     Check {
         visible: App.caps.autoUpdate
         key: "autoUpdate"
-        text: "Check for updates"
-        caption: "smooly checks once a day and asks before installing a new version."
+        text: qsTr("Check for updates")
+        caption: qsTr("smooly checks once a day and asks before installing a new version.")
     }
+    Choice { key: "lang"; text: qsTr("Language:"); minWidth: 170 }
     Divider {}
 
-    SectionTitle { text: "Profiles" }
+    SectionTitle { text: qsTr("Profiles") }
     Caption {
         Layout.fillWidth: true
-        text: "A profile is a full set of scrolling, pointer and button settings. The Apps page picks one per app or per mouse. The pages here show and change the profile picked below."
+        text: qsTr("A profile is a full set of scrolling, pointer and button settings. The Apps page picks one per app or per mouse. The pages here show and change the profile picked below.")
     }
     RowLayout {
         spacing: 8
-        Label2 { text: "Editing:" }
+        Label2 { text: qsTr("Editing:") }
         PopButton {
             model: App.profiles
             currentIndex: App.editProfile
             onActivated: function (i) { App.editProfile = i }
         }
         Btn {
-            text: "New…"
+            text: qsTr("New…")
             enabled: App.profiles.length < 12
-            onClicked: prompt.ask("New profile", "Name. It starts as a copy of the profile shown now.", "", function (t) { if (t.trim() !== "") App.createProfile(t) })
+            onClicked: prompt.ask(qsTr("New profile"), qsTr("Name. It starts as a copy of the profile shown now."), "", function (t) { if (t.trim() !== "") App.createProfile(t) })
         }
         Btn {
-            text: "Rename…"
+            text: qsTr("Rename…")
             visible: App.editProfile > 0
-            onClicked: prompt.ask("Rename profile", "Name:", App.profiles[App.editProfile], function (t) { if (t.trim() !== "") App.renameProfile(t) })
+            onClicked: prompt.ask(qsTr("Rename profile"), qsTr("Name:"), App.profiles[App.editProfile], function (t) { if (t.trim() !== "") App.renameProfile(t) })
         }
         Btn {
-            text: "Delete…"
+            text: qsTr("Delete…")
             danger: true
             visible: App.editProfile > 0
-            onClicked: confirm.ask("Delete the profile “" + App.profiles[App.editProfile] + "”? Apps using it go back to Main.", "Delete", true, function () { App.deleteProfile() })
+            onClicked: confirm.ask(qsTr("Delete the profile “%1”? Apps using it go back to Main.").arg(App.profiles[App.editProfile]), qsTr("Delete"), true, function () { App.deleteProfile() })
         }
     }
     Divider {}
 
-    SectionTitle { text: "Backup" }
+    SectionTitle { text: qsTr("Backup") }
     RowLayout {
         spacing: 8
-        Btn { text: "Back up settings…"; onClicked: backup(true) }
-        Btn { text: "Restore…"; onClicked: backup(false) }
+        Btn { text: qsTr("Back up settings…"); onClicked: backup(true) }
+        Btn { text: qsTr("Restore…"); onClicked: backup(false) }
     }
-    Caption { Layout.fillWidth: true; text: "The backup is smooly's own config.ini, so it stays readable. Restoring replaces every setting." }
+    Caption { Layout.fillWidth: true; text: qsTr("The backup is smooly's own config.ini, so it stays readable. Restoring replaces every setting.") }
     Btn {
-        text: "Reset all settings…"
+        text: qsTr("Reset all settings…")
         danger: true
-        onClicked: confirm.ask("Reset every setting to how smooly starts fresh? Scrolling, buttons, pointer, cursor theme, the Apps list and all profiles go back to their defaults. Starting at login stays as it is.",
-                               "Reset", true, function () {
+        onClicked: confirm.ask(qsTr("Reset every setting to how smooly starts fresh? Scrolling, buttons, pointer, cursor theme, the Apps list and all profiles go back to their defaults. Starting at login stays as it is."),
+                               qsTr("Reset"), true, function () {
                                    const err = App.resetAllSettings()
-                                   toast.show(err !== "" ? err : "All settings reset. The previous ones are kept as config.ini.bak.")
+                                   toast.show(err !== "" ? err : qsTr("All settings reset. The previous ones are kept as config.ini.bak."))
                                })
     }
 
     Divider {}
-    SectionTitle { text: "Status" }
+    SectionTitle { text: qsTr("Status") }
     Caption { id: statusText; Layout.fillWidth: true; color: Theme.text2; text: App.status() }
     // Refreshed when it could have changed, never on a timer.
     Connections {
@@ -149,6 +150,6 @@ Page {
         const f = App.pickSettingsFile(saving)
         if (f.toString() === "") return
         const err = saving ? App.exportSettings(f) : App.importSettings(f)
-        toast.show(err !== "" ? err : saving ? "Settings backed up." : "Settings restored.")
+        toast.show(err !== "" ? err : saving ? qsTr("Settings backed up.") : qsTr("Settings restored."))
     }
 }
