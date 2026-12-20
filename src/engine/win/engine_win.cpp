@@ -60,6 +60,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "touch.h"
 #include "ease.h"
 #include "pixscale.h"
+#include "viewers.h"
 #include "draglock.h"
 #include "buttonmotion.h"
 #include "pacing.h"
@@ -623,13 +624,14 @@ static int ruleIndexFor(const AppId& a) {
 }
 
 // Which parts of smooly an app opted out of: bit 1 = scrolling, bit 2 = buttons. With
-// "Only in listed apps" anything not on the list is left alone entirely.
-// Caller must not hold g_mutex.
+// "Only in listed apps" anything not on the list is left alone entirely. Image viewers
+// that zoom a full step per wheel message keep their native wheel (viewers.h) unless
+// the list says otherwise. Caller must not hold g_mutex.
 static int exclFlagsFor(const AppId& a) {
     if (a.exe.empty() && a.cls.empty()) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
     int i = ruleIndexFor(a);
-    if (i < 0) return g_cfg.onlyListed ? 3 : 0;
+    if (i < 0) return g_cfg.onlyListed ? 3 : smooly::isWheelZoomViewer(a.exe, a.cls) ? 1 : 0;
     int md = i < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[i] : 0;
     return md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
 }
