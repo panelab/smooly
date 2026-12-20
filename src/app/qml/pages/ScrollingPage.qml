@@ -3,8 +3,6 @@ import QtQuick.Layouts
 import Smooly
 
 Page {
-    ScrollPreview {}
-    Divider {}
     Check {
         key: "scrollOn"
         text: qsTr("Smooth scrolling")
@@ -40,12 +38,7 @@ Page {
     SliderRow {
         key: "accelAmt"; text: qsTr("Acceleration"); from: 0; to: 40
         format: function (v) { return v === 0 ? qsTr("Off") : "+" + (v / 10).toFixed(1) + "×" }
-        caption: qsTr("Scrolling fast for a while goes further. A single quick flick doesn't overshoot.")
-    }
-    SliderRow {
-        key: "accelRamp"; text: qsTr("Build-up"); from: 2; to: 12
-        enabled: S.accelAmt > 0
-        format: function (v) { return qsTr("%1 notches").arg(Math.round(v)) }
+        caption: qsTr("Turning the wheel faster goes further, and several quick swipes in a row speed up even more.")
     }
     Divider {}
 

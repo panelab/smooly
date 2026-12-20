@@ -1,4 +1,4 @@
-// draglock.h: "Scroll & Navigate" (Click and Drag), the Mac Mouse Fix way: one drag either
+// draglock.h: "Scroll & Navigate" (Click and Drag): one drag either
 // scrolls or swipes, decided by its first few pixels and kept until the button is let go.
 //   · mostly up / down: it scrolls (the content follows the hand, with momentum on release)
 //   · mostly sideways: it's a swipe, and goes back or forward once, like a two-finger

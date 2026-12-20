@@ -16,7 +16,6 @@
 #include <atomic>
 #include <memory>
 #include "engine.h"
-#include "scrollpreview.h"
 
 class Backend;
 
@@ -184,10 +183,6 @@ public:
     Q_INVOKABLE QString status() const;
     Q_INVOKABLE QString engineDetails() const;
     Q_INVOKABLE QString diagnostics() const;
-    Q_INVOKABLE void scrollPreset(int preset);
-    Q_INVOKABLE double previewNotch(double notches, double interval);
-    Q_INVOKABLE double previewStep(double ms) { return preview_.step(ms); }
-    Q_INVOKABLE bool previewMoving() const { return preview_.axis.rem != 0; }
     Q_INVOKABLE QString keyLabel(int packed) const;
     Q_INVOKABLE int packKey(int qtKey, int qtModifiers, quint32 nativeVirtualKey) const;
     Q_INVOKABLE bool isModifierKey(int qtKey) const;
@@ -261,7 +256,6 @@ private:
     bool capturing_ = false;
     int lastSeen_ = 0;
     int titleBarInset_ = 0;
-    ScrollPreview preview_;
     QTimer saveTimer_;
     // While the engine can't start: try again every 2 s (granting access needs no click).
     // macOS: also every 3 s while running, to notice Accessibility being switched off.

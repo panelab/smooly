@@ -165,7 +165,7 @@ private:
 
     // wheel state
     double accV_ = 0, accH_ = 0, loV_ = 0, loH_ = 0;
-    double burstV_ = 0, burstH_ = 0, lastV_ = -1, lastH_ = -1;
+    WheelAccel burstV_, burstH_; double lastV_ = -1, lastH_ = -1;
     bool glideWheel_ = false, glideZoom_ = false, glideWhole_ = false;
     int  glideMods_ = 0, glideKeep_ = 0;
     double moveSinceNotch_ = 0;

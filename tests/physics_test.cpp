@@ -4,7 +4,6 @@
 // with the same integer emission (sub-unit remainders carried) the app uses, and prints
 // the message-rate table quoted in the README.
 #include "../src/core/physics.h"
-#include "../src/core/scrollpreview.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,20 +28,6 @@ static Run play(ScrollAxis& ax, double hz, double maxMs = 5000) {
 }
 
 int main() {
-    {
-        ScrollPreview p;
-        Config c;
-        c.speedPx = 120; c.accelAmt = 0;
-        double total = p.turn(c, 1, 3000);
-        CHECK(total == 0 && p.axis.rem > 0, "preview should glide");
-        for (int i = 0; i < 150; ++i) total += p.step(16);
-        CHECK(std::fabs(total - 48) < .001 && !p.axis.rem, "preview distance or idle");
-        c.reverse = 1; c.scrollOn = 0;
-        CHECK(p.turn(c, 1, 3000) == -48, "native preview direction");
-        c.scrollOn = 1; c.slowPrecise = 1;
-        p.turn(c, 1, 3000);
-        CHECK(std::fabs(p.axis.rem + 36) < .001, "precise preview");
-    }
     const double rates[3] = { 60, 120, 144 };
     std::printf("One notch (150 units), message count and glide length per smoothness:\n");
     std::printf("  %-10s %8s %8s %8s   %s\n", "smoothness", "60 Hz", "120 Hz", "144 Hz", "glide at 120 Hz");
@@ -102,7 +87,8 @@ int main() {
     CHECK(!frameUnits(.5) && !frameUnits(-.5), "half-unit oscillation");
 
     // Eight evenly spaced turns per second. Check the velocity envelope
-    // after the first second, separately from integer pixel quantization.
+    // after the first second, separately from integer pixel quantization. Mac Mouse
+    // Fix's curve pulses a little with each notch (about 10% of the 1.2 units/ms mean).
     {
         ScrollAxis ax;
         double low = 1e9, high = 0;
@@ -115,7 +101,7 @@ int main() {
                 if (i >= 8) { low = std::min(low, ax.vel); high = std::max(high, ax.vel); }
             }
         }
-        CHECK(high - low < .12, "steady reading speed varies by %.3f units/ms", high - low);
+        CHECK(high - low < .25, "steady reading speed varies by %.3f units/ms", high - low);
         stopAxis(ax);
         CHECK(stepAxis(ax, 16) == 0 && !ax.vel, "stopped wheel resumed");
     }
@@ -189,21 +175,51 @@ int main() {
             CHECK(std::fabs(back - v0) < 1e-6, "drag b=%.2f: speed-for-distance %.6f, want %.6f", b, back, v0);
         }
     }
-    {   // acceleration: one notch is never boosted; a sustained burst is
-        double burst = 0;
-        double b1 = accelBoost(burst, 1e9, 1.0, 1.6, 5, 5.0);
-        CHECK(b1 == 1.0, "single notch boosted to %.2f", b1);
-        double bn = 1.0;
-        for (int i = 0; i < 8; i++) bn = accelBoost(burst, 30, 1.0, 1.6, 5, 5.0);
-        CHECK(bn > 2.0, "sustained burst only reached %.2f", bn);
-        double none = 0, b0 = accelBoost(none, 30, 1.0, 0.0, 5, 5.0);
-        CHECK(b0 == 1.0, "acceleration off still boosted to %.2f", b0);
-        // Reading speed is untouched by the fast-spin curve; spinning faster goes further.
-        auto steady = [](double rate) { double bu = 0, b = 1; for (int i = 0; i < 40; i++) b = accelBoost(bu, i ? 1000.0 / rate : 1e9, 1.0, 2.1, 2, 5.0); return b; };
-        double slow = steady(6), mid = steady(15), fast = steady(30);
-        CHECK(slow < 3.2, "6 notches/s boosted to %.2f", slow);
-        CHECK(mid > 4.0 && fast > mid * 1.2, "fast spins don't go further: %.2f / %.2f", mid, fast);
-        CHECK(fast <= 1.0 + 2.1 * kAccelFastMax + 1e-9, "boost past its ceiling: %.2f", fast);
+    {   // the High curve: one 90 px notch cruises, then drags out in about 0.4 s
+        ScrollAxis ax;
+        planScroll(ax, 180.0, 1800.0, curveFor(3));
+        Run r = play(ax, 120);
+        CHECK(std::abs(r.total - 180) <= 1, "High notch: total %d, want 180", r.total);
+        CHECK(r.ms > 300 && r.ms < 480, "High notch glide %.0f ms, want about 380", r.ms);
+        Run lo, hi; ScrollAxis a1, a2;
+        planScroll(a1, 180.0, 1800.0, curveFor(3, 0.5)); lo = play(a1, 120);
+        planScroll(a2, 180.0, 1800.0, curveFor(3, 2.0)); hi = play(a2, 120);
+        CHECK(lo.ms < r.ms && r.ms < hi.ms, "glide doesn't scale the coast: %.0f / %.0f / %.0f", lo.ms, r.ms, hi.ms);
+    }
+    {   // acceleration: reading pace is 1x, the boost follows the tick rate up to 1 + amount
+        WheelAccel w;
+        CHECK(wheelBoost(w, 1e9, 1.0, 1.0) == 1.0, "a lone notch was boosted");
+        double b = 1;
+        for (int i = 0; i < 6; i++) b = wheelBoost(w, 200, 1.0, 1.0);
+        CHECK(b == 1.0, "5 notches/s boosted to %.2f", b);
+        WheelAccel f;
+        for (int i = 0; i < 20; i++) b = wheelBoost(f, 15, 1.0, 1.0);
+        CHECK(std::fabs(b - 2.0) < 0.02, "a 66 notches/s spin reached %.2f, want 2.0", b);
+        WheelAccel m;
+        double mid = 1;
+        for (int i = 0; i < 20; i++) mid = wheelBoost(m, 40, 1.0, 1.0);
+        CHECK(mid > 1.2 && mid < 1.5, "25 notches/s boosted to %.2f", mid);
+        WheelAccel off;
+        for (int i = 0; i < 20; i++) b = wheelBoost(off, 15, 1.0, 0.0);
+        CHECK(b == 1.0, "acceleration off still boosted to %.2f", b);
+        // Hi-res wheels report fractions of a notch: the rate is the same spin.
+        WheelAccel hr;
+        for (int i = 0; i < 160; i++) b = wheelBoost(hr, 15.0 / 8, 1.0 / 8, 1.0);
+        CHECK(std::fabs(b - 2.0) < 0.02, "hi-res spin reached %.2f, want 2.0", b);
+    }
+    {   // fast scroll: quick swipes in a row go further from the third one, 1.33x then 2x
+        WheelAccel w;
+        auto swipe = [&](double gapMs) {   // 4 notches 50 ms apart (20/s), after a gap
+            double b = wheelBoost(w, gapMs, 1.0, 1.0);
+            for (int i = 0; i < 3; i++) b = wheelBoost(w, 50, 1.0, 1.0);
+            return b;
+        };
+        const double s1 = swipe(1e9), s2 = swipe(400), s3 = swipe(400), s4 = swipe(400);
+        CHECK(std::fabs(s2 - s1) < 1e-9, "the second swipe sped up: %.2f vs %.2f", s2, s1);
+        CHECK(std::fabs(s3 / s1 - 1.33) < 0.01, "third swipe x%.2f, want 1.33", s3 / s1);
+        CHECK(std::fabs(s4 / s1 - 2.0) < 0.02, "fourth swipe x%.2f, want 2.0", s4 / s1);
+        const double after = swipe(900);
+        CHECK(std::fabs(after - s1) < 1e-9, "a pause didn't end fast scroll: %.2f", after);
     }
     {   // pointer curve: flat below the offset, rising after it, capped, never below sensitivity
         CHECK(curveGain(0.5, 1.0, 0.08, 3.0, 2.0) == 1.0, "curve boosted a slow hand");

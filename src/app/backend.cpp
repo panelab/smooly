@@ -680,37 +680,6 @@ QVariantList Backend::mice() const {
     return l;
 }
 QStringList Backend::runningApps() const { QStringList l; for (auto& a : engine_->runningApps()) l << W(a); return l; }
-void Backend::scrollPreset(int preset) {
-    // Only the wheel feel changes. Keep direction, bindings and trackpad settings.
-    Config c;
-    switch (preset) {
-    case 0: c.speedPx = 120; c.smoothness = 3; c.accelAmt = 10; break;
-    case 1: c.smoothness = 1; c.glide = 75; c.accelAmt = 8; break;
-    case 2: c.smoothness = 5; c.glide = 120; break;
-    case 3: c.smoothness = 2; c.speedPx = 100; c.accelAmt = 0; c.slowPrecise = 1; break;
-    case 4: break; // factory values
-    default: return;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        g_cfg.scrollOn = c.scrollOn;
-        g_cfg.smoothness = c.smoothness;
-        g_cfg.speedPx = c.speedPx;
-        g_cfg.glide = c.glide;
-        g_cfg.accelAmt = c.accelAmt;
-        g_cfg.accelRamp = c.accelRamp;
-        g_cfg.slowPrecise = c.slowPrecise;
-        g_cfg.precise = c.precise;
-    }
-    settings_->refresh();
-    touched();
-}
-
-double Backend::previewNotch(double notches, double interval) {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    return preview_.turn(g_cfg, notches, interval);
-}
-
 QString Backend::status() const {
     std::lock_guard<std::mutex> lk(g_mutex);
     auto rules = g_rules;

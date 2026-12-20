@@ -3,17 +3,27 @@
 #include <string>
 #include <vector>
 
+// Wheel defaults (High smoothness, medium speed): 90 px a notch at a
+// reading pace, up to twice that on a fast spin. macOS draws 2 units to the pixel; on
+// Windows and Linux a native 120-unit notch is already about that far in most apps.
+#ifdef __APPLE__
+static const int kDefaultSpeedPx = 180;
+#else
+static const int kDefaultSpeedPx = 120;
+#endif
+static const int kDefaultAccelAmt = 10;
+
 struct Config {
     int enabled      = 1;   // master on/off: off = every hook path passes input through untouched
     int scrollOn     = 1;   // smooth scrolling on/off (Scrolling page); buttons keep working when off
     int buttonsOn    = 1;   // button actions on/off (Buttons page, menu): off = every button is a stock button
     int smoothness   = 3;   // 0=Off 1=Low 2=Medium 3=High 4=Very High 5=Buttery
     int speed        = 1;   // legacy preset 0..4; migrated into speedPx on load
-    int speedPx      = 150; // wheel units per notch (Speed slider, 30..600; a native notch is 120)
+    int speedPx      = kDefaultSpeedPx; // wheel units per notch (Speed slider, 30..600; a native notch is 120)
     int glide        = 100; // glide length, % of the smoothness preset (Glide slider, 40..250)
     int accel        = 2;   // legacy preset 0..3; migrated into accelAmt on load
-    int accelAmt     = 16;  // acceleration strength in tenths: extra multiplier at full ramp (0..40)
-    int accelRamp    = 5;   // notches in quick succession needed to reach full acceleration (2..12)
+    int accelAmt     = kDefaultAccelAmt; // acceleration in tenths: extra distance per notch at a fast spin (0..40)
+    int accelRamp    = 5;   // legacy: no longer read (acceleration follows the tick rate, physics.h)
     int turbo        = 30;  // Turbo modifier distance multiplier, tenths (15..80)
     int zoomSpeed    = 100; // Smooth zoom and pinch wheel distance, percent
     int precise      = 30;  // Precise modifier distance multiplier, hundredths (10..80)
@@ -235,7 +245,7 @@ static const int kNumScrollActions = 16;
 //   13 Rotate (drag sideways = two-finger touch rotation) · 14 Shapes (act on release)
 //   16 Pinch zoom (drag up / down = a trackpad pinch; macOS)
 //   17 Zoom sideways (drag right = zoom in, left = out: how timelines and maps zoom)
-//   18 Scroll & Navigate (Mac Mouse Fix's: up/down scrolls, a sideways swipe goes back /
+//   18 Scroll & Navigate (up/down scrolls, a sideways swipe goes back /
 //      forward; the first few pixels decide, see draglock.h)
 static const wchar_t* const kDragActions[19] = { L"None", L"Scroll (drag to pan)", L"Grab (hand pan)", L"Switch desktop", L"Task View", L"Navigate (back/forward)", L"Precision (slow pointer)", L"Gesture (flick)", L"Autoscroll", L"Zoom (drag up/down)", L"Volume (drag up/down)", L"Move window", L"Resize window",
                                                  L"Rotate (touch)", L"Shapes (draw, then let go)", L"Desktops & Task View",
@@ -367,13 +377,9 @@ static const wchar_t* const kShakeSizeNames[3] = { L"Small", L"Normal", L"Large"
 static const double         kShakeSizeMul[3]   = { 1.8, 2.4, 3.2 };
 static const int            kShakeZoomMin = 150, kShakeZoomMax = 500;   // shakeZoom range
 
-// Acceleration builds with *sustained* fast scrolling rather than reacting to a
-// single notch, so a short quick flick no longer overshoots. A per-axis counter
-// rises with each notch and decays over time; the boost ramps in with it.
-//   accel level -> extra multiplier at full ramp (Off/Low/Medium/High)
+// Legacy acceleration levels (Off/Low/Medium/High): seed accelAmt in configs from before
+// the slider. Acceleration itself is wheelBoost in physics.h.
 static const double kAccelByLevel[4] = { 0.0, 0.8, 1.6, 2.6 };
-static const double kAccelRamp   = 5.0;    // rapid notches needed to reach full boost
-static const double kAccelDecay  = 5.0;    // per-second decay of the built-up scroll rate
 static const double kTurboFactor = 3.0;    // Ctrl-scroll distance multiplier
 
 static const double kMaxNotchStack = 10.0; // owed-distance ceiling, in notch-equivalents

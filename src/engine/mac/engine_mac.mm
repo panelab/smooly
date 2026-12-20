@@ -1022,7 +1022,7 @@ private:
     int          m_gestKind = 0;             // kGestMagnify / kGestRotate
     int          m_gestHold = kGestWheel;    // wheel: ends by itself · a held drag: stays open · let go: ends now
     // wheel bookkeeping (tap thread)
-    double m_lastV = 0, m_lastH = 0, m_burstV = 0, m_burstH = 0;
+    double m_lastV = 0, m_lastH = 0; WheelAccel m_burstV, m_burstH;
     TrackpadShaper m_tp;                     // tap thread: trackpad gestures in flight
     int    m_tpInverted = -1;                // tap thread: that gesture's isDirectionInvertedFromDevice (-1 = not read)
     double m_stopAt = 0; int m_stopDir = 0, m_stopAcc = 0;
@@ -2143,10 +2143,10 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c
     const double hMul = toHoriz ? hMulOf(c) : 1.0;
     const double now = nowMs();
     double& last = toHoriz ? m_lastH : m_lastV;
-    double& burst = toHoriz ? m_burstH : m_burstV;
+    WheelAccel& burst = toHoriz ? m_burstH : m_burstV;
     double interval = last > 0 ? now - last : 1e9;
     last = now;
-    double boost = accelBoost(burst, interval, 1.0, c.accelAmt / 10.0, c.accelRamp, kAccelDecay);
+    double boost = wheelBoost(burst, interval, 1.0, c.accelAmt / 10.0);
 
     int dir;
     if (horizWheel)       { dir = sv; if (c.reverseH) dir = -dir; }
@@ -2962,7 +2962,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
     {
         std::lock_guard<std::mutex> l(g_mutex);
         clearAcc = m_clearAcc; m_clearAcc = false;
-        wheel = m_axV.wheel.tail > 0 || m_axH.wheel.tail > 0;
+        wheel = m_axV.glide || m_axH.glide;
         ev = stepAxis(m_axV, dt);
         eh = stepAxis(m_axH, dt);
         busy = m_axV.rem != 0.0 || m_axH.rem != 0.0;

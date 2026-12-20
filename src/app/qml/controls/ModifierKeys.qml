@@ -60,7 +60,7 @@ GridLayout {
 
     Repeater {
         model: root.actions
-        // Mac Mouse Fix's proportions: the label centred over a small inset key box, a small
+        // The label centred over a small inset key box, a small
         // grey ⓧ to its left. "Page by page" only shows while a key is set to it (older settings).
         delegate: Item {
             id: tile

@@ -14,21 +14,20 @@ inline int frameUnits(double value) {
 
 // One scroll axis in flight.
 struct ScrollAxis {
-    // Wheel motion is evaluated at elapsed time, independent of the frame rate.
-    // A zero tail selects the separate drag-pan / release physics.
-    struct Wheel {
-        double elapsed = 0, entry = 0, start = 0, peak = 0, ramp = 0, hold = 0, tail = 0;
-    } wheel;
+    bool   glide  = false; // a wheel glide (engines round its frames with frameUnits)
     double rem    = 0.0;   // distance still owed (wheel units, signed)
     double vel    = 0.0;   // current payout velocity (units/ms, signed, matches rem)
     double cruise = 0.0;   // distance (magnitude) still to pay before drag takes over
     double a = 0.0, b = 1.0, vs = 0.0;   // this axis's active drag parameters
     double vt = 0.0, acc = 0.0;          // ramping up to speed vt at acc units/ms^2 (acc 0: no ramp)
+    double base = -1.0;  // speed before this frame's first plan (-1: none), so packets that
+                         // arrive together plan exactly like one notch
 };
 
-// A wheel curve specifies a cruise and a finite coast. Drag-pan callers supply
-// the four original drag parameters and leave tailMs at zero.
-struct Curve { double baseMs, a, b, vs, tailMs = 0; };
+// A hybrid curve: cruise at a constant speed, then a drag curve
+// v' = -a·v^b decelerates the rest of the way, ending once the speed falls to vs.
+// `wheel` marks a wheel glide (as opposed to drag-to-scroll).
+struct Curve { double baseMs, a, b, vs; bool wheel = false; };
 
 // Drag-to-scroll (pan/grab) uses the same machinery with a much heavier drag, so the
 // content stays glued to the hand instead of floating behind it.
@@ -40,84 +39,25 @@ static const double kDragPanVs = 0.30;
 static const double kInertiaA  = 1.0 / 300.0;
 static const double kInertiaVs = 0.05;
 
-// Short turns should respond promptly even at long glide settings. Stretch
-// the coast more than the initial cruise. Low doubles as the precision curve.
+// The curve constants below are in pixels and seconds; smooly's units are wheel units
+// and milliseconds, 2 units to the pixel (macOS, see mac_logic.h kPxPerUnit).
+static const double kUnitsPerPx = 2.0;
+inline Curve pxCurve(double baseMs, double coefficient, double exponent, double stopPxPerSec) {
+    const double a = coefficient * std::pow(kUnitsPerPx, 1.0 - exponent) * std::pow(1000.0, exponent) / 1e6;
+    return { baseMs, a, exponent, stopPxPerSec * kUnitsPerPx / 1000.0, true };
+}
+
+// Smoothness levels. High (the default): 220 ms cruise, drag 40·v^0.7, stop at 30 px/s.
+// Low and Medium cruise shorter on a near-linear drag; Very High and Buttery coast longer.
+// Glide scales the coast: above 100% the drag is lighter, below it heavier.
 inline Curve curveFor(int smoothness, double glide = 1.0) {
     const int s = (smoothness >= 1 && smoothness <= 5) ? smoothness : 3;
     if (glide < 0.25) glide = 0.25; else if (glide > 4.0) glide = 4.0;
-    static constexpr double hold[] = {0, 27, 39, 51, 62, 72};
-    static constexpr double tail[] = {0, 112, 165, 215, 280, 370};
-    return { hold[s] * std::sqrt(glide), 0, 0, 0, tail[s] * glide };
-}
-
-inline void planWheel(ScrollAxis& ax, double distance, double cap, const Curve& c) {
-    auto& w = ax.wheel;
-    // Coalesce high-resolution packets arriving before the first frame.
-    const double current = w.tail > 0 && w.elapsed == 0 ? w.entry : std::fabs(ax.vel);
-    const double base = c.baseMs + c.tailMs * .4;
-    // A sustained turn needs enough cruise to bridge adjacent detents. Let
-    // the extra time fade as velocity falls so a late notch still feels quick.
-    const double carry = current * base / distance;
-    // Fast spins already have ample overlap. Fade out the extra cruise
-    // between roughly one and four queued notches to keep the wheel close
-    // to the hand. Use the backlog cap, independent of packet granularity.
-    const double load = distance / cap;
-    const double bridge = load <= .12 ? 1 : load >= .4 ? 0 : (.4 - load) / .28;
-    const double extra = c.baseMs * bridge * (carry < .5 ? 2 * carry : 1);
-    w.entry = current;
-    w.elapsed = 0;
-    w.ramp = current > 0 ? 28 + 14 * bridge : 14;
-    if (w.ramp > base * .5) w.ramp = base * .5;
-    w.start = current;
-    w.hold = c.baseMs + extra;
-    w.tail = c.tailMs;
-    // Quadratic ease-out spends 1/3 of the ramp at the old speed and 2/3
-    // at peak. Mean speed during the coast is 40% of peak.
-    // Solve for peak so all three segments land on the exact requested pixel.
-    if (current == 0) {
-        constexpr double launch = .88;
-        w.peak = distance / (base + (2 + launch) * w.ramp / 3);
-        w.start = launch * w.peak;
-    } else {
-        w.peak = (distance - current * w.ramp / 3) / (base + extra + 2 * w.ramp / 3);
-        if (w.peak <= current) {
-            w.peak = current;
-            w.ramp = 0;
-            w.hold = distance / current - w.tail * .4;
-            if (w.hold < 0) { w.hold = 0; w.tail = distance / (.4 * current); }
-        }
-    }
-    ax.vel = ax.rem > 0 ? w.start : -w.start;
-}
-
-inline double stepWheel(ScrollAxis& ax, double dt) {
-    auto& w = ax.wheel;
-    const double old = ax.rem;
-    const double sign = old < 0 ? -1 : 1;
-    w.elapsed += dt;
-    double t = w.elapsed;
-    double remaining = 0, speed = 0;
-    // Integrate backwards from the endpoint. A late frame can cross both
-    // boundaries without skipping distance or having to substep.
-    if (t < w.ramp) {
-        const double left = w.ramp - t, x = left / w.ramp;
-        const double deficit = (w.peak - w.start) * x * x;
-        speed = w.peak - deficit;
-        remaining = w.peak * (left + w.hold + w.tail * .4) - deficit * left / 3;
-    } else if (t < w.ramp + w.hold) {
-        speed = w.peak;
-        remaining = speed * (w.ramp + w.hold - t + w.tail * .4);
-    } else {
-        const double x = 1 - (t - w.ramp - w.hold) / w.tail;
-        if (x > 0) {
-            // Velocity has zero slope at both ends and zero curvature at rest.
-            speed = w.peak * x * x * x * (4 - 3 * x);
-            remaining = w.peak * w.tail * x * x * x * x * (1 - .6 * x);
-        }
-    }
-    if (remaining < .05) { ax.rem = ax.vel = 0; w = {}; }
-    else { ax.rem = sign * remaining; ax.vel = sign * speed; }
-    return old - ax.rem;
+    static constexpr double base[] = { 0, 140, 145, 220, 250, 280 };
+    static constexpr double coef[] = { 0, 15, 23, 40, 30, 22 };
+    static constexpr double expo[] = { 0, 1.05, 1.0, 0.7, 0.7, 0.7 };
+    static constexpr double stop[] = { 0, 50, 30, 30, 30, 20 };
+    return pxCurve(base[s], coef[s] / glide, expo[s], stop[s]);
 }
 
 // Distance a drag curve v' = -a·v^b covers while decaying from v0 down to vs
@@ -151,17 +91,16 @@ inline double dragSpeedForDistance(double d, double a, double b, double vs) {
 // Ramp used by the drag-pan path when new movement arrives mid-glide.
 static const double kRampMs = 36.0;
 
-// Apply reversal and the backlog limit before planning either type of motion.
+// Add scroll distance to an axis and (re)plan its hybrid curve over everything still
+// owed, on every tick. The cruise speed never drops below
+// what the axis is already doing, and a mid-glide notch ramps up to the new speed over
+// kRampMs instead of jumping, so a steady spin doesn't pulse.
 inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) {
     if ((dist > 0 && ax.rem < 0) || (dist < 0 && ax.rem > 0)) { ax = {}; }  // crisp reversal
     ax.rem += dist;
     if (ax.rem >  cap) ax.rem =  cap;
     if (ax.rem < -cap) ax.rem = -cap;
-    if (c.tailMs > 0 && ax.rem != 0) {
-        planWheel(ax, std::fabs(ax.rem), cap, c);
-        return;
-    }
-    ax.wheel = {};
+    ax.glide = c.wheel;
     ax.a = c.a; ax.b = c.b; ax.vs = c.vs;
 
     double D = std::fabs(ax.rem);
@@ -169,7 +108,8 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
     if (D <= 0.0) { ax.vel = 0; ax.cruise = 0; return; }
     const double sg = ax.rem > 0 ? 1.0 : -1.0;
 
-    double v = D / c.baseMs, cur = std::fabs(ax.vel);
+    if (ax.base < 0.0) ax.base = std::fabs(ax.vel);
+    double v = D / c.baseMs, cur = ax.base;
     if (v < cur) v = cur;                       // never decelerate on a fresh notch
 
     double dd = dragDistance(v, ax.a, ax.b, ax.vs);
@@ -202,7 +142,7 @@ inline void planScroll(ScrollAxis& ax, double dist, double cap, const Curve& c) 
 // physics decide how far it coasts. Returns false when too slow to coast at all.
 inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
     if (vel > -minVel && vel < minVel) return false;
-    ax.wheel = {};
+    ax.glide = false;
     ax.a = kInertiaA; ax.b = 1.0; ax.vs = kInertiaVs;
     ax.cruise = 0.0; ax.acc = 0.0;
     double d = dragDistance(std::fabs(vel), ax.a, ax.b, ax.vs);
@@ -212,11 +152,12 @@ inline bool planInertia(ScrollAxis& ax, double vel, double cap, double minVel) {
     return true;
 }
 
-// Advance one frame. Wheel plans use elapsed time. Drag and release
-// integrate their remaining cruise and friction from the current velocity.
+// Advance one frame: spend what's left of the cruise, then integrate the drag over the
+// rest of the frame. Per frame rather than closed-form d(t), so a new notch can re-plan
+// mid-glide from the current speed.
 inline double stepAxis(ScrollAxis& ax, double dtMs) {
     if (dtMs <= 0) return 0;
-    if (ax.wheel.tail > 0) return stepWheel(ax, dtMs);
+    ax.base = -1.0;
     if (ax.rem == 0.0) { ax.vel = 0.0; ax.cruise = 0.0; ax.acc = 0.0; return 0.0; }
     const double sgn = ax.rem > 0.0 ? 1.0 : -1.0;
     double v = std::fabs(ax.vel), left = dtMs, move = 0.0;
@@ -262,29 +203,48 @@ inline double stepAxis(ScrollAxis& ax, double dtMs) {
 
 inline void stopAxis(ScrollAxis& ax) { ax = {}; }
 
-static const double kAccelFastRate = 8.0;   // notches/s where fast-spin acceleration starts
-static const double kAccelFastMax  = 2.5;   // its ceiling, times the Acceleration setting
+// Wheel acceleration: distance per notch grows with the tick rate, and
+// a run of quick swipes speeds up further ("fast scroll").
+//   * Ticks closer than kConsecutiveMs belong to one swipe. Their rate (ticks/s, smoothed
+//     with weight 0.5) sets the sensitivity: 1x up to 6.25 ticks/s, rising linearly to
+//     1 + amount at 66.7 ticks/s (medium speed: 90 -> 180 px per tick, amount 1).
+//   * A swipe is 2+ consecutive ticks. Swipes less than kSwipeGapMs apart whose ticks
+//     came at 12/s or faster count up; from the third such swipe each one goes further:
+//     1.33x, 2x, 3.4x ... (swipe threshold 2, speedup 1.33, exponent 7.5), capped at kFastMax.
+static const double kConsecutiveMs = 160.0;
+static const double kSwipeGapMs    = 600.0;
+static const double kSwipeMinRate  = 12.0;
+static const double kAccelEndRate  = 1000.0 / 15.0;
+static const double kFastMax       = 6.0;
 
-// Acceleration: a per-axis counter rises with each notch (weighted by its share of a
-// notch, so hi-res wheels count fairly) and decays over time; the boost ramps in once
-// several notches arrive close together, so a single quick flick doesn't overshoot.
-inline double accelBoost(double& burst, double intervalMs, double notch,
-                         double amount, double rampNotches, double decayPerSec) {
-    if (amount <= 0.0) return 1.0;
-    double dtSec = intervalMs / 1000.0; if (dtSec > 5.0) dtSec = 5.0;
-    burst = burst * std::exp(-decayPerSec * dtSec) + notch;
-    if (rampNotches < 1.5) rampNotches = 1.5;
-    double ramp = (burst - 1.0) / (rampNotches - 1.0);
-    if (ramp < 0) ramp = 0; else if (ramp > 1) ramp = 1;
-    // Spinning faster goes further, the way a free-spinning wheel or macOS's own wheel
-    // acceleration does: past kAccelFastRate notches/s the boost keeps growing with the
-    // spin rate (in proportion, up to kAccelFastMax times). Reading-speed scrolling,
-    // below that rate, is unchanged. The counter's steady state for a rate r is about
-    // r/decay + 0.5, so the rate falls out of it without another timer.
-    double rate = decayPerSec * (burst - 0.5);
-    double fast = rate > kAccelFastRate ? rate / kAccelFastRate : 1.0;
-    if (fast > kAccelFastMax) fast = kAccelFastMax;
-    return 1.0 + amount * ramp * fast;
+struct WheelAccel {
+    double rate = 0;     // smoothed ticks/s within the current swipe
+    double ticks = 0;    // notches in the current swipe
+    double swipeRate = 0;// the last swipe's rate
+    int    swipes = 0;   // consecutive swipes so far
+};
+
+inline double wheelBoost(WheelAccel& w, double intervalMs, double notch, double amount) {
+    if (amount <= 0.0) { w = {}; return 1.0; }
+    if (intervalMs > kConsecutiveMs) {                       // a new swipe starts
+        const bool chained = w.ticks >= 2.0 && intervalMs <= kSwipeGapMs && w.swipeRate >= kSwipeMinRate;
+        w.swipes = chained ? w.swipes + 1 : 0;
+        w.ticks = notch; w.rate = 0;
+    } else {
+        const double inst = notch * 1000.0 / (intervalMs > 1.0 ? intervalMs : 1.0);
+        w.rate = w.rate > 0 ? 0.5 * inst + 0.5 * w.rate : inst;
+        w.ticks += notch;
+        w.swipeRate = w.rate;
+    }
+    double x = (w.rate - 1000.0 / kConsecutiveMs) / (kAccelEndRate - 1000.0 / kConsecutiveMs);
+    if (x < 0) x = 0; else if (x > 1) x = 1;
+    double fast = 1.0;
+    if (w.swipes >= 2) {
+        const double c = 7.5, b = 1.1, a = 0.33 / (std::pow(b, c) - 1.0);
+        fast = a * std::pow(b, (w.swipes - 1) * c) + 1.0 - a;
+        if (fast > kFastMax) fast = kFastMax;
+    }
+    return (1.0 + amount * x) * fast;
 }
 
 // ---- custom pointer curve ---------------------------------------------------------
