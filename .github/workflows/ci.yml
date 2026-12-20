@@ -29,6 +29,8 @@ jobs:
           cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+      - name: Translations cover every string
+        run: python3 tools/i18n.py --check
       - name: UI smoke test (every page, stress table, idle frames)
         run: |
           cmake -S . -B build-ui -G Ninja -DSMOOLY_STUB_ENGINE=ON -DSMOOLY_BUILD_TESTS=OFF

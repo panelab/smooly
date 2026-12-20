@@ -8,7 +8,7 @@ import Smooly
 Popup {
     id: root
     property alias message: msg.text
-    property string okText: "OK"
+    property string okText: qsTr("OK")
     property bool destructive: false
     property var onYes: null
     modal: true
@@ -29,7 +29,7 @@ Popup {
         RowLayout {
             Layout.alignment: Qt.AlignRight
             spacing: 8
-            Btn { text: "Cancel"; onClicked: root.close() }
+            Btn { text: qsTr("Cancel"); onClicked: root.close() }
             Btn {
                 text: root.okText; primary: !root.destructive; danger: root.destructive
                 onClicked: { const cb = root.onYes; root.close(); if (cb) cb() }

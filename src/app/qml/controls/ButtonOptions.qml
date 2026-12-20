@@ -25,38 +25,38 @@ Popup {
             id: col
             width: parent.width
             spacing: 12
-            Label2 { text: "Button options"; font.weight: Font.DemiBold; font.pixelSize: Theme.title }
-            Choice { key: "holdDelay"; text: "Hold after:"; caption: "How long a press lasts before it counts as Hold." }
-            Choice { key: "dblSpeed"; text: "Double-click speed:" }
-            Choice { key: "dragZone"; text: "Drag starts after:"; caption: "How far a held button moves before it counts as a drag." }
-            Choice { key: "debounce"; text: "Ignore double presses:"; caption: "For worn switches that click twice." }
+            Label2 { text: qsTr("Button options"); font.weight: Font.DemiBold; font.pixelSize: Theme.title }
+            Choice { key: "holdDelay"; text: qsTr("Hold after:"); caption: qsTr("How long a press lasts before it counts as Hold.") }
+            Choice { key: "dblSpeed"; text: qsTr("Double-click speed:") }
+            Choice { key: "dragZone"; text: qsTr("Drag starts after:"); caption: qsTr("How far a held button moves before it counts as a drag.") }
+            Choice { key: "debounce"; text: qsTr("Ignore double presses:"); caption: qsTr("For worn switches that click twice.") }
             Divider {}
-            Check { key: "invertDrag"; text: "Invert Click and Drag" }
+            Check { key: "invertDrag"; text: qsTr("Invert Click and Drag") }
             Check {
                 key: "lockPointer"
-                text: "Keep the pointer still during Click and Drag"
-                caption: "For gestures, desktops, zoom and volume drags. Recommended for trackballs. Scroll drags always keep it still."
+                text: qsTr("Keep the pointer still during Click and Drag")
+                caption: qsTr("For gestures, desktops, zoom and volume drags. Recommended for trackballs. Scroll drags always keep it still.")
             }
             Check {
                 visible: App.isMac
                 key: "trackpadSwipe"
-                text: "Trackpad-style Spaces and Mission Control"
-                caption: "Switch Space and Mission Control drags slide and open with the hand, like a trackpad swipe. Off: they press the keyboard shortcuts."
+                text: qsTr("Trackpad-style Spaces and Mission Control")
+                caption: qsTr("Switch Space and Mission Control drags slide and open with the hand, like a trackpad swipe. Off: they press the keyboard shortcuts.")
             }
-            Check { key: "reverseCS"; text: "Reverse Click and Scroll" }
-            Choice { key: "autoSpeed"; text: "Autoscroll speed:" }
-            Choice { key: "deskDist"; text: "Swipe distance:"; caption: "For Switch desktop and Navigate drags." }
-            Choice { key: "autoClickHz"; text: "Auto-click speed:" }
+            Check { key: "reverseCS"; text: qsTr("Reverse Click and Scroll") }
+            Choice { key: "autoSpeed"; text: qsTr("Autoscroll speed:") }
+            Choice { key: "deskDist"; text: qsTr("Swipe distance:"); caption: qsTr("For Switch desktop and Navigate drags.") }
+            Choice { key: "autoClickHz"; text: qsTr("Auto-click speed:") }
             Divider {}
-            Check { key: "trail"; text: "Draw the gesture trail"; visible: App.platform === "Windows" }
-            Check { key: "holdPulse"; text: "Flash a ring when Hold fires"; visible: App.platform === "Windows" }
+            Check { key: "trail"; text: qsTr("Draw the gesture trail"); visible: App.platform === "Windows" }
+            Check { key: "holdPulse"; text: qsTr("Flash a ring when Hold fires"); visible: App.platform === "Windows" }
             Check {
                 visible: App.caps.logitech
                 key: "logi"
-                text: "Logitech thumb and wheel-mode buttons"
-                caption: "Talks HID++ to Logitech mice so those buttons can be added here. smooly steps aside while Options+ or G HUB is running."
+                text: qsTr("Logitech thumb and wheel-mode buttons")
+                caption: qsTr("Talks HID++ to Logitech mice so those buttons can be added here. smooly steps aside while Options+ or G HUB is running.")
             }
-            Btn { Layout.alignment: Qt.AlignRight; text: "Done"; primary: true; onClicked: root.close() }
+            Btn { Layout.alignment: Qt.AlignRight; text: qsTr("Done"); primary: true; onClicked: root.close() }
         }
     }
 }

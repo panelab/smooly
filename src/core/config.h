@@ -38,6 +38,7 @@ struct Config {
     int shakeBlur    = 1;   // motion blur trailing the shaken pointer (Windows)
     int startup      = 0;   // launch with Windows
     int autoUpdate   = 1;   // check GitHub for a newer release shortly after launch
+    int lang         = 0;   // interface language: index into smooly::i18n::kLanguages (0 = the system's)
     std::wstring theme;     // cursor theme name ("" / "Windows Default" = system default)
     int size         = 1;   // legacy cursor size (0=Small .. 3=Extra-Large), kept for older versions
     int cursorScale  = 100; // pointer size in percent (Pointer page slider, like macOS' Pointer size)

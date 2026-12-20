@@ -130,7 +130,7 @@ std::wstring profileName(int id) {
 }
 
 void copyGlobals(Config& dst, const Config& src) {
-    dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate;
+    dst.enabled = src.enabled; dst.startup = src.startup; dst.autoUpdate = src.autoUpdate; dst.lang = src.lang;
     dst.theme = src.theme; dst.size = src.size; dst.cursorScale = src.cursorScale;
     dst.shake = src.shake; dst.shakeSens = src.shakeSens; dst.shakeSize = src.shakeSize; dst.shakeZoom = src.shakeZoom;
     dst.shakeBlur = src.shakeBlur;
@@ -330,6 +330,7 @@ static LoadedConfig readConfig() {
     c.smartShift = clampIdx(I(L"logitech", L"smartShift", 0), 6, 0);
     c.startup    = I(L"scroll", L"startup", 0);   // the engine replaces this with the OS's own answer
     c.autoUpdate = I(L"scroll", L"autoUpdate", 1);
+    c.lang       = I(L"scroll", L"lang", 0);          // range-checked by the app, which owns the list
     c.theme      = f.getStr(L"cursor", L"theme").substr(0, 127);
     c.size       = clampIdx(I(L"cursor", L"size", 1), 4, 1);
     c.cursorScale = f.has(L"cursor", L"scale") ? I(L"cursor", L"scale", 100) : kSizeScale[c.size];
@@ -493,6 +494,7 @@ PendingSave BuildSave() {
     f.setInt(L"scroll", L"shake",   g_cfg.shake);
     f.setInt(L"scroll", L"startup", g_cfg.startup);
     f.setInt(L"scroll", L"autoUpdate", g_cfg.autoUpdate);
+    f.setInt(L"scroll", L"lang", g_cfg.lang);
     if (!f.has(L"scroll", L"scrollOn")) f.setInt(L"scroll", L"scrollOn", g_profiles.empty() ? g_cfg.scrollOn : g_profiles[0].cfg.scrollOn);
     f.setStr(L"cursor", L"theme", g_cfg.theme);
     f.setInt(L"cursor",  L"scale",   g_cfg.cursorScale);

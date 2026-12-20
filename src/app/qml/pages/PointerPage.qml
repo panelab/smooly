@@ -8,58 +8,58 @@ Page {
     Caption {
         visible: !App.caps.pointerSpeed
         Layout.fillWidth: true
-        text: App.isMac ? "Pointer speed and acceleration live in System Settings › Mouse."
-                        : "Pointer speed and acceleration are your desktop's setting (on Hyprland: <i>input { sensitivity, accel_profile }</i>)."
+        text: App.isMac ? qsTr("Pointer speed and acceleration live in System Settings › Mouse.")
+                        : qsTr("Pointer speed and acceleration are your desktop's setting (on Hyprland: <i>input { sensitivity, accel_profile }</i>).")
     }
     SliderRow {
         visible: App.caps.pointerSpeed
         enabled: !S.curve
-        key: "pointerSpeed"; text: "Pointer speed"; from: 0; to: 20
-        format: function (v) { return v === 0 ? "System" : Math.round(v) + " / 20" }
-        caption: "0 leaves the system's own speed alone."
+        key: "pointerSpeed"; text: qsTr("Pointer speed"); from: 0; to: 20
+        format: function (v) { return v === 0 ? qsTr("System") : Math.round(v) + " / 20" }
+        caption: qsTr("0 leaves the system's own speed alone.")
         onMoved: function (v) { App.previewPointerSpeed(Math.round(v)) }
     }
     Check {
         visible: App.caps.pointerSpeed
         enabled: !S.curve
         key: "noAccel"
-        text: "Linear movement"
-        caption: "Turns off Windows' “Enhance pointer precision”: the same hand distance always moves the pointer the same amount."
+        text: qsTr("Linear movement")
+        caption: qsTr("Turns off Windows' “Enhance pointer precision”: the same hand distance always moves the pointer the same amount.")
     }
     Divider { visible: App.caps.pointerCurve }
     Check {
         visible: App.caps.pointerCurve
         key: "curve"
-        text: "Custom acceleration curve"
+        text: qsTr("Custom acceleration curve")
         caption: App.platform === "Linux"
-                 ? "smooly applies its own curve from the mouse's counts. Set your desktop's acceleration profile to flat, or the two curves stack."
-                 : "smooly applies its own curve from the mouse's counts. Games that lock the pointer get raw movement."
+                 ? qsTr("smooly applies its own curve from the mouse's counts. Set your desktop's acceleration profile to flat, or the two curves stack.")
+                 : qsTr("smooly applies its own curve from the mouse's counts. Games that lock the pointer get raw movement.")
     }
     ColumnLayout {
         visible: App.caps.pointerCurve && !!S.curve
         Layout.fillWidth: true
         Layout.leftMargin: 24
         spacing: Theme.rowGap
-        SliderRow { key: "curveSens"; text: "Sensitivity"; from: 2; to: 30; format: function (v) { return (v / 10).toFixed(1) + "×" } }
-        SliderRow { key: "curveAccel"; text: "Acceleration"; from: 0; to: 50; format: function (v) { return (v / 100).toFixed(2) } }
-        SliderRow { key: "curveCap"; text: "Top speed"; from: 10; to: 60; format: function (v) { return (v / 10).toFixed(1) + "×" } }
-        SliderRow { key: "curveOffset"; text: "Starts at"; from: 0; to: 10; format: function (v) { return Math.round(v) + " counts/ms" } }
+        SliderRow { key: "curveSens"; text: qsTr("Sensitivity"); from: 2; to: 30; format: function (v) { return (v / 10).toFixed(1) + "×" } }
+        SliderRow { key: "curveAccel"; text: qsTr("Acceleration"); from: 0; to: 50; format: function (v) { return (v / 100).toFixed(2) } }
+        SliderRow { key: "curveCap"; text: qsTr("Top speed"); from: 10; to: 60; format: function (v) { return (v / 10).toFixed(1) + "×" } }
+        SliderRow { key: "curveOffset"; text: qsTr("Starts at"); from: 0; to: 10; format: function (v) { return qsTr("%1 counts/ms").arg(Math.round(v)) } }
     }
 
     Divider { visible: App.caps.shake }
     Check {
         visible: App.caps.shake
         key: "shake"
-        text: "Shake to find the pointer"
-        caption: "Wiggle the mouse and the pointer grows so it's easy to spot, then eases back."
+        text: qsTr("Shake to find the pointer")
+        caption: qsTr("Wiggle the mouse and the pointer grows so it's easy to spot, then eases back.")
     }
     ColumnLayout {
         visible: App.caps.shake && !!S.shake
         Layout.leftMargin: 24
         spacing: Theme.rowGap
-        Choice { key: "shakeSens"; text: "Sensitivity:" }
+        Choice { key: "shakeSens"; text: qsTr("Sensitivity:") }
         SliderRow {
-            key: "shakeZoom"; text: "Grows to"; from: 150; to: 500; stepSize: 10
+            key: "shakeZoom"; text: qsTr("Grows to"); from: 150; to: 500; stepSize: 10
             minText: "1.5×"; maxText: "5×"
             format: function (v) { return (v / 100).toFixed(1).replace(/\.0$/, "") + "×" }
         }
@@ -67,17 +67,17 @@ Page {
             visible: App.caps.shakeBlur
             enabled: !!S.shake
             key: "shakeBlur"
-            text: "Motion blur while shaking"
-            caption: "Fading copies trail behind the grown pointer as it moves."
+            text: qsTr("Motion blur while shaking")
+            caption: qsTr("Fading copies trail behind the grown pointer as it moves.")
         }
     }
 
     Divider { visible: App.caps.cursorThemes }
-    SectionTitle { visible: App.caps.cursorThemes; text: "Cursor" }
+    SectionTitle { visible: App.caps.cursorThemes; text: qsTr("Cursor") }
     RowLayout {
         visible: App.caps.cursorThemes
         spacing: 10
-        Label2 { text: "Theme:" }
+        Label2 { text: qsTr("Theme:") }
         PopButton {
             id: themeBtn
             minWidth: 180
@@ -89,28 +89,28 @@ Page {
             onActivated: function (i) { App.cursorTheme = themes[i] }
         }
         Btn {
-            text: "Add cursor pack…"
+            text: qsTr("Add cursor pack…")
             onClicked: App.addCursorPack()
         }
     }
     Caption {
         visible: App.caps.cursorThemes
         Layout.fillWidth: true
-        text: App.cursorWork || "Choose a theme or add a folder of .cur and .ani files."
+        text: App.cursorWork || qsTr("Choose a theme or add a folder of .cur and .ani files.")
     }
     SliderRow {
         visible: App.caps.cursorThemes
-        key: "cursorScale"; text: "Pointer size"; from: 50; to: 400; stepSize: 5
-        minText: "Small"; maxText: "Large"
-        format: function (v) { return Math.round(v) === 100 ? "Normal" : (v / 100).toFixed(2).replace(/0$/, "") + "×" }
-        caption: "Vector themes scale with your pointer size."
+        key: "cursorScale"; text: qsTr("Pointer size"); from: 50; to: 400; stepSize: 5
+        minText: qsTr("Small"); maxText: qsTr("Large")
+        format: function (v) { return Math.round(v) === 100 ? qsTr("Normal") : (v / 100).toFixed(2).replace(/0$/, "") + "×" }
+        caption: qsTr("Vector themes scale with your pointer size.")
     }
 
     Divider { visible: App.platform === "Windows" }
     Choice {
         key: "altDrag"
-        text: App.isMac ? "⌥ Option + left drag:" : "Alt + left drag:"
+        text: App.isMac ? qsTr("⌥ Option + left drag:") : qsTr("Alt + left drag:")
         visible: App.platform === "Windows"
-        caption: "Drag any window from anywhere inside it, like on Linux desktops."
+        caption: qsTr("Drag any window from anywhere inside it, like on Linux desktops.")
     }
 }

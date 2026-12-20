@@ -226,6 +226,7 @@ signals:
     void masterChanged();
     void devicesChanged();
     void darkChanged();
+    void languageChanged();                                    // Config::lang changed (main.cpp applies it)
 
 private:
     void applyCursors();          // Linux: build and switch to the chosen theme when it changed

@@ -7,6 +7,7 @@ qt_add_executable(smooly
   models.cpp
   keys.cpp keys.h
   iconprovider.cpp iconprovider.h
+  i18n.cpp i18n.h
 )
 
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -57,6 +58,15 @@ qt_add_qml_module(smooly
 if(UNIX AND NOT APPLE)
   qt_add_resources(smooly fonts PREFIX /fonts BASE fonts
     FILES fonts/Inter-Regular.ttf fonts/Inter-SemiBold.ttf)
+endif()
+
+# Interface translations (i18n.h): one JSON map per language. strings.json is the
+# English list they are checked against, not a translation.
+file(GLOB _smooly_i18n RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/i18n CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/i18n/*.json)
+list(REMOVE_ITEM _smooly_i18n strings.json)
+if(_smooly_i18n)
+  list(TRANSFORM _smooly_i18n PREPEND i18n/)
+  qt_add_resources(smooly i18n PREFIX /i18n BASE i18n FILES ${_smooly_i18n})
 endif()
 
 # Windows and the Linux AppImage download raster packs on first use. Linux

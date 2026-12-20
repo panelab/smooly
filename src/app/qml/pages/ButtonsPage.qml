@@ -7,8 +7,8 @@ Page {
 
     Check {
         key: "buttonsOn"
-        text: "Button actions"
-        caption: "Off: every mouse button does what it does without smooly. Your buttons below stay saved."
+        text: qsTr("Button actions")
+        caption: qsTr("Off: every mouse button does what it does without smooly. Your buttons below stay saved.")
     }
 
     // ---- the "+" field: buttons are captured only while the pointer is inside it
@@ -20,7 +20,7 @@ Page {
         color: Theme.card
         border.color: App.capturing ? Theme.accent : Theme.line
         border.width: App.capturing ? 2 : 1
-        Accessible.name: "Add a mouse button: move the pointer here and press the button"
+        Accessible.name: qsTr("Add a mouse button: move the pointer here and press the button")
         Image {
             anchors.centerIn: parent
             width: 46; height: 46
@@ -77,8 +77,8 @@ Page {
         Layout.topMargin: -6
         horizontalAlignment: Text.AlignHCenter
         text: App.engineError !== "" || (App.engineProblem.text || "") !== ""
-              ? "Buttons can be added once smooly can reach your mouse (see General)."
-              : "Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Or <b>double-click</b>, <b>hold</b>, <b>drag</b> or <b>scroll</b> with it there to add that gesture.<br>Hold a key or another mouse button at the same time to add a combination."
+              ? qsTr("Buttons can be added once smooly can reach your mouse (see General).")
+              : qsTr("Move the pointer inside the ‘+’ field, then <b>click</b> a mouse button to add it.<br>Or <b>double-click</b>, <b>hold</b>, <b>drag</b> or <b>scroll</b> with it there to add that gesture.<br>Hold a key or another mouse button at the same time to add a combination.")
     }
 
     // ---- the table
@@ -121,11 +121,12 @@ Page {
 
     RowLayout {
         Layout.fillWidth: true
-        Btn { text: "Options…"; onClicked: optionsLoader.active = true }
+        Btn { text: qsTr("Options…"); onClicked: optionsLoader.active = true }
         Item { Layout.fillWidth: true }
         Btn {
-            text: "Restore Defaults…"
-            onClicked: confirm.ask("Put back the default buttons? Middle: flick up, down or sideways for " + (App.isMac ? "Mission Control, App windows and Spaces" : "Task View, Show desktop and desktops") + ". Back: Back. Forward: scroll to zoom, drag to scroll. Buttons you added are removed.", "Restore", true, function () { App.buttons.restoreDefaults() })
+            text: qsTr("Restore Defaults…")
+            onClicked: confirm.ask(App.isMac ? qsTr("Put back the default buttons? Middle: flick up, down or sideways for Mission Control, App windows and Spaces. Back: Back. Forward: scroll to zoom, drag to scroll. Buttons you added are removed.")
+                                             : qsTr("Put back the default buttons? Middle: flick up, down or sideways for Task View, Show desktop and desktops. Back: Back. Forward: scroll to zoom, drag to scroll. Buttons you added are removed."), qsTr("Restore"), true, function () { App.buttons.restoreDefaults() })
         }
     }
 
@@ -149,19 +150,19 @@ Page {
             IconButton {
                 anchors.right: parent.right; anchors.rightMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
-                icon: "more"; tip: "Button options"
+                icon: "more"; tip: qsTr("Button options")
                 onClicked: {
                     const m = row.map
                     const o = App.buttons.buttonOptions(m)
-                    const items = ["Rename…", (o.rep ? "✓ " : "") + "Keep repeating Press and Hold", "Press and Hold after: " + ["Global", "Short", "Normal", "Long", "Very long"][o.holdDly],
-                                   "Double-click speed: " + ["Global", "Fast", "Normal", "Relaxed", "System"][o.dblSpd], "Remove this button"]
+                    const items = [qsTr("Rename…"), (o.rep ? "✓ " : "") + qsTr("Keep repeating Press and Hold"), qsTr("Press and Hold after: %1").arg([qsTr("Global"), qsTr("Short"), qsTr("Normal"), qsTr("Long"), qsTr("Very long")][o.holdDly]),
+                                   qsTr("Double-click speed: %1").arg([qsTr("Global"), qsTr("Fast"), qsTr("Normal"), qsTr("Relaxed"), qsTr("System")][o.dblSpd]), qsTr("Remove this button")]
                     if (o.toggle) items.splice(1, 1)
                     choiceMenu.openFor(this, items, -1, function (i) {
                         if (o.toggle && i >= 1) ++i
-                        if (i === 0) prompt.ask("Name this button", "Shown in the table (empty = the default name).", App.buttons.buttonName(m), function (t) { App.buttons.renameButton(m, t) })
+                        if (i === 0) prompt.ask(qsTr("Name this button"), qsTr("Shown in the table (empty = the default name)."), App.buttons.buttonName(m), function (t) { App.buttons.renameButton(m, t) })
                         else if (i === 1) App.buttons.setButtonOption(m, "rep", o.rep ? 0 : 1)
-                        else if (i === 2) choiceMenu.openFor(this, ["Global setting", "Short", "Normal", "Long", "Very long"], o.holdDly, function (k) { App.buttons.setButtonOption(m, "holdDly", k) })
-                        else if (i === 3) choiceMenu.openFor(this, ["Global setting", "Fast", "Normal", "Relaxed", "System"], o.dblSpd, function (k) { App.buttons.setButtonOption(m, "dblSpd", k) })
+                        else if (i === 2) choiceMenu.openFor(this, [qsTr("Global setting"), qsTr("Short"), qsTr("Normal"), qsTr("Long"), qsTr("Very long")], o.holdDly, function (k) { App.buttons.setButtonOption(m, "holdDly", k) })
+                        else if (i === 3) choiceMenu.openFor(this, [qsTr("Global setting"), qsTr("Fast"), qsTr("Normal"), qsTr("Relaxed"), qsTr("System")], o.dblSpd, function (k) { App.buttons.setButtonOption(m, "dblSpd", k) })
                         else if (i === 4) App.buttons.removeButton(m)
                     }.bind(this))
                 }
@@ -180,7 +181,7 @@ Page {
             IconButton {
                 x: 10; y: 8
                 visible: row.slot !== 0
-                tip: "Remove " + row.title
+                tip: qsTr("Remove %1").arg(row.title)
                 onClicked: App.buttons.removeTrigger(row.map, row.slot)
             }
             Text {
@@ -217,10 +218,10 @@ Page {
                 x: parent.width * 0.45 + 12
                 y: 34 + (extra.visible ? extra.height + 6 : 0)
                 width: parent.width * 0.55 - 24
-                text: "Keep repeating while held"
+                text: qsTr("Keep repeating while held")
                 checked: row.repeat > 0
                 enabled: row.repeat !== 2
-                caption: row.repeat === 2 ? "Repeats by itself, like holding the key." : ""
+                caption: row.repeat === 2 ? qsTr("Repeats by itself, like holding the key.") : ""
                 onToggled: function (on) { App.buttons.setButtonOption(row.map, "rep", on ? 1 : 0) }
             }
             Component {
@@ -233,11 +234,11 @@ Page {
             Component {
                 id: textEditor
                 Btn {
-                    text: row.text !== "" ? row.text : "Set…"
+                    text: row.text !== "" ? row.text : qsTr("Set…")
                     onClicked: {
                         const v = row.value
-                        const hint = v === 8 ? "Text to type:" : v === 9 ? "Program, file or URL to open:" : v === 59 ? "Command to run (no window):"
-                                   : "Steps, comma-separated:  ctrl+c, wait 100, alt+tab, ctrl+v, \"text\""
+                        const hint = v === 8 ? qsTr("Text to type:") : v === 9 ? qsTr("Program, file or URL to open:") : v === 59 ? qsTr("Command to run (no window):")
+                                   : qsTr("Steps, comma-separated:  ctrl+c, wait 100, alt+tab, ctrl+v, \"text\"")
                         prompt.ask(buttonNames[v], hint, row.text, function (t) { App.buttons.setText(row.map, row.slot, t) })
                     }
                 }
@@ -256,7 +257,7 @@ Page {
                 id: addText
                 x: 36
                 anchors.verticalCenter: parent.verticalCenter
-                text: "+ Add a trigger"
+                text: qsTr("+ Add a trigger")
                 color: Theme.accent
                 font.pixelSize: Theme.small
                 HoverHandler { cursorShape: Qt.PointingHandCursor }

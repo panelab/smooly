@@ -5,13 +5,12 @@ import Smooly
 Page {
     Caption {
         Layout.fillWidth: true
-        text: "Leave apps alone that handle the mouse themselves (games, CAD, 3D), or give an app or a mouse its own profile. "
-              + "An app is matched by its " + App.caps.appRuleHint + "; * and ? work as wildcards."
+        text: qsTr("Leave apps alone that handle the mouse themselves (games, CAD, 3D), or give an app or a mouse its own profile. An app is matched by its %1; * and ? work as wildcards.").arg(App.caps.appRuleHint)
     }
     Check {
         key: "onlyListed"
-        text: "Only act in apps on this list"
-        caption: "Every other app gets your mouse untouched."
+        text: qsTr("Only act in apps on this list")
+        caption: qsTr("Every other app gets your mouse untouched.")
     }
 
     Rectangle {
@@ -24,7 +23,7 @@ Page {
         Text {
             anchors.centerIn: parent
             visible: list.count === 0
-            text: "No apps yet"
+            text: qsTr("No apps yet")
             color: Theme.text2
             font.pixelSize: Theme.fontSize
         }
@@ -45,7 +44,7 @@ Page {
                 color: (index % 2) ? Theme.card : Theme.cardAlt
                 IconButton {
                     x: 10; anchors.verticalCenter: parent.verticalCenter
-                    tip: "Remove " + rowItem.pattern
+                    tip: qsTr("Remove %1").arg(rowItem.pattern)
                     onClicked: App.apps.remove(rowItem.index)
                 }
                 Text {
@@ -72,30 +71,30 @@ Page {
         spacing: 8
         Btn {
             id: runningBtn
-            text: "Add a running app…"
+            text: qsTr("Add a running app…")
             onClicked: {
                 const apps = App.runningApps()
-                if (apps.length === 0) { toast.show("No other apps with a window were found."); return }
+                if (apps.length === 0) { toast.show(qsTr("No other apps with a window were found.")); return }
                 choiceMenu.openFor(runningBtn, apps, -1, function (i) { App.apps.add(apps[i], 0) })
             }
         }
         Btn {
-            text: "Add a rule…"
-            onClicked: prompt.ask("Add an app", App.platform === "Windows"
-                                  ? "program.exe, class:WindowClass, title:*words*, or a full path."
-                                  : "The app's " + App.caps.appRuleHint + ". * and ? work as wildcards.",
-                                  "", function (t) { if (t.trim() !== "" && !App.apps.add(t, 0)) toast.show("That one is already on the list.") })
+            text: qsTr("Add a rule…")
+            onClicked: prompt.ask(qsTr("Add an app"), App.platform === "Windows"
+                                  ? qsTr("program.exe, class:WindowClass, title:*words*, or a full path.")
+                                  : qsTr("The app's %1. * and ? work as wildcards.").arg(App.caps.appRuleHint),
+                                  "", function (t) { if (t.trim() !== "" && !App.apps.add(t, 0)) toast.show(qsTr("That one is already on the list.")) })
         }
         Btn {
             id: miceBtn
             visible: App.caps.deviceRules
-            text: "Add a mouse…"
+            text: qsTr("Add a mouse…")
             onClicked: {
                 const mice = App.mice()
-                if (mice.length === 0) { toast.show("No mouse was found."); return }
+                if (mice.length === 0) { toast.show(qsTr("No mouse was found.")); return }
                 choiceMenu.openFor(miceBtn, mice.map(function (m) { return m.name }), -1, function (i) {
                     App.apps.add("device:" + mice[i].id, 3)
-                    toast.show("Pick a profile for it in the list.")
+                    toast.show(qsTr("Pick a profile for it in the list."))
                 })
             }
         }
@@ -103,6 +102,6 @@ Page {
     Caption {
         visible: App.caps.deviceRules
         Layout.fillWidth: true
-        text: "A mouse on the list switches to its profile while you use it."
+        text: qsTr("A mouse on the list switches to its profile while you use it.")
     }
 }
