@@ -105,6 +105,14 @@ struct ProfileRules {
     bool uiFront = false;   // the settings window is in front
     int  fg = -1;           // profile the app in front asks for (-1 none)
     int  dev = -1;          // profile the mouse in use asks for (-1 none)
+    // Last foreground match, captured by the platform matcher under g_mutex.
+    std::wstring app, pattern;
+    int flags = 0;
+    void recordMatch(const std::wstring& id, int index, int bits) {
+        app = id;
+        pattern = index >= 0 && index < int(g_cfg.exclude.size()) ? g_cfg.exclude[index] : L"";
+        flags = bits;
+    }
     int wanted() const {
         if (pin >= 0) return pin;
         if (uiFront) return edit;

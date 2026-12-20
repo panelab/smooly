@@ -20,7 +20,15 @@ One C++ engine per platform, one Qt Quick settings window for all three:
 | Logitech HID++ (thumb button, SmartShift) | ✓ | | |
 | Updates | in-app | Releases | Releases |
 
-<!-- Add a screenshot: docs/screenshot.png -->
+## Tune your wheel
+
+Open **Scrolling** and try Natural, Responsive, Smooth or Precision. Scroll over the two columns to compare a native wheel step with the current settings. The preview simulates wheel input locally. Speed sets distance, glide changes how long the motion lasts, and acceleration adds distance on repeated turns. **Restore defaults** resets the preset controls in the current profile. It keeps direction, zoom, button mappings and trackpad settings.
+
+If a viewer zooms too fast, add it under **Apps** and select **Native (unsmoothed)**. Choose **Scroll in whole notches** for apps that need full steps but still benefit from acceleration. **Smooth scrolling** follows the profile and overrides automatic viewer handling. On Windows, recognized viewers receive plain vertical wheel turns without smoothing by default. **Zoom sensitivity** scales the Smooth zoom modifier and macOS wheel pinch. It leaves the viewer’s own zoom and discrete zoom shortcuts alone.
+
+Under **General → Status**, check the last detected foreground app, the matching rule and the profile that applies when you return to it. On desktops without foreground detection the app field shows a dash. **Copy diagnostics** puts version, platform, rule flags and numeric settings on the clipboard. It omits names, paths, commands and window titles. Nothing is uploaded. If you report a zoom problem, include the viewer and OS, whether you held a key, and what happens with smooly paused.
+
+Change the interface language under **General → Language**. See the [translation guide](docs/TRANSLATING.md) to suggest a correction or add another language.
 
 ---
 

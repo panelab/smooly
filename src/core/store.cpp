@@ -205,10 +205,11 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.accelRamp  = I(L"scroll", L"accelRamp", 5);
     c.glide      = I(L"scroll", L"glide",   100);
     c.turbo      = I(L"scroll", L"turbo",    30);
+    c.zoomSpeed = I(L"scroll", L"zoomSpeed", 100);
     c.precise    = I(L"scroll", L"precise",  30);
     auto lim = [](int& v, int lo, int hi) { if (v < lo) v = lo; if (v > hi) v = hi; };
     lim(c.speedPx, 30, 600); lim(c.accelAmt, 0, 40); lim(c.accelRamp, 2, 12);
-    lim(c.glide, 40, 250);   lim(c.turbo, 15, 80);   lim(c.precise, 10, 80);
+    lim(c.zoomSpeed, 10, 200); lim(c.glide, 40, 250);   lim(c.turbo, 15, 80);   lim(c.precise, 10, 80);
     // "Smooth the tilt wheel" off used to mean native tilt; that is now a tilt mode.
     c.tilt       = clampIdx(I(L"scroll", L"tilt", c.horizontal ? 0 : 1), kNumTiltActions, 0);
     c.ctrlTurbo  = I(L"scroll", L"ctrlTurbo",  0);
@@ -340,7 +341,7 @@ static LoadedConfig readConfig() {
     if (ex > kMaxExclusions) ex = kMaxExclusions;
     for (int i = 0; i < ex; i++) {
         std::wstring v = f.getStr(L"exclude", K(L"e", i).c_str());
-        int md = clampIdx(I(L"exclude", K(L"m", i).c_str(), 0), kExclWholeNotch + 1, 0);
+        int md = clampIdx(I(L"exclude", K(L"m", i).c_str(), 0), kExclSmooth + 1, 0);
         int pr = I(L"exclude", K(L"p", i).c_str(), 0);
         if (!v.empty()) { c.exclude.push_back(v); c.exclMode.push_back(md); c.exclProf.push_back(pr); }
     }
@@ -382,6 +383,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     W(L"reverseH", c.reverseH);     W(L"tilt", c.tilt);
     W(L"tpDir", c.tpDir);           W(L"tpSpeed", c.tpSpeed);     W(L"tpMods", c.tpMods);
     W(L"speedPx", c.speedPx);       W(L"accelAmt", c.accelAmt);   W(L"accelRamp", c.accelRamp);
+    W(L"zoomSpeed", c.zoomSpeed);
     W(L"glide", c.glide);           W(L"turbo", c.turbo);         W(L"precise", c.precise);
     W(L"speed",   c.speed);         W(L"accel",      c.accel);
     W(L"reverse", c.reverse);       W(L"horizontal", c.horizontal);

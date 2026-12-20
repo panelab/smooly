@@ -8,6 +8,11 @@
 
 namespace smooly {
 
+constexpr int kViewerWheel = 16;
+inline bool nativeViewerWheel(int flags, bool horizontal, int modifiers) {
+    return (flags & kViewerWheel) && !horizontal && modifiers == 0;
+}
+
 static const wchar_t* const kWheelZoomViewers[] = {
     L"i_view32.exe", L"i_view64.exe",       // IrfanView
     L"xnview.exe", L"xnviewmp.exe",         // XnView, XnView MP

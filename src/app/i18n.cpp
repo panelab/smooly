@@ -25,8 +25,13 @@ public:
         }
         return !map_.isEmpty();
     }
-    QString translate(const char*, const char* source, const char* = nullptr, int = -1) const override {
-        return map_.value(QString::fromUtf8(source));
+    QString translate(const char*, const char* source, const char* hint = nullptr, int = -1) const override {
+        const auto key = QString::fromUtf8(source);
+        if (hint && *hint) {
+            auto it = map_.constFind(QString::fromUtf8(hint) + "::" + key);
+            if (it != map_.cend()) return it.value();
+        }
+        return map_.value(key);
     }
     bool isEmpty() const override { return map_.isEmpty(); }
 

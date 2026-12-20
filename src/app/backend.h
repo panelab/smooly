@@ -16,6 +16,7 @@
 #include <atomic>
 #include <memory>
 #include "engine.h"
+#include "scrollpreview.h"
 
 class Backend;
 
@@ -89,7 +90,7 @@ public:
     int rowCount(const QModelIndex& = {}) const override;
     QVariant data(const QModelIndex& idx, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
-    Q_INVOKABLE QStringList modeChoices() const;               // kExclModes, then "Use <profile>", then whole notch
+    Q_INVOKABLE QStringList modeChoices() const;               // kExclModes, then "Use <profile>", then whole notch and smooth
     Q_INVOKABLE void setMode(int row, int choice);
     Q_INVOKABLE void remove(int row);
     Q_INVOKABLE bool add(const QString& pattern, int mode = 0);
@@ -137,11 +138,12 @@ public:
 
     QString platform() const;
     QString version() const;
-    QVariantMap caps() const { return caps_; }
+    QVariantMap caps() const;
+    bool supportsWholeNotches() const { return caps_.value("wholeNotch").toBool(); }
     bool isMac() const;
     bool dark() const;
-    QString engineError() const { return engineError_; }
-    QVariantMap engineProblem() const { return problem_; }
+    QString engineError() const;
+    QVariantMap engineProblem() const;
     bool fixingAccess() const { return fixing_; }
     // What the tray shows: the start error, else the problem, else "".
     QString trouble() const { return !engineError_.isEmpty() ? engineError_ : problem_.value("text").toString(); }
@@ -180,6 +182,12 @@ public:
     Q_INVOKABLE QVariantList mice() const;                     // [{name, id, grabbed}]
     Q_INVOKABLE QStringList runningApps() const;
     Q_INVOKABLE QString status() const;
+    Q_INVOKABLE QString engineDetails() const;
+    Q_INVOKABLE QString diagnostics() const;
+    Q_INVOKABLE void scrollPreset(int preset);
+    Q_INVOKABLE double previewNotch(double notches, double interval);
+    Q_INVOKABLE double previewStep(double ms) { return preview_.step(ms); }
+    Q_INVOKABLE bool previewMoving() const { return preview_.axis.rem != 0; }
     Q_INVOKABLE QString keyLabel(int packed) const;
     Q_INVOKABLE int packKey(int qtKey, int qtModifiers, quint32 nativeVirtualKey) const;
     Q_INVOKABLE bool isModifierKey(int qtKey) const;
@@ -253,6 +261,7 @@ private:
     bool capturing_ = false;
     int lastSeen_ = 0;
     int titleBarInset_ = 0;
+    ScrollPreview preview_;
     QTimer saveTimer_;
     // While the engine can't start: try again every 2 s (granting access needs no click).
     // macOS: also every 3 s while running, to notice Accessibility being switched off.

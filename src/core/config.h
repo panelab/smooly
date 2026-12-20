@@ -15,6 +15,7 @@ struct Config {
     int accelAmt     = 16;  // acceleration strength in tenths: extra multiplier at full ramp (0..40)
     int accelRamp    = 5;   // notches in quick succession needed to reach full acceleration (2..12)
     int turbo        = 30;  // Turbo modifier distance multiplier, tenths (15..80)
+    int zoomSpeed    = 100; // Smooth zoom and pinch wheel distance, percent
     int precise      = 30;  // Precise modifier distance multiplier, hundredths (10..80)
     int reverse      = 0;   // natural (reversed) vertical direction
     int reverseH     = 0;   // reverse the horizontal (tilt / thumb wheel) direction on its own
@@ -86,6 +87,7 @@ static const int kExclUseProfile = 3;
 // 4: smooth scrolling, but sent as whole notches, for apps that treat every wheel message
 // as a full notch no matter how small (old Java, VB6 and some Win32 apps).
 static const int kExclWholeNotch = 4;
+static const int kExclSmooth = 5; // explicitly allow smoothing, even for known viewers
 static const wchar_t* const kExclWholeName = L"Scroll in whole notches";
 static const int kMaxProfiles = 12;
 

@@ -406,6 +406,7 @@ int AppsModel::choiceFor(int mode, int profId) const {     // under g_mutex
         for (size_t k = 1; k < g_profiles.size(); k++) if (g_profiles[k].id == profId) return kNumExclModes + (int)k - 1;
         return 0;                                            // the profile is gone
     }
+    if (mode == kExclSmooth) return kNumExclModes + (int)g_profiles.size() - 1 + int(b_->supportsWholeNotches());
     if (mode == kExclWholeNotch) return kNumExclModes + (int)g_profiles.size() - 1;
     return clampIdx(mode, kNumExclModes, 0);
 }
@@ -413,9 +414,11 @@ int AppsModel::choiceFor(int mode, int profId) const {     // under g_mutex
 QStringList AppsModel::modeChoices() const {
     QStringList l;
     for (auto* s : kExclModes) l << T(QString::fromWCharArray(s));
+    l[1] = T("Native (unsmoothed)");
     std::lock_guard<std::mutex> lk(g_mutex);
     for (size_t k = 1; k < g_profiles.size(); k++) l << T("Use profile: %1").arg(W(g_profiles[k].name));
-    if (b_->caps().value("wholeNotch").toBool()) l << T(QString::fromWCharArray(kExclWholeName));
+    if (b_->supportsWholeNotches()) l << T(QString::fromWCharArray(kExclWholeName));
+    l << T("Smooth scrolling");
     return l;
 }
 
@@ -432,6 +435,8 @@ QVariant AppsModel::data(const QModelIndex& idx, int role) const {
     case ModeRole: return choiceFor(mode, pid);
     case ModeTextRole:
         if (mode == kExclUseProfile) return T("Use profile: %1").arg(W(profileName(pid)));
+        if (mode == kExclSmooth) return T("Smooth scrolling");
+        if (mode == 1) return T("Native (unsmoothed)");
         if (mode == kExclWholeNotch) return T(QString::fromWCharArray(kExclWholeName));
         return T(QString::fromWCharArray(kExclModes[clampIdx(mode, kNumExclModes, 0)]));
     }
@@ -446,7 +451,11 @@ void AppsModel::setMode(int row, int choice) {
         int nProf = (int)g_profiles.size() - 1;
         if (choice < kNumExclModes) { g_cfg.exclMode[row] = choice; g_cfg.exclProf[row] = 0; }
         else if (choice < kNumExclModes + nProf) { g_cfg.exclMode[row] = kExclUseProfile; g_cfg.exclProf[row] = g_profiles[choice - kNumExclModes + 1].id; }
-        else { g_cfg.exclMode[row] = kExclWholeNotch; g_cfg.exclProf[row] = 0; }
+        else {
+            const bool whole = choice == kNumExclModes + nProf && b_->supportsWholeNotches();
+            g_cfg.exclMode[row] = whole ? kExclWholeNotch : kExclSmooth;
+            g_cfg.exclProf[row] = 0;
+        }
         g_exclGen.fetch_add(1);
     }
     emit dataChanged(index(row), index(row), { ModeRole, ModeTextRole });

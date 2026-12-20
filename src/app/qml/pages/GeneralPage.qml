@@ -22,7 +22,8 @@ Page {
             spacing: 8
             Label2 { Layout.fillWidth: true; font.weight: Font.DemiBold; text: qsTr("smooly can't reach your mouse yet") }
             Caption { Layout.fillWidth: true; color: Theme.text; text: trouble.text }
-            RowLayout {
+            Flow {
+                Layout.fillWidth: true
                 spacing: 8
                 Btn {
                     visible: App.isMac
@@ -91,9 +92,10 @@ Page {
         Layout.fillWidth: true
         text: qsTr("A profile is a full set of scrolling, pointer and button settings. The Apps page picks one per app or per mouse. The pages here show and change the profile picked below.")
     }
-    RowLayout {
+    Flow {
+        Layout.fillWidth: true
         spacing: 8
-        Label2 { text: qsTr("Editing:") }
+        Label2 { text: qsTr("Editing:"); height: Theme.controlHeight; verticalAlignment: Text.AlignVCenter }
         PopButton {
             model: App.profiles
             currentIndex: App.editProfile
@@ -119,7 +121,8 @@ Page {
     Divider {}
 
     SectionTitle { text: qsTr("Backup") }
-    RowLayout {
+    Flow {
+        Layout.fillWidth: true
         spacing: 8
         Btn { text: qsTr("Back up settings…"); onClicked: backup(true) }
         Btn { text: qsTr("Restore…"); onClicked: backup(false) }
@@ -137,13 +140,38 @@ Page {
 
     Divider {}
     SectionTitle { text: qsTr("Status") }
-    Caption { id: statusText; Layout.fillWidth: true; color: Theme.text2; text: App.status() }
+    Caption { id: statusText; Layout.fillWidth: true; textFormat: Text.PlainText; text: App.status() }
+    Btn {
+        text: qsTr("Copy diagnostics")
+        onClicked: { App.copyText(App.diagnostics()); toast.show(qsTr("Copied")) }
+    }
+    Caption {
+        Layout.fillWidth: true
+        text: qsTr("The report excludes app names, rules, paths and profile names.")
+    }
+    function refreshStatus() {
+        if (!visible) return
+        statusText.text = App.status()
+        if (details.checked) detailText.text = App.engineDetails()
+    }
+    onVisibleChanged: if (visible && statusText) refreshStatus()
+    Check { id: details; text: qsTr("Technical details"); onToggled: (on) => checked = on }
+    Caption {
+        Layout.fillWidth: true
+        id: detailText
+        visible: details.checked
+        textFormat: Text.PlainText
+        onVisibleChanged: if (visible) text = App.engineDetails()
+    }
     // Refreshed when it could have changed, never on a timer.
     Connections {
         target: App
-        function onDevicesChanged() { statusText.text = App.status() }
-        function onFrontAppChanged() { if (statusText.visible) statusText.text = App.status() }
-        function onEngineErrorChanged() { statusText.text = App.status() }
+        function onProfilesChanged() { refreshStatus() }
+        function onEngineProblemChanged() { refreshStatus() }
+        function onMasterChanged() { refreshStatus() }
+        function onDevicesChanged() { refreshStatus() }
+        function onFrontAppChanged() { refreshStatus() }
+        function onEngineErrorChanged() { refreshStatus() }
     }
 
     function backup(saving) {

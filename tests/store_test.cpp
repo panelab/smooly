@@ -76,20 +76,20 @@ int main() {
     CHECK(g_profiles.size() == 1);
 
     // ---- round trip of every kind of field
-    g_cfg.smoothness = 5; g_cfg.speedPx = 333; g_cfg.reverse = 1; g_cfg.modAlt = 4;
+    g_cfg.smoothness = 5; g_cfg.speedPx = 333; g_cfg.zoomSpeed = 65; g_cfg.reverse = 1; g_cfg.modAlt = 4;
     g_cfg.tpDir = 2; g_cfg.tpSpeed = 175; g_cfg.tpMods = 0;
     g_cfg.theme = L"macOS Dark"; g_cfg.exclude = { L"valorant.exe", L"class:SunAwtFrame" };
-    g_cfg.exclMode = { 0, kExclWholeNotch }; g_cfg.exclProf = { 0, 0 };
+    g_cfg.exclMode = { kExclSmooth, kExclWholeNotch }; g_cfg.exclProf = { 0, 0 };
     BtnMap m; m.button = 3; m.mods = 1; m.name = L"Wheel"; m.act[T_CLICK] = ACT_SHORTCUT; m.key[T_CLICK] = (1 << 8) | 'T';
     m.act[T_SH0 + 3] = 4; m.txt[T_HOLD] = L"hello"; m.drag = 7; m.rep = 1;
     g_maps.push_back(m);
     SaveConfig();
     CHECK(!g_firstRun);
     LoadConfig();
-    CHECK(g_cfg.smoothness == 5 && g_cfg.speedPx == 333 && g_cfg.reverse == 1 && g_cfg.modAlt == 4);
+    CHECK(g_cfg.smoothness == 5 && g_cfg.zoomSpeed == 65 && g_cfg.speedPx == 333 && g_cfg.reverse == 1 && g_cfg.modAlt == 4);
     CHECK(g_cfg.theme == L"macOS Dark");
     CHECK(g_cfg.tpDir == 2 && g_cfg.tpSpeed == 175 && g_cfg.tpMods == 0);   // trackpad settings
-    CHECK(g_cfg.exclude.size() == 2 && g_cfg.exclMode[1] == kExclWholeNotch);
+    CHECK(g_cfg.exclude.size() == 2 && g_cfg.exclMode[0] == kExclSmooth && g_cfg.exclMode[1] == kExclWholeNotch);
     CHECK(g_maps.size() == 4);
     if (g_maps.size() == 4) {
         CHECK(g_maps[0].act[T_GL] == 23 && g_maps[0].act[T_GR] == 22);   // default gestures survive a round trip

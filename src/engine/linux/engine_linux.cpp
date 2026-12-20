@@ -128,6 +128,15 @@ public:
     std::vector<DeviceInfo> mice() override;
     std::vector<std::wstring> runningApps() override;
     std::wstring frontApp() override { std::lock_guard<std::mutex> lk(appMx_); return lastApp_; }
+    InputHealth inputHealth() override {
+        InputHealth h;
+        h.running = running_.load();
+        for (const auto& d : mice()) if (d.grabbed) h.mouse = true;
+        h.desktop = fromUtf8(desktop_);
+        std::lock_guard<std::mutex> lk(accMx_);
+        h.keyboard = h.running && deniedKbds_.empty();
+        return h;
+    }
     std::wstring status() override;
     EngineProblem problem() override { std::lock_guard<std::mutex> lk(accMx_); return problem_; }
     bool isStartupOn() override;
@@ -1023,6 +1032,7 @@ void LinuxEngine::applyFront(const std::string& cls, const std::string& title) {
         std::lock_guard<std::mutex> lk(g_mutex);
         int i = ruleIndexFor(g_cfg, wc, wt);
         flags = exclFlagsFor(g_cfg, i, !wc.empty() || !wt.empty());
+        g_rules.recordMatch(wc, i, flags);
         g_rules.fg = profileFor(g_cfg, i);
         swapped = SwapProfile(g_rules.wanted());
     }
