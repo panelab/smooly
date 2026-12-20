@@ -126,9 +126,7 @@ static const ULONG_PTR kInjectTag = 0xC0FFEE;  // stamp on our own synthetic eve
 static std::atomic<bool> g_running{true};
 static HHOOK             g_hook   = nullptr;
 
-// Per-axis scroll animation (guarded by g_mutex). Mac-Mouse-Fix HybridCurve model:
-// a notch cruises at constant speed for `cruise` units, then a drag curve
-// v' = -a·v^b decelerates it the rest of the way to a stop. See config.h.
+// Per-axis wheel and drag motion, guarded by g_mutex. See physics.h.
 static ScrollAxis g_axV, g_axH;   // see physics.h
 static double   g_accV = 0.0, g_accH = 0.0;    // sub-unit emission remainder (anim thread only)
 static double   g_burstV = 0.0, g_burstH = 0.0;// recent-scroll accumulator (acceleration)
@@ -3096,7 +3094,7 @@ static void AnimationLoop() {
             prev = cur;
             if (dt > 0.1) dt = 0.1;   // clamp scheduler hiccups
             double emitV = 0.0, emitH = 0.0;
-            bool scrollBusy, whole = false, plain = false, zoomGlide = false;
+            bool scrollBusy, wheelV, wheelH, whole = false, plain = false, zoomGlide = false;
             if (g_clearAcc.exchange(false)) { g_accV = g_accH = 0.0; }
             // Glide guards:
             //   · newly pressed modifier or released keep-modifier stops a wheel glide (including deferred tail);
@@ -3144,6 +3142,8 @@ static void AnimationLoop() {
                     stopGlideLocked();
                     g_accV = g_accH = 0.0;
                 }
+                wheelV = g_axV.wheel.tail > 0;
+                wheelH = g_axH.wheel.tail > 0;
                 emitV = stepAxis(g_axV, dtMs);
                 emitH = stepAxis(g_axH, dtMs);
                 scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);
@@ -3172,7 +3172,8 @@ static void AnimationLoop() {
             }
             if (emitV != 0.0) {
                 g_accV += emitV;
-                int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accV;   // whole-notch apps: 120s only
+                int w = whole ? (int)(g_accV / WHEEL_DELTA) * WHEEL_DELTA
+                      : !wheelV ? (int)g_accV : scrollBusy ? frameUnits(g_accV) : (int)std::lround(g_accV);   // whole-notch apps: 120s only
                 g_accV -= w;
                 if (w && plain && !g_autoOn.load()) {              // watch for apps that take every message as a notch
                     if (!g_probe.on) probeStart();
@@ -3188,7 +3189,8 @@ static void AnimationLoop() {
             }
             if (emitH != 0.0) {
                 g_accH += emitH;
-                int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA : (int)g_accH;
+                int w = whole ? (int)(g_accH / WHEEL_DELTA) * WHEEL_DELTA
+                      : !wheelH ? (int)g_accH : scrollBusy ? frameUnits(g_accH) : (int)std::lround(g_accH);
                 g_accH -= w;
                 if (w) EmitWheel(true, w);
             }

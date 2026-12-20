@@ -2958,10 +2958,11 @@ void MacEngine::timerTick() {   // frameQ
 
 // One frame: step the physics by dt and post what moved. False = nothing is left to do.
 bool MacEngine::frameStep(double dt) {   // frameQ
-    double ev, eh, gadd, swAdd, distMul; bool busy, whole, clearAcc; CGEventFlags fl; int autoSpeed, gkind, ghold, swMotion, swEnd;
+    double ev, eh, gadd, swAdd, distMul; bool busy, whole, clearAcc, wheel; CGEventFlags fl; int autoSpeed, gkind, ghold, swMotion, swEnd;
     {
         std::lock_guard<std::mutex> l(g_mutex);
         clearAcc = m_clearAcc; m_clearAcc = false;
+        wheel = m_axV.wheel.tail > 0 || m_axH.wheel.tail > 0;
         ev = stepAxis(m_axV, dt);
         eh = stepAxis(m_axH, dt);
         busy = m_axV.rem != 0.0 || m_axH.rem != 0.0;
@@ -2996,7 +2997,7 @@ bool MacEngine::frameStep(double dt) {   // frameQ
         int nv = m_nv.take(ev, busy), nh = m_nh.take(eh, busy);
         if (nv || nh) postScroll(kCGScrollEventUnitLine, nv, nh, fl);
     } else {
-        FrameOut o = m_out.step(ev, eh, going);
+        FrameOut o = m_out.step(ev, eh, going, wheel);
         if (o.dy || o.dx) postScroll(kCGScrollEventUnitPixel, o.dy, o.dx, fl);
     }
     // Pinch / rotate: this frame's share of what the wheel or the drag has asked for.
