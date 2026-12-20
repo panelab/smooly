@@ -7,6 +7,10 @@ Page {
         Layout.fillWidth: true
         text: qsTr("Leave apps alone that handle the mouse themselves (games, CAD, 3D), or give an app or a mouse its own profile. An app is matched by its %1; * and ? work as wildcards.").arg(App.caps.appRuleHint)
     }
+    Caption {
+        Layout.fillWidth: true
+        text: qsTr("For fast image zoom, choose Native. Whole notches keep acceleration without splitting steps.")
+    }
     Check {
         key: "onlyListed"
         text: qsTr("Only act in apps on this list")
@@ -67,7 +71,8 @@ Page {
         }
     }
 
-    RowLayout {
+    Flow {
+        Layout.fillWidth: true
         spacing: 8
         Btn {
             id: runningBtn

@@ -31,6 +31,11 @@ public:
     std::vector<std::wstring> runningApps() override { return { L"firefox", L"code", L"blender" }; }
     std::wstring frontApp() override { return L"firefox"; }
     std::vector<std::wstring> cursorThemes() override { return { L"System default", L"macOS Light", L"macOS Dark" }; }
+    smooly::InputHealth inputHealth() override {
+        smooly::InputHealth h;
+        h.running = h.mouse = h.keyboard = true;
+        return h;
+    }
     std::wstring status() override { return L"Test engine: no input devices are touched."; }
     // SMOOLY_FAKE_PROBLEM=1: show the "can't read your mouse" banner (UI tests, screenshots).
     smooly::EngineProblem problem() override {

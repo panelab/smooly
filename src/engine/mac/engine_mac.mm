@@ -715,6 +715,8 @@ static pid_t windowOwnerAt(CGPoint p, SmallCache<long, pid_t, 32>& known, double
 }
 
 // ---- the engine ------------------------------------------------------------------------
+static std::wstring otherScrollTools();
+
 class MacEngine final : public Engine {
 public:
     MacEngine() {
@@ -782,6 +784,14 @@ public:
         return { 40, 42, 43, 44, 46, ACT_SPEEDCYCLE, ACT_FIND, ACT_PRECISION, ACT_MICMUTE, ACT_AUDIOOUT };
     }
     std::wstring frontAppName() override { std::lock_guard<std::mutex> l(m_frontMx); return m_frontName.empty() ? m_front : m_frontName; }
+    InputHealth inputHealth() override {
+        InputHealth h;
+        h.running = m_running.load();
+        h.mouse = h.keyboard = h.running && AXIsProcessTrusted() && m_tap && CGEventTapIsEnabled(m_tap);
+        h.timeouts = int(m_tapTimeouts.load());
+        h.conflicts = otherScrollTools();
+        return h;
+    }
     std::wstring status() override;
     // Accessibility switched off while running: the tap goes quiet without an error, so
     // the app asks every few seconds and restarts the engine (which then reports why).
@@ -1105,7 +1115,6 @@ static void hidValueCb(void* ctx, IOReturn, void*, IOHIDValueRef v) { static_cas
 static void hidDeviceCb(void* ctx, IOReturn, void*, IOHIDDeviceRef) { static_cast<MacEngine*>(ctx)->onHidDevice(); }
 static void hidDeviceRemoveCb(void* ctx, IOReturn, void*, IOHIDDeviceRef d) { static_cast<MacEngine*>(ctx)->onHidDeviceRemoved(d); }
 
-static std::wstring otherScrollTools();
 
 // macOS keeps a granted Accessibility entry after the app's signature changes, still
 // switched on but no longer matching, so smooly looks allowed in System Settings and isn't.
@@ -1367,7 +1376,7 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
             c.scrollOn = g_cfg.scrollOn; c.smoothness = g_cfg.smoothness; c.shiftHoriz = g_cfg.shiftHoriz;
             c.modCtrl = g_cfg.modCtrl; c.modAlt = g_cfg.modAlt; c.modCmd = g_cfg.modCmd;
             c.speedPx = g_cfg.speedPx; c.hspeed = g_cfg.hspeed; c.accelAmt = g_cfg.accelAmt; c.accelRamp = g_cfg.accelRamp;
-            c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
+            c.zoomSpeed = g_cfg.zoomSpeed; c.turbo = g_cfg.turbo; c.precise = g_cfg.precise; c.stopRev = g_cfg.stopRev; c.stopMove = g_cfg.stopMove;
             c.slowPrecise = g_cfg.slowPrecise; c.tpDir = g_cfg.tpDir; c.tpSpeed = g_cfg.tpSpeed; c.tpMods = g_cfg.tpMods;
         }
     }
@@ -1927,6 +1936,7 @@ CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phas
         flip = trackpadFlip(c.tpDir, m_tpInverted == 1);
     }
     double scale = c.tpSpeed / 100.0;
+    if (modAct == 5) scale *= c.zoomSpeed / 100.0;
     if (modAct == 1) scale *= c.turbo / 10.0;
     else if (modAct == 2) scale *= c.precise / 100.0;
     const bool swap = modAct == 3;
@@ -2043,7 +2053,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c
         }
         if (sa == 1 || sa == 3 || sa == 14) kick();
         else if (sa == 15) wheelDeskLaunch(ds);                           // Desktop & Launchpad
-        else if (sa == 12) { m_gestPress = true; queueGesture(kGestMagnify, ds * kPinchPerNotch, kGestWheel); }      // pinch: wheel up = closer
+        else if (sa == 12) { m_gestPress = true; queueGesture(kGestMagnify, ds * kPinchPerNotch * c.zoomSpeed / 100.0, kGestWheel); }      // pinch: wheel up = closer
         else if (sa == 11) { m_gestPress = true; queueGesture(kGestRotate, ds * kRotateDegPerNotch, kGestWheel); }   // wheel down turns clockwise
         else if (sa == 13) {                                              // resize the window under the pointer: wheel up = bigger
             if (m_winMode.load() != 13) {
@@ -2145,6 +2155,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c
     else                  { dir = sv; if (c.reverse) dir = -dir; }
 
     double unit = stepPxOf(c) * boost * hMul;
+    if (modAct == 5) unit *= c.zoomSpeed / 100.0;
     const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
     else if (modAct == 2 || slow) unit *= c.precise / 100.0;
@@ -3157,6 +3168,7 @@ void MacEngine::onFront(NSRunningApplication* app) {   // main thread
         std::lock_guard<std::mutex> l(g_mutex);
         const int idx = appRuleIndex(bundle, name, false);
         flags = appRuleFlags(idx);
+        g_rules.recordMatch(bundle.empty() ? name : bundle, idx, flags);
         if (idx >= 0) {
             const int md = idx < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[idx] : 0;
             if (md == kExclUseProfile) prof = profileIndexForId(idx < (int)g_cfg.exclProf.size() ? g_cfg.exclProf[idx] : 0);

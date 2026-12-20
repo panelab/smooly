@@ -18,6 +18,10 @@ int main() {
     CHECK(!isWheelZoomViewer(L"i_view64.exe.bak", L""));                   // whole name only
     CHECK(!isWheelZoomViewer(L"i_view64", L""));
     CHECK(!isWheelZoomViewer(L"", L""));
+    CHECK(smooly::nativeViewerWheel(smooly::kViewerWheel, false, 0));
+    CHECK(!smooly::nativeViewerWheel(smooly::kViewerWheel, true, 0));
+    for (int mods : {1, 2, 4, 8}) CHECK(!smooly::nativeViewerWheel(smooly::kViewerWheel, false, mods));
+    CHECK(!smooly::nativeViewerWheel(0, false, 0));
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
     std::printf("viewers: ok\n");
     return 0;

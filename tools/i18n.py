@@ -49,7 +49,9 @@ def initializer(text, name):
 def collect():
     found = set()
     for f in sorted((APP / "qml").rglob("*.qml")):
-        found.update(unescape(s) for s in re.findall(r'\bqsTr\(\s*' + LIT, f.read_text("utf-8")))
+        calls = r'\bqsTr\(\s*' + LIT + r'(?:\s*,\s*' + LIT + r')?'
+        for source, hint in re.findall(calls, f.read_text("utf-8")):
+            found.add((unescape(hint) + "::" if hint else "") + unescape(source))
     for f in sorted(list(APP.glob("*.cpp")) + list(APP.glob("*.h")) + list(APP.glob("*.mm"))):
         if f.name == "i18n.h":
             continue

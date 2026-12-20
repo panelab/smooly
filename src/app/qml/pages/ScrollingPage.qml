@@ -3,6 +3,8 @@ import QtQuick.Layouts
 import Smooly
 
 Page {
+    ScrollPreview {}
+    Divider {}
     Check {
         key: "scrollOn"
         text: qsTr("Smooth scrolling")
@@ -63,6 +65,11 @@ Page {
     SectionTitle { text: qsTr("Keyboard modifiers") }
     Caption { Layout.fillWidth: true; text: qsTr("Hold a key while turning the wheel. Click a box, then press the key that should do it. A key with nothing here keeps the app's own meaning (%1 + wheel zooms in many apps).").arg(App.isMac ? "⌘" : "Ctrl") }
     ModifierKeys {}
+    SliderRow {
+        key: "zoomSpeed"; text: qsTr("Zoom sensitivity"); from: 10; to: 200; stepSize: 5
+        format: function (v) { return Math.round(v) + "%" }
+        caption: qsTr("Applies to Smooth zoom, not native zoom.")
+    }
     SliderRow {
         key: "turbo"; text: qsTr("Turbo strength"); from: 15; to: 80
         visible: S.modCtrl === 1 || S.modAlt === 1 || S.modCmd === 1

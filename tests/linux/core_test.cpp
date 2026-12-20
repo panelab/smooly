@@ -859,6 +859,15 @@ static void testCurvePollingRates() {
 
 // #29: Smooth zoom must not leak synthetic Ctrl into later plain pans or autoscroll.
 static void testSmoothZoomScope() {
+    for (int percent : { 50, 100, 200 }) {
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.modAlt = 5; c.zoomSpeed = percent;
+        core.setSettings(c, {});
+        h.modState = 4;
+        g_t = 0; core.onReport(wheel(120), 0);
+        framesT(core, 0, 1500);
+        CHECK_EQ(h.hi, 150L * percent / 100);
+    }
     auto runAfterZoom = [](bool cancelZoom, int followDrag) {
         FakeHost h; Core core(h);
         Config c = baseCfg(); c.modAlt = 5;                   // Alt + wheel = Smooth zoom

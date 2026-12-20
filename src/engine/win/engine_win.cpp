@@ -631,7 +631,7 @@ static int exclFlagsFor(const AppId& a) {
     if (a.exe.empty() && a.cls.empty()) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
     int i = ruleIndexFor(a);
-    if (i < 0) return g_cfg.onlyListed ? 3 : smooly::isWheelZoomViewer(a.exe, a.cls) ? 1 : 0;
+    if (i < 0) return g_cfg.onlyListed ? 3 : smooly::isWheelZoomViewer(a.exe, a.cls) ? smooly::kViewerWheel : 0;
     int md = i < (int)g_cfg.exclMode.size() ? g_cfg.exclMode[i] : 0;
     return md == 0 ? 3 : md == 1 ? 1 : md == 2 ? 2 : md == kExclWholeNotch ? 4 : 0;
 }
@@ -656,6 +656,7 @@ static void RefreshExcluded() {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_rules.fg = -1;                   // profile the app in front asks for (-1 none)
         int i = ruleIndexFor(a);
+        g_rules.recordMatch(a.exe, i, newFlags);
         if (i >= 0 && i < (int)g_cfg.exclMode.size() && g_cfg.exclMode[i] == kExclUseProfile) {
             int pid2 = i < (int)g_cfg.exclProf.size() ? g_cfg.exclProf[i] : 0;
             for (size_t k = 0; k < g_profiles.size(); k++) if (g_profiles[k].id == pid2) g_rules.fg = (int)k;
@@ -2340,7 +2341,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
         if (ri.excl & 1) { clearPageWheel(); break; }          // the app opted out of smooth scrolling
         if (ri.popup) { clearPageWheel(); break; }             // drop-down list / menu: one item per message
-        if (!g_cfg.scrollOn || g_cfg.smoothness == 0) {
+        if (!g_cfg.scrollOn || g_cfg.smoothness == 0 || smooly::nativeViewerWheel(ri.excl, horizWheel, mods)) {
             clearPageWheel();
             // Smoothing off still honours the direction settings: re-send the notch flipped
             // instead of dropping "Reverse" on the floor along with the animation.
@@ -2392,6 +2393,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         else                  { dir = (delta > 0) ? 1 : -1; if (g_cfg.reverse) dir = -dir; }
 
         double unit = step * boost * hMul;
+        if (modAct == 5) unit *= g_cfg.zoomSpeed / 100.0;
         const bool slow = slowNotch(g_cfg.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
         if (modAct == 1)      unit *= g_cfg.turbo / 10.0;     // Turbo
         else if (modAct == 2 || slow) unit *= g_cfg.precise / 100.0;  // Precise
@@ -4588,6 +4590,14 @@ public:
         std::vector<std::wstring> v{ L"Windows Default" };
         for (auto& t : scanThemes()) v.push_back(t);
         return v;
+    }
+    smooly::InputHealth inputHealth() override {
+        smooly::InputHealth h;
+        h.running = m_started;
+        h.mouse = g_hooked.load();
+        h.keyboard = g_kbHooked.load();
+        if (m_started) h.logitech = logi::Status();
+        return h;
     }
     std::wstring status() override {
         if (!m_started) return L"smooly isn't running.";

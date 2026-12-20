@@ -35,6 +35,7 @@ qt_add_qml_module(smooly
     qml/controls/ModifierKeys.qml
     qml/controls/Page.qml
     qml/controls/PopButton.qml
+    qml/controls/ScrollPreview.qml
     qml/controls/SectionTitle.qml
     qml/controls/SliderRow.qml
     qml/controls/Switch2.qml

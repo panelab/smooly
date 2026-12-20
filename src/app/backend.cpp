@@ -4,6 +4,7 @@
 #endif
 #include "i18n.h"
 #include "keys.h"
+#include "viewers.h"
 #include "store.h"
 #ifdef SMOOLY_CURSOR_CACHE
 #include "cursorcache.h"
@@ -43,6 +44,7 @@ static const Field kFields[] = {
     { "smoothness", &Config::smoothness, 0, 5 },  { "speedPx", &Config::speedPx, 30, 600 },
     { "glide", &Config::glide, 40, 250 },         { "accelAmt", &Config::accelAmt, 0, 40 },
     { "accelRamp", &Config::accelRamp, 2, 12 },   { "turbo", &Config::turbo, 15, 80 },
+    { "zoomSpeed", &Config::zoomSpeed, 10, 200 },
     { "precise", &Config::precise, 10, 80 },      { "reverse", &Config::reverse, 0, 1 },
     { "reverseH", &Config::reverseH, 0, 1 },      { "tpDir", &Config::tpDir, 0, 2 },
     { "tpSpeed", &Config::tpSpeed, 25, 300 },     { "tpMods", &Config::tpMods, 0, 1 },      { "tilt", &Config::tilt, 0, kNumTiltActions - 1 },
@@ -166,6 +168,56 @@ void Backend::syncHealth() {
     else if (!healthTimer_.isActive() || healthTimer_.interval() != ms) healthTimer_.start(ms);
 }
 
+// Keep raw platform details for troubleshooting. Translate on the GUI thread,
+// including after a live language change, without translating commands or device names.
+QString Backend::engineDetails() const {
+    const auto h = engine_->inputHealth();
+    const auto state = [](bool on) { return on ? T("Enabled") : T("Off"); };
+    QStringList lines;
+    lines << "smooly " + version() + " · " + platform() + " · " + state(h.running);
+    lines << T("Mouse input") + " · " + state(h.mouse);
+    lines << T("Keyboard modifiers") + " · " + state(h.keyboard);
+    if (h.timeouts >= 0) lines << T("Input timeouts") + " · " + QString::number(h.timeouts);
+    if (!h.conflicts.empty()) lines << T("Close other apps that control the mouse.") + " " + W(h.conflicts);
+    if (!h.desktop.empty()) lines << W(h.desktop);
+    if (!h.logitech.empty()) lines << "Logitech · " + W(h.logitech);
+    for (const auto& d : engine_->mice())
+        lines << W(d.name) + (platform() == "Linux" ? " · " + state(d.grabbed) : QString());
+    return lines.join(QLatin1Char('\n'));
+}
+
+QVariantMap Backend::caps() const {
+    auto result = caps_;
+    if (result["appRuleHint"] == "window class") result["appRuleHint"] = T("Window class");
+    if (platform() == "macOS") result["appRuleHint"] = T("Bundle ID") + " (com.apple.Safari)";
+    if (!result["trackpadHint"].toString().isEmpty())
+        result["trackpadHint"] = T("Open your system settings for touchpad options.");
+    return result;
+}
+
+QVariantMap Backend::engineProblem() const {
+    auto result = problem_;
+    if (result.isEmpty()) return result;
+    const auto command = result["command"].toString();
+    QString message;
+    if (platform() == "macOS") message = T("macOS isn't passing the mouse to smooly. In System Settings > Privacy & Security > Accessibility, remove smooly with the minus button and allow it again");
+    else if (command.startsWith("programs.smooly")) message = T("Add %1 to your NixOS configuration and rebuild.").arg(command);
+    else if (command.startsWith("sudo usermod")) message = T("The input group can read keyboards too. Log out and back in after joining.");
+    else if (command.isEmpty()) message = T("Close other apps that control the mouse.");
+    else message = T("Allow mouse access or run the copied command in a terminal.");
+    result["text"] = message;
+    return result;
+}
+
+QString Backend::engineError() const {
+    if (engineError_.isEmpty()) return {};
+    if (!problem_.isEmpty()) return engineProblem().value("text").toString();
+    if (isMac()) return T("macOS isn't passing the mouse to smooly. In System Settings > Privacy & Security > Accessibility, remove smooly with the minus button and allow it again");
+    if (engineError_.contains("mouse hook")) return T("Failed to install the mouse hook.");
+    return T("smooly can't reach your mouse yet") + " · " +
+           (engineError_.contains("/dev/uinput") ? "/dev/uinput" : "/dev/input");
+}
+
 void Backend::refreshProblem() {
     const smooly::EngineProblem p = engine_->problem();
     QVariantMap m;
@@ -176,7 +228,7 @@ void Backend::refreshProblem() {
     const bool fresh = problem_.value("text") != m.value("text") && !m.isEmpty();
     problem_ = m;
     emit engineProblemChanged();
-    if (fresh) emit notify(m.value("text").toString());   // the tray tells a session that has no window open
+    if (fresh) emit notify(engineProblem().value("text").toString());   // the tray tells a session that has no window open
 }
 
 void Backend::copyText(const QString& text) {
@@ -224,14 +276,40 @@ Backend::~Backend() {
     stopEngine();
 }
 
+static QString engineNotice(const QString& s) {
+    if (s == "Precision mode on") return T("Precision") + " · " + T("Enabled");
+    if (s == "Precision mode off") return T("Precision") + " · " + T("Off");
+    if (s == "smooly is back on") return "smooly · " + T("Enabled");
+    if (s.startsWith("Pointer speed ")) return T("Pointer speed") + " · " + s.section(' ', 2, 2) + "/20";
+    if (s.startsWith("Sound output: ")) return T("Sound output") + " · " + s.mid(14);
+    if (s.startsWith("The left button can only")) return T("Hold Ctrl, Shift, Alt or Win while you click it, or try another button");
+    if (s.contains(": the thumb button can be mapped"))
+        return s.section(": the thumb", 0, 0) + " · " + T("Add the thumb button in Buttons.");
+    if (s.contains(" also change") || s.contains(" is running. If it also"))
+        return T("Close other apps that control the mouse.") + " " + s.section(" also change", 0, 0).section(" is running.", 0, 0);
+    static const char* const messages[] = {
+        I18N_NOOP("Microphone muted"), I18N_NOOP("Microphone on"), I18N_NOOP("No microphone found"),
+        I18N_NOOP("No other sound output to switch to"),
+        I18N_NOOP("This screen doesn't let apps change its brightness"),
+        I18N_NOOP("Rotate needs touch input, which this copy of Windows doesn't offer.")
+    };
+    for (auto key : messages) if (s == QLatin1String(key)) return T(key);
+    return T(s);
+}
+
 bool Backend::startEngine() {
     smooly::EngineEvents ev;
     // Every callback may come from an engine thread: hop to the GUI thread first.
     auto post = [this](std::function<void()> fn) { QMetaObject::invokeMethod(this, std::move(fn), Qt::QueuedConnection); };
-    ev.notify = [this, post](const std::wstring& t) { QString s = W(t); post([this, s] { emit notify(s); }); };
+    ev.notify = [this, post](const std::wstring& t) { QString s = W(t); post([this, s] { emit notify(engineNotice(s)); }); };
     ev.suggest = [this, post](const std::wstring& t, const std::wstring& pat, int mode) {
-        QString s = W(t);
-        post([this, s, pat, mode] { suggestPattern_ = pat; suggestMode_ = mode; emit notify(s); });
+        Q_UNUSED(t);
+        post([this, pat, mode] {
+            suggestPattern_ = pat;
+            suggestMode_ = mode;
+            emit notify(T("Click to apply this rule") + " · " + W(pat) + " · " +
+                        (mode == kExclWholeNotch ? T("Scroll in whole notches") : T("Ignore everything")));
+        });
     };
     ev.captured = [this, post](int code) { post([this, code] { buttons_->addCaptured(code); }); };
     ev.seen = [this, post] { post([this] { lastSeen_++; emit seen(); }); };
@@ -273,7 +351,9 @@ void Backend::stopEngine() { if (engine_) engine_->stop(); }
 bool Backend::retryEngine() { engine_->stop(); return startEngine(); }
 
 void Backend::onEngineSettingsChanged() {
+    const auto previousLanguage = settings_->value("lang");
     settings_->refresh();
+    if (previousLanguage != settings_->value("lang")) emit languageChanged();
     buttons_->rebuild();
     apps_->reset();
     emit profilesChanged();
@@ -600,7 +680,96 @@ QVariantList Backend::mice() const {
     return l;
 }
 QStringList Backend::runningApps() const { QStringList l; for (auto& a : engine_->runningApps()) l << W(a); return l; }
-QString Backend::status() const { return W(engine_->status()); }
+void Backend::scrollPreset(int preset) {
+    // Only the wheel feel changes. Keep direction, bindings and trackpad settings.
+    Config c;
+    switch (preset) {
+    case 0: c.speedPx = 120; c.smoothness = 3; c.accelAmt = 10; break;
+    case 1: c.smoothness = 1; c.glide = 75; c.accelAmt = 8; break;
+    case 2: c.smoothness = 5; c.glide = 120; break;
+    case 3: c.smoothness = 2; c.speedPx = 100; c.accelAmt = 0; c.slowPrecise = 1; break;
+    case 4: break; // factory values
+    default: return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_cfg.scrollOn = c.scrollOn;
+        g_cfg.smoothness = c.smoothness;
+        g_cfg.speedPx = c.speedPx;
+        g_cfg.glide = c.glide;
+        g_cfg.accelAmt = c.accelAmt;
+        g_cfg.accelRamp = c.accelRamp;
+        g_cfg.slowPrecise = c.slowPrecise;
+        g_cfg.precise = c.precise;
+    }
+    settings_->refresh();
+    touched();
+}
+
+double Backend::previewNotch(double notches, double interval) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    return preview_.turn(g_cfg, notches, interval);
+}
+
+QString Backend::status() const {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto rules = g_rules;
+    rules.uiFront = false; // show the profile that applies when focus returns to the app
+    const int k = rules.wanted();
+    const Config& c = k != g_activeProf && k >= 0 && k < int(g_profiles.size()) ? g_profiles[k].cfg : g_cfg;
+    QStringList lines;
+    lines << T("Detected app") + " · " + (rules.app.empty() ? QStringLiteral("—") : W(rules.app));
+    if (!rules.pattern.empty()) lines << T("Rule") + " · " + W(rules.pattern);
+    lines << T("Profile") + " · " + (k > 0 && k < int(g_profiles.size()) ? W(g_profiles[k].name) : T("Main"));
+    QString reason;
+    if (!engineError_.isEmpty() || !problem_.isEmpty()) reason = T("smooly can't reach your mouse yet");
+    else if (!g_cfg.enabled) reason = T("smooly is paused");
+    else if (rules.flags == 3) reason = rules.pattern.empty() ? T("Only act in apps on this list") : T("Ignore everything");
+    else if (rules.flags & 1) reason = T("Native (unsmoothed)");
+    else if (!c.scrollOn || !c.smoothness) reason = T("Smooth scrolling") + " · " + T("Off");
+    else if (rules.flags & smooly::kViewerWheel) reason = T("Image viewer") + " · " + T("Native (unsmoothed)");
+    else if (rules.flags & 4) reason = T("Scroll in whole notches");
+    else reason = T("Smooth scrolling");
+    lines << reason;
+    if (rules.flags == 2) lines << T("Ignore buttons");
+    return lines.join(QLatin1Char('\n'));
+}
+
+QString Backend::diagnostics() const {
+    // Allowlist only. Never serialize the settings file, app identifiers or free text.
+    QString report = "smooly " + version() + " / " + platform();
+    const auto health = engine_->inputHealth();
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto rules = g_rules;
+    rules.uiFront = false;
+    const int k = rules.wanted();
+    const Config& c = k != g_activeProf && k >= 0 && k < int(g_profiles.size()) ? g_profiles[k].cfg : g_cfg;
+    auto add = [&](const char* key, int v) { report += "\n" + QString::fromLatin1(key) + "=" + QString::number(v); };
+    add("running", health.running);
+    add("mouseInput", health.mouse);
+    add("keyboardInput", health.keyboard);
+    if (health.timeouts >= 0) add("inputTimeouts", health.timeouts);
+    add("engineError", !engineError_.isEmpty());
+    add("accessProblem", !problem_.isEmpty());
+    add("enabled", g_cfg.enabled);
+    add("appDetected", !rules.app.empty());
+    add("ruleMatched", !rules.pattern.empty());
+    add("onlyListed", g_cfg.onlyListed);
+    add("ruleFlags", rules.flags);
+    add("customProfile", k > 0);
+    add("scrollOn", c.scrollOn);
+    add("smoothness", c.smoothness);
+    add("speedPx", c.speedPx);
+    add("glide", c.glide);
+    add("reverse", c.reverse);
+    add("zoomSpeed", c.zoomSpeed);
+    add("slowPrecise", c.slowPrecise);
+    add("accelAmt", c.accelAmt);
+    add("modCtrl", c.modCtrl);
+    add("modAlt", c.modAlt);
+    add("modCmd", c.modCmd);
+    return report;
+}
 QString Backend::keyLabel(int packed) const { return keys::label(packed, isMac()); }
 int Backend::packKey(int k, int m, quint32 nv) const { return keys::packFromQt(k, m, nv); }
 bool Backend::isModifierKey(int k) const { return keys::isModifierOnly(k); }
@@ -677,7 +846,11 @@ QString Backend::exportSettings(const QUrl& file) {
 QString Backend::importSettings(const QUrl& file) {
     std::wstring err; bool ok;
     ok = ImportSettings(WS(file.toLocalFile()), &err);   // file I/O off g_mutex, swaps in memory under it
-    if (!ok) return W(err);
+    if (!ok) {
+        if (err == L"Couldn't read the backup file.") return T("Couldn't read the backup file.");
+        if (err == L"Couldn't copy the backup file.") return T("Couldn't copy the backup file.");
+        return T("That file isn't a smooly settings backup.");
+    }
     engine_->reloadAll();
     onEngineSettingsChanged();
     emit editProfileChanged();
@@ -686,7 +859,7 @@ QString Backend::importSettings(const QUrl& file) {
 QString Backend::resetAllSettings() {
     std::wstring err; bool ok;
     ok = ResetSettings(&err);
-    if (!ok) return W(err);
+    if (!ok) return T("Couldn't write the settings file.");
     engine_->reloadAll();
     onEngineSettingsChanged();
     emit editProfileChanged();

@@ -868,6 +868,7 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     else                                { dir = delta > 0 ? 1 : -1; if (c.reverse) dir = -dir; }
 
     double unit = stepPx() * boost * hm;
+    if (modAct == 5) unit *= c.zoomSpeed / 100.0;
     const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
     if (modAct == 1)      unit *= c.turbo / 10.0;
     else if (modAct == 2 || slow) unit *= c.precise / 100.0;

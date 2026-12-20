@@ -55,6 +55,14 @@ struct EngineProblem {
     bool operator!=(const EngineProblem& o) const { return !(*this == o); }
 };
 
+// Structured values for the translated details panel. The CLI status() stays
+// available for logs and headless tests. Names here never enter copied reports.
+struct InputHealth {
+    bool running = false, mouse = false, keyboard = false;
+    int timeouts = -1;
+    std::wstring conflicts, desktop, logitech;
+};
+
 struct EngineEvents {
     std::function<void(const std::wstring& text)> notify;               // a tray notification
     // An offer the user can accept by clicking the notification: add `pattern` to the
@@ -111,6 +119,7 @@ public:
     virtual std::vector<int> unavailableActions() const { return {}; }
     virtual std::vector<int> unavailableDragActions() const { return {}; }     // kDragActions
     virtual std::vector<int> unavailableScrollActions() const { return {}; }   // kScrollActions
+    virtual InputHealth inputHealth() = 0;
     virtual std::wstring status() = 0;                     // one paragraph: what the engine is doing
     // What keeps a running (or failed) engine from working, and how to fix it. Also valid
     // after start() returned false. Cheap: the app may ask every few seconds.

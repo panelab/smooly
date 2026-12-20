@@ -4,6 +4,7 @@
 // with the same integer emission (sub-unit remainders carried) the app uses, and prints
 // the message-rate table quoted in the README.
 #include "../src/core/physics.h"
+#include "../src/core/scrollpreview.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,20 @@ static Run play(ScrollAxis& ax, double hz, double maxMs = 5000) {
 }
 
 int main() {
+    {
+        ScrollPreview p;
+        Config c;
+        c.speedPx = 120; c.accelAmt = 0;
+        double total = p.turn(c, 1, 3000);
+        CHECK(total == 0 && p.axis.rem > 0, "preview should glide");
+        for (int i = 0; i < 150; ++i) total += p.step(16);
+        CHECK(std::fabs(total - 48) < .001 && !p.axis.rem, "preview distance or idle");
+        c.reverse = 1; c.scrollOn = 0;
+        CHECK(p.turn(c, 1, 3000) == -48, "native preview direction");
+        c.scrollOn = 1; c.slowPrecise = 1;
+        p.turn(c, 1, 3000);
+        CHECK(std::fabs(p.axis.rem + 36) < .001, "precise preview");
+    }
     const double rates[3] = { 60, 120, 144 };
     std::printf("One notch (150 units), message count and glide length per smoothness:\n");
     std::printf("  %-10s %8s %8s %8s   %s\n", "smoothness", "60 Hz", "120 Hz", "144 Hz", "glide at 120 Hz");
