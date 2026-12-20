@@ -129,7 +129,7 @@ static HHOOK             g_hook   = nullptr;
 // Per-axis wheel and drag motion, guarded by g_mutex. See physics.h.
 static ScrollAxis g_axV, g_axH;   // see physics.h
 static double   g_accV = 0.0, g_accH = 0.0;    // sub-unit emission remainder (anim thread only)
-static double   g_burstV = 0.0, g_burstH = 0.0;// recent-scroll accumulator (acceleration)
+static WheelAccel g_burstV, g_burstH;          // wheel acceleration per axis (physics.h)
 static LONGLONG g_lastV = 0,  g_lastH = 0;     // last notch time (QPC ticks, hook thread only)
 static LONGLONG g_qpcFreq = 1;
 static HANDLE   g_wake = nullptr;              // pokes the anim thread out of its idle park
@@ -2378,11 +2378,11 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
         LONGLONG  now  = nowTicks();
         LONGLONG& last = toHoriz ? g_lastH : g_lastV;
-        double&   burst= toHoriz ? g_burstH : g_burstV;
+        WheelAccel& burst= toHoriz ? g_burstH : g_burstV;
         double interval = last ? ticksToMs(now - last) : 1e9;
         last = now;
 
-        double boost = accelBoost(burst, interval, notch, g_cfg.accelAmt / 10.0, g_cfg.accelRamp, kAccelDecay);
+        double boost = wheelBoost(burst, interval, notch, g_cfg.accelAmt / 10.0);
 
         int dir;   // shift-scroll emits vertical (the app flips it), so it uses the vertical direction
         if (horizWheel)       { dir = (delta > 0) ? 1 : -1; if (g_cfg.reverseH) dir = -dir; }
@@ -3142,8 +3142,8 @@ static void AnimationLoop() {
                     stopGlideLocked();
                     g_accV = g_accH = 0.0;
                 }
-                wheelV = g_axV.wheel.tail > 0;
-                wheelH = g_axH.wheel.tail > 0;
+                wheelV = g_axV.glide;
+                wheelH = g_axH.glide;
                 emitV = stepAxis(g_axV, dtMs);
                 emitH = stepAxis(g_axH, dtMs);
                 scrollBusy = (g_axV.rem != 0.0) || (g_axH.rem != 0.0);

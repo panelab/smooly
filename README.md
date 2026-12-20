@@ -22,7 +22,7 @@ One C++ engine per platform, one Qt Quick settings window for all three:
 
 ## Tune your wheel
 
-Open **Scrolling** and try Natural, Responsive, Smooth or Precision. Scroll over the two columns to compare a native wheel step with the current settings. The preview simulates wheel input locally. Speed sets distance, glide changes how long the motion lasts, and acceleration adds distance on repeated turns. **Restore defaults** resets the preset controls in the current profile. It keeps direction, zoom, button mappings and trackpad settings.
+The wheel defaults to High smoothness, medium speed and acceleration +1.0x. Speed sets distance, glide changes how long the motion lasts, and acceleration adds distance when the wheel turns faster.
 
 If a viewer zooms too fast, add it under **Apps** and select **Native (unsmoothed)**. Choose **Scroll in whole notches** for apps that need full steps but still benefit from acceleration. **Smooth scrolling** follows the profile and overrides automatic viewer handling. On Windows, recognized viewers receive plain vertical wheel turns without smoothing by default. **Zoom sensitivity** scales the Smooth zoom modifier and macOS wheel pinch. It leaves the viewer’s own zoom and discrete zoom shortcuts alone.
 
@@ -39,24 +39,25 @@ The full list, as the Windows build has it. The table above says what each other
 ### 🖱️ Smooth scrolling
 - **Momentum scrolling**: chunky wheel notches become smooth, eased motion.
   Smoothness from *Low* (snappy) to *Buttery* (long glide), plus a **Glide**
-  slider that stretches or shortens any preset. Short scrolls stay responsive.
-- **Glide and momentum**. A short ramp gets the wheel moving on the first frame.
-  Repeated turns build on the current velocity. The cruise lasts longer between
-  reading-speed turns and shortens during a fast spin. The coast eases to zero,
-  with its distance calculated from elapsed time so the same turn travels the
-  same distance across refresh rates. Glide stretches the coast more than the
-  initial response. Dragging and release inertia use separate friction curves.
+  slider that stretches or shortens any level. Short scrolls stay responsive.
+- **Cruise, then drag**. Each notch cruises at a constant speed, then a drag
+  curve slows the rest to a stop, with its own constants for each smoothness
+  level (High is the default). Repeated turns build on the current
+  velocity, and hi-res packets that arrive together glide exactly like one notch.
+  Distance comes from elapsed time, so the same turn travels the same distance
+  across refresh rates. Glide stretches the drag. Dragging and release inertia use
+  separate friction curves.
 - **Paced to the screen**: frames match the refresh rate of the monitor under
   the cursor (60 to 240 Hz). Messages per notch, measured by the test harness in
   `tests/physics_test.cpp`:
 
   | Smoothness | 60 Hz | 120 Hz | 144 Hz | Glide at 120 Hz |
   |---|---|---|---|---|
-  | Low | 8 | 16 | 19 | 142 ms |
-  | Medium | 11 | 22 | 26 | 200 ms |
-  | High | 14 | 27 | 32 | 258 ms |
-  | Very High | 18 | 34 | 39 | 325 ms |
-  | Buttery | 22 | 42 | 49 | 417 ms |
+  | Low | 13 | 26 | 31 | 217 ms |
+  | Medium | 14 | 26 | 31 | 225 ms |
+  | High | 22 | 42 | 49 | 358 ms |
+  | Very High | 25 | 48 | 56 | 417 ms |
+  | Buttery | 32 | 58 | 67 | 533 ms |
 
 - **Hi-res and free-spinning wheels** scroll the right distance: a message worth
   an eighth of a notch moves an eighth of a notch.
@@ -64,9 +65,10 @@ The full list, as the Windows build has it. The table above says what each other
   or moving onto another app ends the glide, so the tail never turns into a zoom
   or scrolls a window I only passed over. One notch against a running glide stops
   it dead, like resting a finger on a trackpad, and moving the mouse can stop it too.
-- **Speed and acceleration sliders**: distance per notch (30 to 600 units),
-  acceleration strength and how many quick notches it takes to reach full
-  acceleration. A quick flick doesn't overshoot.
+- **Speed and acceleration sliders**: distance per notch (30 to 600 units) and
+  acceleration strength. Distance per notch grows with how fast
+  the wheel turns (up to double at full strength), and from the third quick swipe
+  in a row each swipe goes further still.
 - **Direction**: reverse vertical and horizontal separately. Reverse keeps working
   with smoothing turned off.
 - **Tilt / thumb wheel**: smooth sideways scrolling, native, tabs, desktops or

@@ -856,10 +856,10 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
     const double hm = (toHoriz || shiftScroll) ? hMul() : 1.0;
 
     double& last  = toHoriz ? lastH_ : lastV_;
-    double& burst = toHoriz ? burstH_ : burstV_;
+    WheelAccel& burst = toHoriz ? burstH_ : burstV_;
     double interval = last >= 0 ? now - last : 1e9;
     last = now;
-    double boost = accelBoost(burst, interval, notch, c.accelAmt / 10.0, c.accelRamp, kAccelDecay);
+    double boost = wheelBoost(burst, interval, notch, c.accelAmt / 10.0);
 
     int dir;
     if (horiz)                          { dir = delta > 0 ? 1 : -1; if (c.reverseH) dir = -dir; }
@@ -970,7 +970,7 @@ double Core::tick(double now, double dtMs, int mods) {
             stopGlide();
         }
     }
-    const bool wheelV = axV.wheel.tail > 0, wheelH = axH.wheel.tail > 0;
+    const bool wheelV = axV.glide, wheelH = axH.glide;
     double emitV = stepAxis(axV, dtMs), emitH = stepAxis(axH, dtMs);
     const bool scrollBusy = axV.rem != 0.0 || axH.rem != 0.0;
     const bool whole = glideWheel_ && glideWhole_;

@@ -200,8 +200,9 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     if (c.tpSpeed < 25) c.tpSpeed = 25; else if (c.tpSpeed > 300) c.tpSpeed = 300;
     c.tpMods     = I(L"scroll", L"tpMods", 1) ? 1 : 0;
     // Speed and acceleration became sliders; the old preset index seeds them once.
-    c.speedPx    = I(L"scroll", L"speedPx", (int)kStepBySpeed[clampIdx(c.speed, 5, 1)]);
-    c.accelAmt   = I(L"scroll", L"accelAmt", (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5));
+    const bool legacy = f.has(L"scroll", L"speed");
+    c.speedPx    = I(L"scroll", L"speedPx", legacy ? (int)kStepBySpeed[clampIdx(c.speed, 5, 1)] : kDefaultSpeedPx);
+    c.accelAmt   = I(L"scroll", L"accelAmt", legacy ? (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5) : kDefaultAccelAmt);
     c.accelRamp  = I(L"scroll", L"accelRamp", 5);
     c.glide      = I(L"scroll", L"glide",   100);
     c.turbo      = I(L"scroll", L"turbo",    30);
@@ -210,6 +211,10 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     auto lim = [](int& v, int lo, int hi) { if (v < lo) v = lo; if (v > hi) v = hi; };
     lim(c.speedPx, 30, 600); lim(c.accelAmt, 0, 40); lim(c.accelRamp, 2, 12);
     lim(c.zoomSpeed, 10, 200); lim(c.glide, 40, 250);   lim(c.turbo, 15, 80);   lim(c.precise, 10, 80);
+    // 0.6.22 moved the wheel to new curves and acceleration. Values tuned for
+    // the old curves feel wrong on the new ones, so the wheel feel starts over once
+    // ("feelV2" unset; 0.3.x configs migrate above instead). Direction, keys and the rest are kept.
+    if (!legacy && f.has(L"scroll", L"smoothness") && !f.has(L"scroll", L"feelV2")) { if (c.smoothness) c.smoothness = 3; c.speedPx = kDefaultSpeedPx; c.glide = 100; c.accelAmt = kDefaultAccelAmt; }
     // "Smooth the tilt wheel" off used to mean native tilt; that is now a tilt mode.
     c.tilt       = clampIdx(I(L"scroll", L"tilt", c.horizontal ? 0 : 1), kNumTiltActions, 0);
     c.ctrlTurbo  = I(L"scroll", L"ctrlTurbo",  0);
@@ -218,7 +223,7 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     c.modCmd     = clampIdx(I(L"scroll", L"modCmd",  0), kNumModActions, 0);
     c.slowPrecise = I(L"scroll", L"slowPrecise", 0);
 #ifdef __APPLE__
-    // macOS default, Mac Mouse Fix's layout: ⇧ scrolls sideways, ⌘ zooms, ⌃ scrolls swiftly,
+    // macOS default layout: ⇧ scrolls sideways, ⌘ zooms, ⌃ scrolls swiftly,
     // ⌥ precisely. Applied once to every config from before it ("modsV3" unset), including
     // ones an earlier version had already given other keys (0.6.12's migration skipped
     // those, leaving ⌃ on zoom and the rest empty). Changes made afterwards are kept.
@@ -396,6 +401,7 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     // Only macOS runs the migration, so only it marks it done: a backup saved on Windows or
     // Linux still gets the macOS defaults when restored on a Mac.
     W(L"modsV3", 1);
+    W(L"feelV2", 1);
 #endif
     W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
     f.setInt(L"pointer", L"speed",   c.pointerSpeed);
