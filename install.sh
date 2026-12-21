@@ -48,6 +48,8 @@ fetch() {
         if has sha256sum; then got=$(sha256sum "$2" | cut -d' ' -f1)
         else got=$(shasum -a 256 "$2" | cut -d' ' -f1); fi
         [ "$want" = "$got" ] || die "checksum mismatch for $1"
+    else
+        say "No checksum published for $1: installing it unchecked"
     fi
 }
 
@@ -164,7 +166,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=$1 --background
+ExecStart="$1" --background
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
@@ -201,7 +203,9 @@ install_aur() {
     curl -fsSL "https://aur.archlinux.org/rpc/v5/info?arg[]=smooly-bin" 2>/dev/null |
         grep -q '"resultcount":[1-9]' || return 1
     say "Installing smooly-bin from the AUR with $helper"
-    "$helper" -S --needed smooly-bin
+    # Run from a pipe, the helper's questions would read the script itself: ask on the terminal.
+    if [ -r /dev/tty ]; then "$helper" -S --needed smooly-bin </dev/tty; else "$helper" -S --needed smooly-bin; fi ||
+        die "$helper couldn't install smooly-bin. Run it again, or set SMOOLY_METHOD=appimage"
     uinput_access   # the package ships the udev rule; this adds the group
     autostart ""
     finish_linux
@@ -285,7 +289,7 @@ uninstall_appimage() {
         "${XDG_DATA_HOME:-$HOME/.local/share}/applications/com.smooly.Smooly.desktop" \
         "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/com.smooly.Smooly.svg"
     say "Removed smooly. Your settings are in ${XDG_CONFIG_HOME:-$HOME/.config}/smooly."
-    echo "System files (if you want them gone): /etc/udev/rules.d/99-smooly-uinput.rules /etc/modules-load.d/smooly.conf"
+    echo "System files (if you want them gone): /etc/udev/rules.d/99-smooly-uinput.rules /etc/udev/rules.d/70-smooly-mice.rules /etc/modules-load.d/smooly.conf"
 }
 
 # ---------------------------------------------------------------- main

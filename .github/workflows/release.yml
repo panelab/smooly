@@ -7,8 +7,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write        # create the GitHub Release
-  id-token: write        # SignPath OIDC trust
+  contents: read         # each job grants what it needs
 
 jobs:
   # Updates compare the app's version (CMake's project VERSION) with the feed's: a tag that
@@ -27,6 +26,9 @@ jobs:
   build:
     needs: version
     runs-on: windows-2022
+    permissions:
+      contents: write      # create the GitHub Release
+      id-token: write      # SignPath OIDC trust
     steps:
       - uses: actions/checkout@v4
 
@@ -37,8 +39,8 @@ jobs:
           $v = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME -replace '^v','' } else { '0.0.0-dev' }
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: jurplel/install-qt-action@v4
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
           arch: win64_msvc2022_64
@@ -102,7 +104,7 @@ jobs:
 
       - name: Sign with SignPath
         if: steps.signing.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v1
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -135,7 +137,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           make_latest: false   # the manifests job marks it latest once every platform is up
           files: |
@@ -148,6 +150,8 @@ jobs:
   macos:
     needs: version
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version
@@ -155,7 +159,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"; [[ "$GITHUB_REF_NAME" == v* ]] || v=0.0.0-dev
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.10.1'   # 6.8 links AGL, which current Xcode no longer ships
           cache: true
@@ -214,7 +218,7 @@ jobs:
           python3 -m venv .venv && .venv/bin/pip install -q cryptography
           .venv/bin/python scripts/appcast.py "$v" "smooly-$v-macos.dmg" \
             "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-macos.dmg" appcast.xml
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           make_latest: false   # the manifests job marks it latest once every platform is up
@@ -226,6 +230,8 @@ jobs:
   linux:
     needs: version
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version
@@ -233,7 +239,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"; [[ "$GITHUB_REF_NAME" == v* ]] || v=0.0.0-dev
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
           cache: true
@@ -251,6 +257,11 @@ jobs:
         run: |
           curl -fsSLo linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage
           curl -fsSLo linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20240109-1/linuxdeploy-plugin-qt-x86_64.AppImage
+          # Pinned: these build the AppImage the update feed signs.
+          sha256sum -c - <<'SUMS'
+          c86d6540f1df31061f02f539a2d3445f8d7f85cc3994eee1e74cd1ac97b76df0  linuxdeploy
+          f53349093d333a6558c560844c1a0f64a3b6bd077bf02740af3ad3dbb8827433  linuxdeploy-plugin-qt
+          SUMS
           chmod +x linuxdeploy linuxdeploy-plugin-qt
           # Native Wayland and X11 plugins; checks the result (scripts/linux_appimage.sh).
           scripts/linux_appimage.sh AppDir ${{ steps.ver.outputs.version }}
@@ -264,7 +275,7 @@ jobs:
           python3 -m pip install -q cryptography
           python3 scripts/appcast.py "$v" "smooly-$v-x86_64.AppImage" \
             "https://github.com/panelab/smooly/releases/download/v$v/smooly-$v-x86_64.AppImage" appcast-linux.xml --os linux
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           make_latest: false   # the manifests job marks it latest once every platform is up
@@ -282,6 +293,9 @@ jobs:
     needs: [build, macos, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write      # release edit, manifests commit
+      pull-requests: write # fallback PR when master is protected
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -307,19 +321,19 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           h() { cut -d' ' -f1 "dl/$1.sha256"; }
           python3 scripts/packages.py "$v" \
-            --dmg "$(h smooly-$v-macos.dmg)" --zip "$(h smooly-$v-portable.zip)" \
+            --dmg "$(h smooly-$v-macos.dmg)" --zip "$(h smooly-$v-portable.zip)" --setup "$(h smooly-$v-setup.exe)" \
             --appimage "$(h smooly-$v-x86_64.AppImage)" \
             --setupfiles "$(h smooly-$v-linux-setup-files.tar.gz)" --source "$(h source.tar.gz)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks bucket packaging/aur
+          git add Casks bucket packaging/aur packaging/winget
           git diff --cached --quiet && exit 0
           git commit -m "Package manifests for $v"
           if ! git push origin HEAD:master; then
             # master is protected: propose the change instead.
             git push origin "HEAD:refs/heads/manifests/$v"
             gh pr create -R "$GITHUB_REPOSITORY" -B master -H "manifests/$v" \
-              -t "Package manifests for $v" -b "Homebrew, Scoop and AUR files for $v."
+              -t "Package manifests for $v" -b "Homebrew, Scoop, AUR and winget files for $v."
           fi
       - name: Publish to the AUR
         env:

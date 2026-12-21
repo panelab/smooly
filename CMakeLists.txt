@@ -14,6 +14,17 @@ endif()
 option(SMOOLY_BUILD_APP   "Build the Qt Quick app (needs Qt 6)" ON)
 option(SMOOLY_BUILD_TESTS "Build the unit tests" ON)
 option(SMOOLY_STUB_ENGINE "Use an engine that touches no input device (UI work, UI tests)" OFF)
+option(SMOOLY_LTO          "Link-time optimization for Release builds, where supported" ON)
+
+if(SMOOLY_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT SMOOLY_IPO_OK OUTPUT SMOOLY_IPO_WHY LANGUAGES C CXX)
+  if(SMOOLY_IPO_OK)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)   # Release only: Debug keeps fast links
+  else()
+    message(STATUS "LTO not supported here: ${SMOOLY_IPO_WHY}")
+  endif()
+endif()
 
 add_subdirectory(src/core)
 if(SMOOLY_STUB_ENGINE)

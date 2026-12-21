@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write every package manifest for one release from its version and file hashes.
 
-    packages.py <version> --dmg SHA --zip SHA --appimage SHA --setupfiles SHA --source SHA
+    packages.py <version> --dmg SHA --zip SHA --setup SHA --appimage SHA --setupfiles SHA --source SHA
 
 Writes, relative to the repository root:
   Casks/smooly.rb                     Homebrew cask   (brew tap panelab/smooly <repo url>)
@@ -10,6 +10,7 @@ Writes, relative to the repository root:
   packaging/aur/smooly/.SRCINFO
   packaging/aur/smooly-bin/PKGBUILD   AUR, from the release's AppImage
   packaging/aur/smooly-bin/.SRCINFO
+  packaging/winget/*.yaml             winget manifests (check: winget validate)
 The release workflow runs this after publishing and commits the result; run it by hand to
 seed or repair the files.
 """
@@ -17,7 +18,7 @@ import argparse, json, os
 
 ap = argparse.ArgumentParser()
 ap.add_argument("version")
-for k in ("dmg", "zip", "appimage", "setupfiles", "source"):
+for k in ("dmg", "zip", "setup", "appimage", "setupfiles", "source"):
     ap.add_argument("--" + k, required=True)
 a = ap.parse_args()
 v = a.version
@@ -235,4 +236,61 @@ write("packaging/aur/smooly-bin/.SRCINFO", f'''pkgbase = smooly-bin
 \tsha256sums = {a.setupfiles}
 
 pkgname = smooly-bin
+''')
+
+# ---- winget ----------------------------------------------------------------------------
+WG = "NischalDahal.smooly"
+write(f"packaging/winget/{WG}.yaml", f'''# Winget version manifest.  Validate with:  winget validate .\\packaging\\winget
+PackageIdentifier: {WG}
+PackageVersion: {v}
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
+''')
+write(f"packaging/winget/{WG}.installer.yaml", f'''PackageIdentifier: {WG}
+PackageVersion: {v}
+InstallerType: inno
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+InstallerSwitches:
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+AppsAndFeaturesEntries:
+  - ProductCode: '{{B2E9A6C4-3F1D-4A8E-9C7B-2D5E1F0A6B33}}_is1'
+    UpgradeCode: '{{B2E9A6C4-3F1D-4A8E-9C7B-2D5E1F0A6B33}}'
+Installers:
+  - Architecture: x64
+    InstallerUrl: {REPO}/releases/download/v{v}/smooly-{v}-setup.exe
+    InstallerSha256: {a.setup.upper()}
+ManifestType: installer
+ManifestVersion: 1.6.0
+''')
+write(f"packaging/winget/{WG}.locale.en-US.yaml", f'''PackageIdentifier: {WG}
+PackageVersion: {v}
+PackageLocale: en-US
+Publisher: Nischal Dahal
+PublisherUrl: https://github.com/panelab
+PackageName: smooly
+PackageUrl: {REPO}
+License: MIT
+LicenseUrl: {REPO}/blob/master/LICENSE
+ShortDescription: {DESC}.
+Description: >-
+  smooly makes any ordinary mouse feel like a premium one: momentum smooth
+  scrolling with per-app exclusions, OS pointer speed/acceleration control,
+  shake-to-locate, bundled cursor themes and sizes, and button remapping
+  (Click / Double-Click / Hold / Click+Scroll / Click+Drag, including keyboard
+  shortcuts and type-text macros).
+Moniker: smooly
+Tags:
+  - mouse
+  - scrolling
+  - smooth-scroll
+  - cursor
+  - productivity
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
 ''')

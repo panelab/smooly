@@ -21,7 +21,10 @@
 // main one and lives in config.ini; the rest live in profile-<id>.ini next to it. Settings
 // that describe the machine rather than a way of working (themes, startup, the Apps list
 // itself) are global and never change with the profile (see copyGlobals).
-struct Profile { int id = 0; std::wstring name; Config cfg; std::vector<BtnMap> maps; };
+struct Profile {
+    int id = 0; std::wstring name; Config cfg; std::vector<BtnMap> maps;
+    bool unsaved = false;   // swapped out with edits a pending save may not have written yet
+};
 
 extern std::mutex           g_mutex;        // guards g_cfg, g_maps, g_profiles and the engines' physics state
 extern Config               g_cfg;          // live settings (the active profile + globals)
@@ -122,6 +125,14 @@ struct ProfileRules {
     }
 };
 extern ProfileRules g_rules;
+
+// The profile the settings window edits need not be live (a tray pin, or the app in front
+// while the window is open behind it). Its settings: g_cfg / g_maps while it is live, else
+// its stored copy, whose global fields (copyGlobals) are stale: those stay in g_cfg.
+// Under g_mutex.
+inline bool editLive() { return g_rules.edit == g_activeProf || g_rules.edit < 0 || g_rules.edit >= int(g_profiles.size()); }
+inline Config& editCfg() { return editLive() ? g_cfg : g_profiles[g_rules.edit].cfg; }
+inline std::vector<BtnMap>& editMaps() { return editLive() ? g_maps : g_profiles[g_rules.edit].maps; }
 
 // Wildcard match (* and ?), case-insensitive. Shared by the Apps list on both platforms.
 bool wildMatch(const wchar_t* pat, const wchar_t* s);

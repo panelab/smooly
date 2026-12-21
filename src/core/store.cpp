@@ -8,7 +8,9 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  include <shlobj.h>
 #else
+#  include <pwd.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -57,6 +59,14 @@ static bool copyFile(const std::wstring& from, const std::wstring& to) {
     return ok;
 #endif
 }
+// A config.ini worth keeping: it parses and holds at least one section. An emptied file
+// (a crash mid-write on a filesystem without ordered data) must neither load as "all
+// defaults" while a good .bak exists nor be copied over that .bak by the next save.
+static bool usableConfig(const std::wstring& p) {
+    Ini t;
+    return t.load(p) && (t.hasSection(L"scroll") || t.hasSection(L"buttons") || t.hasSection(L"pointer")
+                         || t.hasSection(L"cursor") || t.hasSection(L"profiles") || t.hasSection(L"exclude"));
+}
 static void removeFile(const std::wstring& p) {
 #ifdef _WIN32
     DeleteFileW(p.c_str());
@@ -66,13 +76,52 @@ static void removeFile(const std::wstring& p) {
 }
 static std::wstring envW(const char* name) {
 #ifdef _WIN32
-    wchar_t buf[1024]; std::wstring wn(name, name + strlen(name));
-    DWORD n = GetEnvironmentVariableW(wn.c_str(), buf, 1024);
-    return (n && n < 1024) ? std::wstring(buf, n) : std::wstring();
+    std::wstring wn(name, name + strlen(name)), buf(1024, L'\0');
+    DWORD n = GetEnvironmentVariableW(wn.c_str(), &buf[0], (DWORD)buf.size());
+    if (n >= buf.size()) {   // too small: n is the size needed
+        buf.assign(n, L'\0');
+        n = GetEnvironmentVariableW(wn.c_str(), &buf[0], (DWORD)buf.size());
+        if (n >= buf.size()) n = 0;
+    }
+    buf.resize(n);
+    return buf;
 #else
     const char* v = std::getenv(name); return v ? fromUtf8(v) : std::wstring();
 #endif
 }
+// Where per-user files go, never "" (that would put them at the filesystem root).
+// Windows: %APPDATA% (local: %LOCALAPPDATA%), else the known folder itself.
+// POSIX: $HOME, else the passwd entry, else a per-user folder in /tmp, said on stderr.
+static std::wstring userBase(bool local) {
+#ifdef _WIN32
+    std::wstring v = envW(local ? "LOCALAPPDATA" : "APPDATA");
+    if (!v.empty()) return v;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(local ? FOLDERID_LocalAppData : FOLDERID_RoamingAppData, 0, nullptr, &p)) && p && *p)
+        v = p;
+    CoTaskMemFree(p);
+    if (!v.empty()) return v;
+    std::fprintf(stderr, "smooly: no AppData folder, settings go to the temp folder\n");
+    wchar_t t[MAX_PATH + 1]; DWORD n = GetTempPathW(MAX_PATH + 1, t);
+    v = (n && n <= MAX_PATH) ? std::wstring(t, n) : std::wstring(L"C:\\");
+    if (v.back() == L'\\') v.pop_back();
+    return v;
+#else
+    (void)local;
+    std::wstring h = envW("HOME");
+    if (!h.empty() && h[0] == L'/') return h;
+    if (const passwd* pw = getpwuid(getuid())) if (pw->pw_dir && pw->pw_dir[0] == '/') return fromUtf8(pw->pw_dir);
+    std::fprintf(stderr, "smooly: no home folder (HOME unset), settings go to /tmp\n");
+    return L"/tmp/smooly-" + std::to_wstring((unsigned long)getuid());
+#endif
+}
+// $XDG_*_HOME when set to an absolute path (the spec ignores relative ones), else HOME/fallback.
+#ifndef _WIN32
+static std::wstring xdgDir(const char* var, const wchar_t* fallback) {
+    std::wstring x = envW(var);
+    return (!x.empty() && x[0] == L'/') ? x : userBase(false) + fallback;
+}
+#endif
 
 std::wstring cfgDir() {
     static std::wstring dir;
@@ -81,10 +130,9 @@ std::wstring cfgDir() {
     if (!home.empty()) dir = home;
     else {
 #ifdef _WIN32
-        dir = envW("APPDATA") + L"\\smooly";
+        dir = userBase(false) + L"\\smooly";
 #else
-        std::wstring x = envW("XDG_CONFIG_HOME");
-        dir = (x.empty() ? envW("HOME") + L"/.config" : x) + L"/smooly";
+        dir = xdgDir("XDG_CONFIG_HOME", L"/.config") + L"/smooly";
 #endif
     }
     makeDir(dir);
@@ -97,16 +145,14 @@ std::wstring cursorCacheDir() {
 #ifdef _WIN32
     if (!home.empty()) dir = home + L"\\cursors-cache";
     else {
-        std::wstring local = envW("LOCALAPPDATA");
-        if (local.empty()) local = envW("APPDATA");
+        std::wstring local = userBase(true);
         makeDir(local + L"\\smooly");
         dir = local + L"\\smooly\\cursors";
     }
 #else
     if (!home.empty()) dir = home + L"/cursors-cache";
     else {
-        std::wstring x = envW("XDG_CACHE_HOME");
-        std::wstring base = (x.empty() ? envW("HOME") + L"/.cache" : x) + L"/smooly";
+        std::wstring base = xdgDir("XDG_CACHE_HOME", L"/.cache") + L"/smooly";
         makeDir(base);
         dir = base + L"/cursors";
     }
@@ -200,7 +246,8 @@ static void loadProfileIni(const Ini& f, Config& c, std::vector<BtnMap>& maps, b
     if (c.tpSpeed < 25) c.tpSpeed = 25; else if (c.tpSpeed > 300) c.tpSpeed = 300;
     c.tpMods     = I(L"scroll", L"tpMods", 1) ? 1 : 0;
     // Speed and acceleration became sliders; the old preset index seeds them once.
-    const bool legacy = f.has(L"scroll", L"speed");
+    // Every save writes "speed" too, so only a file without "speedPx" is from before the sliders.
+    const bool legacy = f.has(L"scroll", L"speed") && !f.has(L"scroll", L"speedPx");
     c.speedPx    = I(L"scroll", L"speedPx", legacy ? (int)kStepBySpeed[clampIdx(c.speed, 5, 1)] : kDefaultSpeedPx);
     c.accelAmt   = I(L"scroll", L"accelAmt", legacy ? (int)(kAccelByLevel[clampIdx(c.accel, 4, 2)] * 10 + 0.5) : kDefaultAccelAmt);
     c.accelRamp  = I(L"scroll", L"accelRamp", 5);
@@ -308,7 +355,7 @@ static LoadedConfig readConfig() {
     std::wstring p = cfgPath();
     // A crash or power cut mid-save can leave config.ini missing; SaveConfig keeps the
     // previous good copy next to it, so fall back to that before seeding defaults.
-    if (!fileExists(p) && fileExists(p + L".bak")) copyFile(p + L".bak", p);
+    if ((!fileExists(p) || !usableConfig(p)) && usableConfig(p + L".bak")) copyFile(p + L".bak", p);
     lc.firstRun = !fileExists(p);
     lc.ini.load(p);
     const Ini& f = lc.ini;
@@ -353,6 +400,7 @@ static LoadedConfig readConfig() {
     Profile main; main.id = 0; main.name = L"Main"; main.cfg = c; main.maps = lc.maps;
     lc.profiles.push_back(main);
     lc.nextId = I(L"profiles", L"nextId", 1);
+    if (lc.nextId < 1) lc.nextId = 1;   // id 0 is Main: profPath(0) is config.ini itself
     int np = I(L"profiles", L"count", 0);
     if (np > kMaxProfiles - 1) np = kMaxProfiles - 1;
     for (int i = 0; i < np; i++) {
@@ -360,6 +408,9 @@ static LoadedConfig readConfig() {
         pr.id = I(L"profiles", K(L"id", i).c_str(), 0);
         pr.name = f.getStr(L"profiles", K(L"name", i).c_str()).substr(0, 63);
         if (pr.id <= 0 || pr.name.empty()) continue;
+        bool seen = false;                  // two entries on one file: deleting one would delete both
+        for (const auto& q : lc.profiles) if (q.id == pr.id) seen = true;
+        if (seen) continue;
         LoadProfile(profPath(pr.id), pr.cfg, pr.maps, false);
         copyGlobals(pr.cfg, c);
         if (pr.id >= lc.nextId) lc.nextId = pr.id + 1;
@@ -401,8 +452,8 @@ static void saveProfileIni(Ini& f, const Config& c, const std::vector<BtnMap>& m
     // Only macOS runs the migration, so only it marks it done: a backup saved on Windows or
     // Linux still gets the macOS defaults when restored on a Mac.
     W(L"modsV3", 1);
-    W(L"feelV2", 1);
 #endif
+    W(L"feelV2", 1);                // the 0.6.22 wheel-feel reset ran (every platform)
     W(L"stopRev", c.stopRev);       W(L"stopMove", c.stopMove);
     f.setInt(L"pointer", L"speed",   c.pointerSpeed);
     f.setInt(L"pointer", L"noAccel", c.noAccel);
@@ -471,7 +522,7 @@ static void writeLocked(const PendingSave& ps) {   // caller holds g_writeMx
     const std::wstring cfg = cfgPath();
     for (auto& f : ps.files) {
         if (!claimWrite(f.first, ps.seq)) continue;
-        if (ps.backup && f.first == cfg && fileExists(cfg)) copyFile(cfg, cfg + L".bak");   // keep the last good copy
+        if (ps.backup && f.first == cfg && usableConfig(cfg)) copyFile(cfg, cfg + L".bak");   // keep the last good copy
         f.second.save(f.first);
     }
     for (auto& pf : ps.profiles) {
@@ -496,6 +547,16 @@ PendingSave BuildSave() {
         saveProfileIni(g_ini, g_cfg, g_maps);
     }
     for (auto& pr : g_profiles) copyGlobals(pr.cfg, g_cfg);
+    // Profiles swapped out since the last save (the app in front changed under an edit):
+    // their edits live only in memory until written here.
+    for (int i = 0; i < (int)g_profiles.size(); i++) {
+        Profile& pr = g_profiles[i];
+        if (!pr.unsaved) continue;
+        pr.unsaved = false;
+        if (i == g_activeProf) continue;                 // written above
+        if (pr.id > 0) out.profiles.push_back({ profPath(pr.id), pr.cfg, pr.maps });
+        else           saveProfileIni(g_ini, pr.cfg, pr.maps);
+    }
     Ini& f = g_ini;
     f.setInt(L"scroll", L"enabled", g_cfg.enabled);
     f.setInt(L"scroll", L"gestures", g_cfg.gestures);
@@ -575,6 +636,7 @@ bool SwapProfile(int k) {
     if (k == g_activeProf) return false;
     g_profiles[g_activeProf].cfg = g_cfg;
     g_profiles[g_activeProf].maps = g_maps;
+    g_profiles[g_activeProf].unsaved = true;   // a save scheduled before the swap still writes it
     Config globals = g_cfg;
     g_cfg = g_profiles[k].cfg; copyGlobals(g_cfg, globals);
     g_maps = g_profiles[k].maps;
@@ -688,12 +750,16 @@ bool ImportSettings(const std::wstring& file, std::wstring* err) {
     return replaceAndReload([&] {
         std::wstring dst = cfgPath();
         copyFile(dst, dst + L".bak");                     // one undo step
-        if (!copyFile(file, dst)) { if (err) *err = L"Couldn't copy the backup file."; return false; }
+        // Written through Ini::save (temp file, then rename): a crash mid-import can't leave a
+        // half-written config.ini, which would load as defaults and then overwrite the .bak.
+        if (!in.save(dst)) { if (err) *err = L"Couldn't copy the backup file."; return false; }
         std::wstring base = stripExt(file);
         int np = in.getInt(L"profiles", L"count", 0);
         for (int i = 0; i < np; i++) {
             int id = in.getInt(L"profiles", K(L"id", i).c_str(), 0);
-            if (id > 0) copyFile(base + L"-profile-" + std::to_wstring(id) + L".ini", profPath(id));
+            // No sidecar in the backup: drop this machine's file with that id, or another
+            // profile's settings would load under the imported name.
+            if (id > 0 && !copyFile(base + L"-profile-" + std::to_wstring(id) + L".ini", profPath(id))) removeFile(profPath(id));
         }
         return true;
     });

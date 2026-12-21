@@ -452,6 +452,33 @@ int main() {
             CHECK(std::fabs(linkPeriod(0.0, 0.0) - 1000.0 / 60.0) < 1e-12, "no nominal either: 60 Hz");
             CHECK(linkPeriod(1000.0 / 240.0, n) == 1000.0 / 240.0 && linkPeriod(1000.0 / 30.0, n) == 1000.0 / 30.0, "240 and 30 Hz are real");
         }
+        // FramePacer::period: a ProMotion panel held at 60 keeps its slot from glide to glide.
+        {
+            const double top = 1000.0 / 120.0, held = 1000.0 / 60.0; FramePacer pc; double slot = 0, dt = 0;
+            CHECK(pc.period(0.0, top) == top, "no slot known: the nominal period");
+            pc.begin(100.0, top, &slot);
+            double s = pc.next(105.0, held, 105.5, &dt); pc.ran(s);
+            const double now = s + 503.0;   // off the slot grid
+            CHECK(pc.period(now, top) == held, "slot known: the period the link ticks at");
+            pc.begin(now, pc.period(now, top), &slot);
+            CHECK(pc.anchorP == held && pc.predict(now, held, &dt) >= now, "the next glide keeps the slot");
+            CHECK(pc.begin(now, top, &slot) && pc.anchorP == 0.0, "the top rate alone would have lost it");
+            FramePacer po; po.begin(100.0, top, &slot); po.ran(po.next(105.0, held, 105.5, &dt));
+            CHECK(po.period(105.5 + 2 * FramePacer::kKeepMs, top) == top, "too long ago: the nominal period again");
+            po.forget();
+            CHECK(po.period(106.0, top) == top, "forgotten: the nominal period");
+        }
+        // ClickCount: replayed clicks count on as real ones do.
+        {
+            ClickCount cc; const double iv = 500.0;
+            CHECK(cc.next(2, 1000.0, 10, 10, iv) == 1, "first click");
+            CHECK(cc.next(2, 1200.0, 11, 9, iv) == 2, "second, quick and close: double");
+            CHECK(cc.next(2, 1400.0, 12, 10, iv) == 3, "third: triple");
+            CHECK(cc.next(2, 2000.0, 12, 10, iv) == 1, "too slow: starts over");
+            CHECK(cc.next(3, 2100.0, 12, 10, iv) == 1, "another button: starts over");
+            CHECK(cc.next(3, 2200.0, 12 + kClickSlopPx + 1, 10, iv) == 1, "moved too far: starts over");
+            CHECK(cc.next(3, 2100.0, 12 + kClickSlopPx + 1, 10, iv) == 1, "clock went back: starts over");
+        }
         // IdleGrace: interactive drags ride out empty frames, glides stop at once.
         {
             IdleGrace g; const double dt = 1000.0 / 120.0;

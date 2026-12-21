@@ -6,6 +6,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #else
+#  include <fcntl.h>
 #  include <unistd.h>
 #endif
 
@@ -139,7 +140,15 @@ bool Ini::save(const std::wstring& path) const {
     for (size_t i = 0; i < s_.size(); i++) {
         if (i) out += "\n";
         out += "[" + toUtf8(s_[i].name) + "]\n";
-        for (auto& en : s_[i].e) out += toUtf8(en.key) + "=" + toUtf8(en.val) + "\n";
+        for (auto& en : s_[i].e) {
+            // The loader trims a value and drops one pair of quotes around it, so a value that
+            // starts or ends with a space or a quote is written quoted to come back the same
+            // (a Run command like "C:\Program Files\x.exe" --a "b").
+            const std::wstring& v = en.val;
+            auto edge = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'"' || c == L'\''; };
+            const bool wrap = !v.empty() && (edge(v.front()) || edge(v.back()));
+            out += toUtf8(en.key) + "=" + (wrap ? "\"" + toUtf8(v) + "\"" : toUtf8(v)) + "\n";
+        }
     }
     std::wstring tmp = path + L".tmp";
     FILE* f = openFile(tmp, "wb");
@@ -154,7 +163,13 @@ bool Ini::save(const std::wstring& path) const {
 #ifdef _WIN32
     return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
-    return std::rename(toUtf8(tmp).c_str(), toUtf8(path).c_str()) == 0;
+    if (std::rename(toUtf8(tmp).c_str(), toUtf8(path).c_str()) != 0) return false;
+    // The rename lives in the directory: synced too, or a power cut can undo it.
+    const std::string p8 = toUtf8(path);
+    const size_t slash = p8.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string(".") : slash == 0 ? std::string("/") : p8.substr(0, slash);
+    if (int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+    return true;
 #endif
 }
 

@@ -13,6 +13,7 @@ Rectangle {
     property bool activateCurrent: false
     property string displayText: (currentIndex >= 0 && currentIndex < model.length) ? model[currentIndex] : ""
     property int minWidth: 120
+    property string label: ""              // what it chooses, for screen readers ("Theme:")
     signal activated(int index)
 
     implicitWidth: Math.max(minWidth, Math.min(300, txt.implicitWidth + 44))
@@ -25,7 +26,7 @@ Rectangle {
     opacity: enabled ? 1 : 0.45
     activeFocusOnTab: true
     Accessible.role: Accessible.ComboBox
-    Accessible.name: displayText
+    Accessible.name: label !== "" ? label + " " + displayText : displayText
     Accessible.onPressAction: open()
 
     function open() { choiceMenu.openFor(root, root.model, root.currentIndex, function (i) { if (root.activateCurrent || i !== root.currentIndex) root.activated(i) }) }

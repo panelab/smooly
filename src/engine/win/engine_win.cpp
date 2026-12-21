@@ -66,6 +66,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "pacing.h"
 #include "lookupcache.h"
 #include "cursorreq.h"
+#include "shake.h"
 
 // Some OCR_* system-cursor ids are missing from older MinGW headers; define any gaps.
 #ifndef OCR_NORMAL
@@ -288,6 +289,17 @@ static const wchar_t* const UPDATE_HOST = L"github.com";
 #define WM_ENG_CURSORS  (WM_APP + 36)  // Engine::reapplyCursors
 
 static int P(int v) { return (int)(v * S + 0.5); }   // scale a base-96 coordinate
+// Effective DPI of the monitor showing `pt` (shcore, Windows 8.1+), else the system DPI.
+static int monitorDpi(POINT pt) {
+    typedef HRESULT (WINAPI *DpiFn)(HMONITOR, int, UINT*, UINT*);
+    static const DpiFn fn = []() -> DpiFn {
+        HMODULE m = LoadLibraryW(L"shcore.dll");
+        return m ? (DpiFn)(void*)GetProcAddress(m, "GetDpiForMonitor") : nullptr;
+    }();
+    UINT x = 0, y = 0;
+    if (fn && SUCCEEDED(fn(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), 0 /* MDT_EFFECTIVE_DPI */, &x, &y)) && x) return (int)x;
+    return g_dpi;
+}
 
 static LONGLONG nowTicks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static double   ticksToMs(LONGLONG d) { return (double)d * 1000.0 / (double)g_qpcFreq; }
@@ -964,29 +976,34 @@ static void FreeShakeBase() {
 
 // Called on every raw mouse move (hook thread only -> plain statics are safe).
 static void DetectShake(const MSLLHOOKSTRUCT* ms) {
-    if (!g_cfg.shake) return;
-    static LONG     sLastX = 0;   static int  sSign = 0;   static bool sInit = false;
-    static LONGLONG sRev[8] = {}; static int  sRevN = 0;
-
-    LONG x = ms->pt.x;
-    if (!sInit) { sLastX = x; sInit = true; return; }
-    LONG dx = x - sLastX; sLastX = x;
-    if ((dx < 0 ? -dx : dx) < kShakeSensPx[clampIdx(g_cfg.shakeSens, 3, 1)]) return;
-
-    int sign = dx > 0 ? 1 : -1;
-    if (sSign != 0 && sign != sSign) {                 // a direction reversal
-        LONGLONG now = nowTicks();
-        sRev[sRevN++ & 7] = now;
-        int cnt = 0;
-        for (LONGLONG t : sRev)
-            if (t != 0 && ticksToMs(now - t) <= kShakeWindowMs) cnt++;
-        if (cnt >= kShakeSensRev[clampIdx(g_cfg.shakeSens, 3, 1)]) {
-            // Unpark the pointer-effects thread to run the zoom. While the zoom is already
-            // held it is running frames and reads g_bigUntil itself: no wake per reversal.
-            if (g_bigUntil.exchange(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000) <= now) wakeFx();
-        }
+    static POINT sLast = { LONG_MIN, 0 };
+    static smooly::ShakeDetector sDet;
+    if (!g_cfg.shake) { sLast.x = LONG_MIN; return; }
+    const POINT p = ms->pt;
+    const LONGLONG now = nowTicks();
+    const double nowMs = ticksToMs(now);
+    // A game that hid the pointer or locked it to its window turns fast aiming into
+    // reversals: no shake there (it would rebuild cursors mid-game). Checked every 50 ms.
+    // Thresholds are in 96-DPI pixels, so a shake takes the same hand travel at any
+    // scaling. The monitor's DPI is re-read with the gate.
+    static double gateAt = -1.0, unit = 1.0; static bool captured = false;
+    if (gateAt < 0.0 || nowMs - gateAt >= 50.0 || nowMs < gateAt) {
+        gateAt = nowMs;
+        unit = 96.0 / monitorDpi(p);
+        CURSORINFO ci = { sizeof(ci) };
+        RECT clip, scr = { GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0 };
+        scr.right = scr.left + GetSystemMetrics(SM_CXVIRTUALSCREEN); scr.bottom = scr.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        captured = (GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING))
+                || (GetClipCursor(&clip) && (clip.right - clip.left < scr.right - scr.left - 2 || clip.bottom - clip.top < scr.bottom - scr.top - 2));
     }
-    sSign = sign;
+    if (captured || sLast.x == LONG_MIN) { sLast = p; sDet = smooly::ShakeDetector{}; return; }
+    const LONG dx = p.x - sLast.x, dy = p.y - sLast.y;
+    sLast = p;
+    if (sDet.feed(dx * unit, dy * unit, nowMs, g_cfg.shakeSens)) {
+        // Unpark the pointer-effects thread to run the zoom. While the zoom is already
+        // held it is running frames and reads g_bigUntil itself: no wake per reversal.
+        if (g_bigUntil.exchange(now + (LONGLONG)kShakeHoldMs * g_qpcFreq / 1000) <= now) wakeFx();
+    }
 }
 
 // ------------------------------------------------------------------ cursor themes
@@ -1231,6 +1248,11 @@ static int animFolderFor(int scalePct) {
 struct ResidualCursor { std::wstring path; int target = 0; HCURSOR master = nullptr; };
 static ResidualCursor g_residual[kNumRoles];
 static std::mutex     g_residualMx;   // control thread (theme change) and anim thread (reassert)
+// SetSystemCursor takes ownership of the cursor only when it succeeds (it fails while the
+// session is disconnected or locked): a refused one is freed here, not leaked every frame.
+static void SetSystemCursorOwned(HCURSOR c, DWORD ocr) {
+    if (!SetSystemCursor(c, ocr)) DestroyCursor(c);
+}
 static void ApplyResidualScale() {
     g_themeGen.fetch_add(1);
     std::wstring theme; int pct = 100; themeSnap(theme, pct);
@@ -1250,7 +1272,7 @@ static void ApplyResidualScale() {
             rc.target = target; rc.path = path;
         }
         if (rc.master)
-            if (HCURSOR c = CopyCursor(rc.master)) SetSystemCursor(c, role.ocr);   // SetSystemCursor takes the copy
+            if (HCURSOR c = CopyCursor(rc.master)) SetSystemCursorOwned(c, role.ocr);   // SetSystemCursor takes the copy
     }
 }
 // Reload the active theme from the registry, then reapply the size scaling.
@@ -1744,12 +1766,15 @@ static void CursorThread() {
 // Inside MouseProc, "let the event through". A Logitech button replayed from the hook
 // thread's queue (g_virtBtn) is not a real hook call, so there is nothing to pass on.
 #define PASS (g_virtBtn ? (LRESULT)0 : CallNextHookEx(g_hook, nCode, wParam, lParam))
+// Releases MouseProc is waiting to swallow. File scope (hook thread only) so ResetPress can
+// clear them: a lock screen or UAC prompt eats the release they wait for, and the next
+// ordinary release would be swallowed instead, leaving the app with a button stuck down.
+static bool     suppressUp = false;   // swallow the release of a click we turned into a gesture
+static int      s_pauseUp = 0;        // the button that just resumed smooly: swallow its release
+static unsigned s_swallowUp = 0;      // bit b: swallow button b's next release (its press was taken over)
 LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    static bool     suppressUp = false;   // swallow the release of a click we turned into a gesture
     static LONGLONG s_upAt[10] = {};      // chatter filter: when each button last went up
     static bool     s_chatter[10] = {};   // ...and whether its next release belongs to a swallowed bounce
-    static int      s_pauseUp = 0;        // the button that just resumed smooly: swallow its release
-    static unsigned s_swallowUp = 0;      // bit b: swallow button b's next release (its press was taken over)
     if (nCode != HC_ACTION) return PASS;
 
     auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
@@ -1791,9 +1816,12 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     // Foreground app is set to "Ignore everything": native wheel, native buttons, no
     // shake. Skipped while one of our buttons is still physically held, or its release
-    // would strand the press state machine mid-gesture.
-    if (g_appExcluded.load() && !g_pBtn.load() && !g_wd.w)
+    // would strand the press state machine mid-gesture. The custom curve stays: Windows'
+    // own speed and acceleration are switched off globally while it is on.
+    if (g_appExcluded.load() && !g_pBtn.load() && !g_wd.w) {
+        if (wParam == WM_MOUSEMOVE && g_cfg.curve && !(ms->flags & LLMHF_INJECTED) && curveMove(ms)) return 1;
         return PASS;
+    }
 
     // Chatter filter for worn switches: a press arriving within a few ms of the same
     // button's release is the contact bouncing, not a second click. Drop it and its release.
@@ -2106,10 +2134,12 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (wParam == WM_LBUTTONUP && suppressUp) { suppressUp = false; return 1; }  // the gesture's release
             break;
         }
-        const BtnMap snap = g_pMapSnap;
-        const BtnMap* m = g_pHasMap ? &snap : nullptr;
+        const BtnMap* m = g_pHasMap ? &g_pMapSnap : nullptr;   // hook only: stays put until the next press
         const uint64_t gen = g_pGen;
         g_pBtn.store(0); g_pHasMap = false; g_panActive.store(false);
+        // Claim the press against the animation thread's Hold: whichever sets the flag first
+        // wins, so a release right at the hold delay can't both click and leave a Hold held.
+        const bool holdFired = g_pHoldFired.exchange(true);
         const int da = g_pDragAction.load();
         if (da == 7 || da == 8 || da == 14) overlay(0);  // trail / autoscroll anchor
         g_wd.w = nullptr;
@@ -2166,7 +2196,7 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
             fireAct(act[3], cmb[3], txt[3]);
             return 1;
         }
-        if (g_pScrolled.load() || g_pHoldFired.load() || g_pDragged.load()) return 1;  // consumed
+        if (g_pScrolled.load() || holdFired || g_pDragged.load()) return 1;  // consumed
         // A press from an older settings generation cannot start or join a new profile's click cycle.
         if (gen != g_settingsGen.load()) {
             if (g_pendAction.load()) flushPendingClick();
@@ -2228,14 +2258,18 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         // Click + Scroll: the active managed press, or a button held natively that has a
         // scroll action of its own.
         auto clearPageWheel = [&]() { g_pageWheelAcc = 0; g_pageWheelMod = 0; };
-        BtnMap sMap; bool sHasMap = false;
+        // Only Custom (10) needs the whole map: the rest read .scroll, so no copy per notch.
+        BtnMap sCopy; const BtnMap* sMap = nullptr;
         int sa = 0, sbtn = 0;
         if (int pb = g_pBtn.load()) {
-            if (g_pHasMap) { sMap = g_pMapSnap; sHasMap = true; sa = sMap.scroll; sbtn = pb; }
+            if (g_pHasMap) { sMap = &g_pMapSnap; sa = sMap->scroll; sbtn = pb; }
         } else if (int pb2 = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0) {
             const int with2 = heldOther(pb2);              // key-state reads stay outside the lock
             std::lock_guard<std::mutex> lock(g_mutex);
-            if (BtnMap* m = mapAt(pickMap(pb2, mods, with2))) { sMap = *m; sHasMap = true; sa = sMap.scroll; sbtn = pb2; }
+            if (BtnMap* m = mapAt(pickMap(pb2, mods, with2))) {
+                sa = m->scroll; sbtn = pb2;
+                if (sa == 10) { sCopy = *m; sMap = &sCopy; }
+            }
         }
         if (!horizWheel && sa != 0) {
             clearPageWheel();
@@ -2279,9 +2313,9 @@ LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     break;   // wheel down = next app
                 case 9:  queueSteps(g_undoSteps, n); break;     // wheel up = undo, down = redo
                 case 10:
-                    if (n && sHasMap) {
+                    if (n && sMap) {
                         { std::lock_guard<std::mutex> lock(g_mutex);
-                          g_customWheel.push(sMap, n);
+                          g_customWheel.push(*sMap, n);
                           g_customReady.store(!g_customWheel.empty()); }
                         wakeAnim();
                     }
@@ -2900,6 +2934,8 @@ static double RefreshHzUnderCursor(RefreshProbe& p) {
 struct NotchProbe { bool on = false; HWND w = nullptr, root = nullptr; int pos0 = 0, msgs = 0; double units = 0.0; };
 static NotchProbe g_probe;
 static bool g_rotOn = false;   // anim: a Rotate touch is down
+static POINT g_rotC = {}, g_rotSaved = {};   // anim: its centre, and where the pointer was before it
+static double g_rotAng = 0.0;                // anim: its current angle
 static bool scrollPos(HWND w, SCROLLINFO& si) {
     si = {}; si.cbSize = sizeof(si); si.fMask = SIF_ALL;
     return GetScrollInfo(w, SB_VERT, &si) && si.nPage > 0 && si.nMax - si.nMin + 1 > (int)si.nPage;
@@ -2938,11 +2974,14 @@ static void AnimationLoop() {
     // waitable timer (sub-ms, Win10 1803+) instead of sleep_for (~1ms overshoot,
     // which ran the old loop at ~105Hz instead of 120).
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    timeBeginPeriod(1);
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
     HANDLE hrTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    // The 1 ms system tick is only for the fallback wait: held for the whole session it
+    // keeps the CPU from its deep idle states while nothing scrolls (laptop battery).
+    const bool coarseTimer = hrTimer == nullptr;
+    if (coarseTimer) timeBeginPeriod(1);
     // Pace to the refresh rate of the screen the cursor is on: a fixed 120 Hz beats
     // against a 144 / 165 / 240 Hz panel and reads as judder, and on a 60 Hz panel it
     // just makes the app repaint twice per frame for nothing.
@@ -3053,8 +3092,8 @@ static void AnimationLoop() {
             if (GetTickCount64() >= cd) { g_copyDeadline.store(0); PerformButtonAction(2); }
         if (g_pBtn.load() && !g_pHoldFired.load() && !g_pScrolled.load() && !g_pDragged.load()) {   // hold
             int ha = g_pHoldAction.load();
-            if (ha && ticksToMs(cur - g_pDownAt.load()) >= g_pHoldMs.load()) {
-                g_pHoldFired.store(true);
+            bool unclaimed = false;
+            if (ha && ticksToMs(cur - g_pDownAt.load()) >= g_pHoldMs.load() && g_pHoldFired.compare_exchange_strong(unclaimed, true)) {
                 if (g_cfg.holdPulse) overlay(3);                                           // ring: "Hold fired"
                 if (isMouseBtnAction(ha)) { MouseBtnDown(ha); g_holdHeldBtn.store(ha); }  // press & hold until release
                 else if (actIsModifier(ha)) g_modWant.store(modVk(ha));                    // held until release
@@ -3062,6 +3101,12 @@ static void AnimationLoop() {
                 else { std::wstring t; { std::lock_guard<std::mutex> lock(g_mutex); t = g_pHoldText; }
                        performAct(ha, g_pHoldCombo.load(), t);                            // one-shot (copy/paste/shortcut/text)
                        if (g_pHoldRep.load()) g_holdRepNext = cur + (LONGLONG)kHoldRepeatMs * 3 * g_qpcFreq / 1000; }
+                // Released while that was being set up: the hook found nothing to let go of yet.
+                if (!g_pBtn.load()) {
+                    if (int hb = g_holdHeldBtn.exchange(0)) MouseBtnUp(hb);         // this thread lets go itself
+                    if (actIsModifier(ha)) g_modWant.store(0);
+                    if (ha == ACT_AUTOCLICK) g_autoClickHeld.store(false);
+                }
             }
         }
         if (g_holdRepNext) {   // "Repeat while held": keep firing a one-shot Hold action
@@ -3205,37 +3250,40 @@ static void AnimationLoop() {
                     }
                     if (std::fabs(g_accH) >= WHEEL_DELTA / 2) EmitWheel(true,  g_accH > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
                     g_accV = g_accH = 0.0;
-                } else if (!g_autoOn.load()) {
+                } else if (!g_autoOn.load() && !g_panActive.load()) {
+                    // A pan keeps its fraction between moves: a slow drag settles the axis
+                    // after every move, and dropping the part below one unit each time
+                    // scrolled a slow pan a fraction of its travel, or not at all.
                     g_accV = g_accH = 0.0;
                 }
             } else if (!plain && g_probe.on) g_probe = NotchProbe{};
 
             {   // Rotate: two touch contacts around the press point, turned toward the target
                 // angle a few degrees per frame, lifted once nothing new has come for a moment.
-                static bool on = false; static double ang = 0.0, target = 0.0;
-                static LONGLONG lastAt = 0; static POINT c = {}, saved = {};
+                // State is file scope so the loop's exit can lift a touch still down.
+                static double target = 0.0;
+                static LONGLONG lastAt = 0;
                 static bool warned = false;
                 if (int q = g_rotQ.exchange(0)) {
-                    if (!on) {
-                        c = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&saved);
-                        ang = target = 0.0;
-                        on = touch::Down(c, 0.0);
-                        if (!on && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
+                    if (!g_rotOn) {
+                        g_rotC = { g_rotCX.load(), g_rotCY.load() }; GetPhysicalCursorPos(&g_rotSaved);
+                        g_rotAng = target = 0.0;
+                        g_rotOn = touch::Down(g_rotC, 0.0);
+                        if (!g_rotOn && !warned) { warned = true; Notify(L"Rotate needs touch input, which this copy of Windows doesn't offer."); }
                     }
                     target += q / 100.0; lastAt = cur;
                 }
-                if (on) {
-                    double step = target - ang;
+                if (g_rotOn) {
+                    double step = target - g_rotAng;
                     if (step > 6.0) step = 6.0; else if (step < -6.0) step = -6.0;
-                    ang += step;
-                    touch::Move(c, ang);
+                    g_rotAng += step;
+                    touch::Move(g_rotC, g_rotAng);
                     bool held = g_pBtn.load() && g_pDragAction.load() == 13;
-                    if (std::fabs(target - ang) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
-                        touch::Up(c, ang); on = false;
-                        SetPhysicalCursorPos(saved.x, saved.y);            // touch input moves the pointer: put it back
+                    if (std::fabs(target - g_rotAng) < 0.01 && !held && ticksToMs(cur - lastAt) > 300.0) {
+                        touch::Up(g_rotC, g_rotAng); g_rotOn = false;
+                        SetPhysicalCursorPos(g_rotSaved.x, g_rotSaved.y);   // touch input moves the pointer: put it back
                     }
                 }
-                g_rotOn = on;
             }
 
             // Idle park: nothing moving and nothing timed pending -> block on the wake
@@ -3292,9 +3340,10 @@ static void AnimationLoop() {
     if (int hb = g_holdHeldBtn.exchange(0)) MouseBtnUp(hb);   // don't leave a mouse button stuck down
     if (g_modApplied) { SendKey((WORD)g_modApplied, true); g_modApplied = 0; }   // ...or a modifier key
     if (g_appSwAlt) { SendKey(VK_MENU, true); g_appSwAlt = false; }
+    if (g_rotOn) { touch::Up(g_rotC, g_rotAng); g_rotOn = false; SetPhysicalCursorPos(g_rotSaved.x, g_rotSaved.y); }   // ...or a Rotate touch
     if (int sp = g_precToggleSaved.exchange(0)) SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(INT_PTR)sp, 0);
     if (hrTimer) CloseHandle(hrTimer);
-    timeEndPeriod(1);
+    if (coarseTimer) timeEndPeriod(1);
 }
 
 // ---------------------------------------------------------------- pointer effects
@@ -3319,14 +3368,15 @@ static void SaveRoles() {
     g_savedGen = g_themeGen.load();
 }
 static void RestoreRoles() {
-    const bool fresh = g_savedGen == g_themeGen.load();   // no theme or size change meanwhile
+    const int gen = g_themeGen.load();
+    const bool fresh = g_savedGen == gen;   // no theme or size change meanwhile
     for (int i = 0; i < kNumRoles; i++) {
         if (!g_savedRole[i]) continue;
         if (fresh) SetSystemCursor(g_savedRole[i], kThemeRoles[i].ocr);   // takes ownership
         else DestroyCursor(g_savedRole[i]);
         g_savedRole[i] = nullptr;
     }
-    if (!fresh) ReassertCursors();
+    if (!fresh || g_themeGen.load() != gen) ReassertCursors();   // a theme landed mid-restore: reload it over ours
     g_savedGen = -1;
 }
 
@@ -3394,7 +3444,7 @@ static void PointerFxLoop() {
                 double rad = ang * 3.14159265 / 180.0;
                 HCURSOR c = len ? CursorWithTrail(g_shakeScaled, -len * std::cos(rad), -len * std::sin(rad))
                                 : CursorFromScaled(g_shakeScaled);
-                if (c) SetSystemCursor(c, kThemeRoles[0].ocr);
+                if (c) SetSystemCursorOwned(c, kThemeRoles[0].ocr);
             }
             if (!g_othersBig && g_shakeScale > 1.0 + (shakeF - 1.0) * 0.5) {   // other roles: once each, one per frame
                 while (g_shakeNext < kNumRoles && !scalable(kThemeRoles[g_shakeNext])) g_shakeNext++;
@@ -3403,7 +3453,7 @@ static void PointerFxLoop() {
                     CaptureShakeRole(i);
                     if (g_shakeArt[i].ok())
                         if (HCURSOR c = CursorFromArt(g_shakeArt[i], (int)(g_shakeShown[i] * shakeF + 0.5)))
-                            SetSystemCursor(c, kThemeRoles[i].ocr);
+                            SetSystemCursorOwned(c, kThemeRoles[i].ocr);
                 } else {
                     g_othersBig = true;
                 }
@@ -3470,7 +3520,15 @@ LRESULT CALLBACK KbProc(int nc, WPARAM wp, LPARAM lp) {
             // from a left press while held (g_cModifierActive) or any moment the left button is
             // physically down — through the eventual C release (so it can't spam 'c' afterwards).
             bool suppress = g_cfg.enabled && g_cfg.gestures && (g_cModifierActive.load() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
-            if (up) g_cModifierActive.store(false);
+            // A C whose press reached the app must get its release too, or the app keeps C
+            // down (press C, then left-drag, then let go of C during the drag).
+            static bool s_downPassed = false;
+            if (up) {
+                g_cModifierActive.store(false);
+                const bool passed = s_downPassed;
+                s_downPassed = false;
+                if (passed) suppress = false;
+            } else if (!suppress) s_downPassed = true;
             if (suppress) return 1;
         }
     }
@@ -3481,6 +3539,7 @@ LRESULT CALLBACK KbProc(int nc, WPARAM wp, LPARAM lp) {
 // was still held: Precision kept the pointer slow, a Hold kept a key or button down,
 // and every later click of that button was misread. Hook thread only.
 static void ResetPress() {
+    suppressUp = false; s_pauseUp = 0; s_swallowUp = 0;
     g_autoClickLatch.store(false);
     g_btnWheelAcc = 0; g_btnWheelBtn = 0; g_btnWheelAct = 0;
     g_pageWheelAcc = 0; g_pageWheelMod = 0;
@@ -3663,7 +3722,7 @@ static void ApplyGrabCursor() {
     if (!hand) return;
     for (auto& role : kThemeRoles) {
         if (!scalable(role)) continue;
-        if (HCURSOR c = CopyCursor(hand)) SetSystemCursor(c, role.ocr);
+        if (HCURSOR c = CopyCursor(hand)) SetSystemCursorOwned(c, role.ocr);
     }
 }
 
@@ -3773,9 +3832,10 @@ static void ReapplyTheme() {
     if ((!theme.empty() && theme != L"Windows Default") || pct != 100) ApplyCursorTheme(theme);
 }
 
-// Re-establish everything Windows may have reset behind our back.
-static void Recover(bool session) {
-    PostThreadMessageW(g_hookTid, WM_HOOK_RESET, 0, 0);
+// Re-establish everything Windows may have reset behind our back. A display change
+// leaves the press alone: a monitor sleeping mid-hold must not end the gesture.
+static void Recover(bool session, bool dropPress = true) {
+    if (dropPress) PostThreadMessageW(g_hookTid, WM_HOOK_RESET, 0, 0);
     PostThreadMessageW(g_hookTid, WM_HOOK_REHOOK, 0, 0);
     ReapplyTheme();
     if (session) ApplyPointerAll();
@@ -3825,7 +3885,6 @@ static void ovlRender() {
     std::vector<POINT> pts;
     if (g_ovlMode == 1) { std::lock_guard<std::mutex> lk(g_trailMx); pts = g_trailPts; }
     RECT bb;
-    const int pad = P(14);
     if (g_ovlMode == 1) {
         if (pts.size() < 2) return;
         bb = { pts[0].x, pts[0].y, pts[0].x, pts[0].y };
@@ -3835,6 +3894,8 @@ static void ovlRender() {
     } else if (g_ovlMode == 3) {
         bb = { g_ringAt.x, g_ringAt.y, g_ringAt.x, g_ringAt.y };
     } else return;
+    S = monitorDpi({ (bb.left + bb.right) / 2, (bb.top + bb.bottom) / 2 }) / 96.0;   // the monitor it draws on
+    const int pad = P(14);
     InflateRect(&bb, pad + P(20), pad + P(20));
     int w = bb.right - bb.left, h = bb.bottom - bb.top;
     BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -4082,6 +4143,17 @@ static void OnMouseDevice(HANDLE dev, bool force = false) {
     }
     if (changed) ApplyProfileRules();
 }
+// Mouse-class raw input devices attached right now. Control thread.
+static int g_mice = 0;
+static int MouseCount() {
+    UINT n = 0;
+    if (GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) return g_mice;
+    std::vector<RAWINPUTDEVICELIST> list(n);
+    if (n && GetRawInputDeviceList(list.data(), &n, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) return g_mice;   // list grew meanwhile: no change
+    int c = 0;
+    for (UINT i = 0; i < n; i++) if (list[i].dwType == RIM_TYPEMOUSE) c++;
+    return c;
+}
 // The connected mice as "Name (VID_xxxx&PID_xxxx)", one per device. Any thread.
 static std::vector<std::pair<std::wstring, std::wstring>> ConnectedMice() {
     std::vector<std::pair<std::wstring, std::wstring>> out;
@@ -4324,10 +4396,11 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_DEVICECHANGE: {   // a mouse came or went: check for stuck unplugged button & rescan HID++
-        if (int pb = g_pBtn.load()) {
-            const int vk = pb == 1 ? VK_LBUTTON : pb == 2 ? VK_RBUTTON : pb == 3 ? VK_MBUTTON : pb == 4 ? VK_XBUTTON1 : pb == 5 ? VK_XBUTTON2 : 0;
-            if (vk && !(GetAsyncKeyState(vk) & 0x8000)) PostThreadMessageW(g_hookTid, WM_HOOK_RESET, 0, 0);
-        }
+        // A managed press was swallowed by the hook, so GetAsyncKeyState never shows it
+        // down. Drop the press only when a mouse actually went away.
+        const int mice = MouseCount();
+        if (mice < g_mice && g_pBtn.load()) PostThreadMessageW(g_hookTid, WM_HOOK_RESET, 0, 0);
+        g_mice = mice;
         SetTimer(hwnd, TIMER_LOGI, 1500, nullptr);
         break;
     }
@@ -4366,7 +4439,7 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_DISPLAYCHANGE:
         g_displayGen.fetch_add(1);
-        Recover(false);
+        Recover(false, false);
         return 0;
 
     case WM_INPUT: {               // touchpad report (pass its scrolling through) or a mouse report (device rules)
@@ -4383,6 +4456,7 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 static HANDLE g_ctlReady = nullptr;
 static void ControlThread() {
     g_ctlTid = GetCurrentThreadId();
+    g_mice = MouseCount();
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSW cc = {};
     cc.lpfnWndProc   = ControlProc;

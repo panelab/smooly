@@ -1,5 +1,5 @@
 PackageIdentifier: NischalDahal.smooly
-PackageVersion: 1.0.0
+PackageVersion: 0.6.22
 InstallerType: inno
 Scope: machine
 InstallModes:
@@ -14,7 +14,7 @@ AppsAndFeaturesEntries:
     UpgradeCode: '{B2E9A6C4-3F1D-4A8E-9C7B-2D5E1F0A6B33}'
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/nischal-dahal/smooly/releases/download/v1.0.0/smooly-1.0.0-setup.exe
-    InstallerSha256: REPLACE_WITH_SHA256_OF_SETUP_EXE
+    InstallerUrl: https://github.com/panelab/smooly/releases/download/v0.6.22/smooly-0.6.22-setup.exe
+    InstallerSha256: 0FF0CD1AD2970C34968E1958DB7E724F8617CE2AFB88B15C0F4F5A9056125210
 ManifestType: installer
 ManifestVersion: 1.6.0

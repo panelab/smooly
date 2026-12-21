@@ -6,16 +6,7 @@
 namespace smooly { namespace lnx {
 
 namespace {
-int btnOf(int code) {
-    switch (code) {
-    case BTN_LEFT: return 1;
-    case BTN_RIGHT: return 2;
-    case BTN_MIDDLE: return 3;
-    case BTN_SIDE: case BTN_BACK: return 4;
-    case BTN_EXTRA: case BTN_FORWARD: return 5;
-    }
-    return 0;
-}
+int btnOf(int code) { return buttonOfCode(code); }
 int iabs(int v) { return v < 0 ? -v : v; }
 // The action that gives a button its native click back (kButtonActions / internal codes).
 int nativeClick(int b) {
@@ -45,6 +36,12 @@ void Core::swapSettings(Config& cfg, std::vector<BtnMap>& maps) {
         curveLastT_ = curveWinT_ = -1.0;
     }
     if (!s_.enabled) reset();
+}
+bool Core::useDevProfile(int prof) {
+    if (!devDecides_) return false;
+    for (auto& p : devProfs_)
+        if (p.prof == prof && p.valid) { p.valid = false; swapSettings(p.cfg, p.maps); return true; }   // swaps: no allocation here
+    return false;
 }
 void Core::setExcl(int flags) {
     if (flags == excl_) return;
@@ -170,6 +167,21 @@ void Core::forwardBtn(DevState& dev, uint16_t code, int32_t value) {
     }
 }
 
+// Debounce for a button the app gets: its release waits out the window, and a press
+// inside it was the contact bouncing, so the app keeps seeing it held.
+double Core::flushReleases(double now) {
+    if (!relAny_) return kIdle;
+    relAny_ = false;
+    double next = kIdle;
+    for (auto& d : devs_)
+        for (int b = 0; b < 10; b++) {
+            if (d.relDue[b] <= 0.0) continue;
+            if (now >= d.relDue[b]) { d.relDue[b] = 0.0; forwardBtn(d, d.relCode[b], 0); }
+            else { relAny_ = true; next = std::min(next, d.relDue[b]); }
+        }
+    return next;
+}
+
 void Core::recordShapePt(bool forceEndpoint) {
     static const size_t kMaxShapePts = 4000;
     static const long long kShapeMinStepSq = 16;   // 4 counts: filters high-rate micro-steps without losing corners
@@ -252,6 +264,16 @@ void Core::onDeviceRemoved(uint32_t devId) {
         if (it->id != devId) continue;
         for (uint16_t code : it->fwdBtns)
             if (!anyOtherFwd(devId, code)) push(EV_KEY, code, 0);
+        if (!it->keysDown.empty()) {                 // keys held on the unplugged mouse let go too
+            input_event kb[17]; int n = 0;
+            for (uint16_t code : it->keysDown) {
+                if (n == 16) break;
+                input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0;
+                e.type = EV_KEY; e.code = code; e.value = 0;
+            }
+            input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0; e.type = EV_SYN; e.code = SYN_REPORT; e.value = 0;
+            h_.keyboard(kb, n);
+        }
         devs_.erase(it);
         break;
     }
@@ -260,6 +282,7 @@ void Core::onDeviceRemoved(uint32_t devId) {
 }
 
 void Core::reset() {
+    flushReleases(INFINITY); flush();                   // held-back releases go out now
     for (auto& d : devs_) d.swallowUp = 0;
     if (pBtn_) {   // its release still comes: swallow it, its press never reached the app
         dropPressEffects();
@@ -285,7 +308,7 @@ void Core::reset() {
 }
 
 bool Core::busy() const {
-    return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || autoMoving() || autoClickHeld_ || autoClickLatch_
+    return axV.rem != 0.0 || axH.rem != 0.0 || pBtn_ || pendAct_ || relAny_ || autoMoving() || autoClickHeld_ || autoClickLatch_
         || volQ_ || tabQ_ || deskQ_ || pageQ_ || undoQ_ || brightQ_ || !customWheel_.empty() || appSwQ_ || appSwEnd_
         || zoomQ_ || zoomCtrl_;
 }
@@ -311,6 +334,7 @@ bool Core::zoomReady(double now, int& mods) {
 // ---- input --------------------------------------------------------------------------
 bool Core::onReport(const Report& r, double now, uint32_t devId) {
     kick_ = false;
+    if (relAny_) flushReleases(now);
     const bool off = !s_.enabled, exclAll = (excl_ & 3) == 3;
     if ((off || exclAll) && !pBtn_) {
         // Master switch off, or the app in front is set to "Ignore everything": hands
@@ -344,22 +368,33 @@ bool Core::onReport(const Report& r, double now, uint32_t devId) {
             if (k.value == 2) continue;                       // autorepeat means nothing for a button
             int b = btnOf(k.code);
             bool swallowed = b ? (k.value ? onPress(b, now, devId) : onRelease(b, now, devId, evNow)) : false;
-            if (!swallowed) forwardBtn(devState(devId), k.code, k.value);
+            if (swallowed) continue;
+            DevState& dev = devState(devId);
+            if (b && !k.value && s_.debounce) {               // held back: flushReleases() sends it
+                dev.relDue[b] = now + kDebounceMs[clampIdx(s_.debounce, 3, 0)]; dev.relCode[b] = k.code;
+                relAny_ = true; kick_ = true;
+                continue;
+            }
+            forwardBtn(dev, k.code, k.value);
         }
         int dx = r.dx, dy = r.dy;
         if (dx || dy) onMotion(dx, dy, evNow);
         if (dx) push(EV_REL, REL_X, dx);
         if (dy) push(EV_REL, REL_Y, dy);
         for (int i = 0; i < r.nother; i++) push(r.other[i].type, r.other[i].code, r.other[i].value);
-        if (r.wheel)  onWheel(false, r.wheel, now, devId);
-        if (r.hwheel) onWheel(true, r.hwheel, now, devId);
+        // Event time: two reports in one read() are still their real interval apart.
+        if (r.wheel)  onWheel(false, r.wheel, evNow, devId);
+        if (r.hwheel) onWheel(true, r.hwheel, evNow, devId);
         flush();
     }
     if (r.nkey) {                                             // keyboard keys on a mouse node
         input_event kb[17]; int n = 0;
+        auto& held = devState(devId).keysDown;
         for (int i = 0; i < r.nkey; i++) {
             input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0;
             e.type = EV_KEY; e.code = r.key[i].code; e.value = r.key[i].value;
+            if (e.value == 1) { if (std::find(held.begin(), held.end(), e.code) == held.end()) held.push_back(e.code); }
+            else if (e.value == 0) held.erase(std::remove(held.begin(), held.end(), e.code), held.end());
         }
         input_event& e = kb[n++]; e.time.tv_sec = 0; e.time.tv_usec = 0; e.type = EV_SYN; e.code = SYN_REPORT; e.value = 0;
         h_.keyboard(kb, n);
@@ -373,6 +408,12 @@ bool Core::onReport(const Report& r, double now, uint32_t devId) {
 bool Core::onPress(int b, double now, uint32_t devId) {
     DevState& dev = devState(devId);
     if (s_.debounce) {   // a press within a few ms of the same button's release is the contact bouncing
+        if (dev.relDue[b] > 0.0) {                            // its release is still held back: never sent
+            dev.relDue[b] = 0.0;
+            dev.downMask |= 1u << b;
+            recomputeDownMask();
+            return true;
+        }
         if (dev.upAt[b] > 0 && now - dev.upAt[b] < kDebounceMs[clampIdx(s_.debounce, 3, 0)]) { dev.chatter[b] = true; return true; }
     }
     dev.downMask |= 1u << b;
@@ -670,9 +711,6 @@ void Core::onMotion(int& dx, int& dy, double now) {
     // Normal pointer movement (nothing held, an unrelated mapped button with no drag,
     // or a drag that does not freeze the pointer).
     if (!inDrag) {
-        if (s_.shake && shake_.feed(dx, now, kShakeSensPx[clampIdx(s_.shakeSens, 3, 1)],
-                                    kShakeSensRev[clampIdx(s_.shakeSens, 3, 1)], kShakeWindowMs))
-            h_.shake(kShakeHoldMs);
         if (glideWheel_) {                                    // moved away (or "Moving the mouse stops the glide")
             moveSinceNotch_ += iabs(dx) + iabs(dy);
             if (moveSinceNotch_ > (s_.stopMove ? kGlideNudgePx : kGlideLeaveCounts)) { moveSinceNotch_ = -1e12; stopGlide(); }
@@ -704,6 +742,11 @@ void Core::onMotion(int& dx, int& dy, double now) {
         double sx = dx * kPrecisionFactor + precRX_, sy = dy * kPrecisionFactor + precRY_;
         dx = (int)sx; dy = (int)sy; precRX_ = sx - dx; precRY_ = sy - dy;
     }
+    // Shake reads the motion as it leaves smooly (after the curve and Precision), the
+    // nearest Linux gets to pointer pixels: raw counts made a 3200 DPI mouse shake on
+    // small aiming corrections and a Precision-slowed pointer shake 3x too easily.
+    if (!inDrag && s_.shake && shake_.feed(dx, dy, now, s_.shakeSens))
+        h_.shake(kShakeHoldMs);
 }
 
 // A held tilt streams events: the first fires, the rest autorepeat like a held key.
@@ -772,8 +815,10 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
             if (n) {
                 switch (sa) {
                 case 4: volQ_ += n; kick_ = true; break;      // up = louder
-                case 5: tabQ_ -= n; kick_ = true; break;      // up = previous tab
-                case 6: deskQ_ -= n; kick_ = true; break;     // up = desktop to the left
+                // Capped: a free-spinning wheel queued dozens of steps that kept firing,
+                // one a frame, long after the wheel stopped.
+                case 5: tabQ_ = std::clamp(tabQ_ - n, -6, 6); kick_ = true; break;      // up = previous tab
+                case 6: deskQ_ = std::clamp(deskQ_ - n, -3, 3); kick_ = true; break;    // up = desktop to the left
                 case 7: brightQ_ += n; kick_ = true; break;   // up = brighter
                 case 8:
                     if (appSwEnd_) {                          // finish an already-released gesture before starting a new one
@@ -869,7 +914,16 @@ void Core::onWheel(bool horiz, int delta, double now, uint32_t devId) {
 
     double unit = stepPx() * boost * hm;
     if (modAct == 5) unit *= c.zoomSpeed / 100.0;
-    const bool slow = slowNotch(c.slowPrecise, modAct, interval);   // "Precision": a slow, deliberate turn
+    // "Precision": a slow, deliberate turn. A hi-res wheel sends one detent as several events
+    // a few ms apart, so only the first of them looks slow: the rest of that detent follows it.
+    bool slow = slowNotch(c.slowPrecise, modAct, interval);
+    {
+        int& left = toHoriz ? slowLeftH_ : slowLeftV_;
+        const int ad = delta > 0 ? delta : -delta;
+        if (slow) left = 120 - ad;
+        else if (left > 0 && interval < kSlowNotchMs) { slow = slowNotch(c.slowPrecise, modAct, 1e9); left -= ad; }
+        else left = 0;
+    }
     if (modAct == 1)      unit *= c.turbo / 10.0;
     else if (modAct == 2 || slow) unit *= c.precise / 100.0;
     const double cap = unit * kMaxNotchStack;
@@ -907,6 +961,7 @@ bool Core::tickNeedsMods() const {
 double Core::tick(double now, double dtMs, int mods) {
     const Config& c = s_;
     auto runAct = [&](int a) { Cmd k; k.kind = Cmd::Act; k.a = a; h_.run(std::move(k)); };
+    const double relNext = flushReleases(now);
 
     // Hold: down long enough and nothing else claimed the press.
     if (pBtn_ && !pHoldFired_ && !pScrolled_ && !pDragged_ && pHoldAct_ && now - pDownAt_ >= pHoldMs_) {
@@ -1045,6 +1100,7 @@ double Core::tick(double now, double dtMs, int mods) {
     if (pBtn_ && !pHoldFired_ && !pScrolled_ && !pDragged_ && pHoldAct_) wait = std::min(wait, pDownAt_ + pHoldMs_ - now);
     if (holdRepNext_ > 0) wait = std::min(wait, holdRepNext_ - now);
     if (pendAct_) wait = std::min(wait, pendDeadline_ - now);
+    if (relAny_) wait = std::min(wait, relNext - now);
     if (wait <= 0.0) return 0.0;
     return wait;
 }

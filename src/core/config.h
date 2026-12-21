@@ -334,9 +334,8 @@ static const int            kSizeScale[4] = { 75, 100, 140, 185 };
 static const int            kCursorScaleMin = 50, kCursorScaleMax = 400;
 static const double         kSizeFolderMul[4] = { 1.0, 1.0, 1.2, 1.4 };   // art size in each folder
 
-// Shake-to-locate: detect rapid back-and-forth wiggling and grow the cursor.
+// Shake-to-locate: grow the cursor on a quick back-and-forth wiggle (detected in shake.h).
 // How much bigger the cursor grows is kShakeSizeMul (Pointer page).
-static const int    kShakeWindowMs     = 600;   // reversals must land within this window
 static const int    kShakeHoldMs       = 700;   // stay big this long after the last wiggle
 static const double kShakeGrowRate     = 22.0;  // ease-in speed of the zoom (per second)
 static const double kShakeShrinkRate   = 15.0;  // ease-out speed back to normal (per second)
@@ -371,8 +370,6 @@ static const double         kAutoSpeedMul[3]   = { 0.6, 1.0, 1.7 };
 static const wchar_t* const kDeskDistNames[3]  = { L"Short", L"Normal", L"Long" };
 static const double         kDeskDistMul[3]    = { 0.6, 1.0, 1.6 };   // scales kDeskPx / kNavPx
 static const wchar_t* const kShakeSensNames[3] = { L"Gentle shake", L"Normal", L"Hard shake" };
-static const int            kShakeSensRev[3]   = { 2, 3, 4 };         // direction flips needed
-static const int            kShakeSensPx[3]    = { 4, 6, 10 };        // px of travel that counts as a move
 static const wchar_t* const kShakeSizeNames[3] = { L"Small", L"Normal", L"Large" };
 static const double         kShakeSizeMul[3]   = { 1.8, 2.4, 3.2 };
 static const int            kShakeZoomMin = 150, kShakeZoomMax = 500;   // shakeZoom range

@@ -73,7 +73,7 @@ bool ReportReader::feed(const input_event& e) {
     if (e.type == EV_SYN) {
         if (e.code == SYN_DROPPED) { dropping = true; rep.clear(); return false; }
         if (e.code != SYN_REPORT) return false;
-        if (dropping) { dropping = false; rep.clear(); return false; }
+        if (dropping) { dropping = false; resync = true; rep.clear(); return false; }
         return !rep.empty();
     }
     if (dropping) return false;

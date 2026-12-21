@@ -34,6 +34,7 @@ struct ReportReader {
     Report rep;
     bool hiresV = false, hiresH = false;
     bool dropping = false;    // after SYN_DROPPED: discard until the next SYN_REPORT
+    bool resync = false;      // ...then set: the dropped events may hold a release, read the key state
     bool feed(const input_event& ev);
 };
 

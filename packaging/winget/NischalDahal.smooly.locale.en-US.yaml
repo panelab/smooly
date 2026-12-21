@@ -1,19 +1,19 @@
 PackageIdentifier: NischalDahal.smooly
-PackageVersion: 1.0.0
+PackageVersion: 0.6.22
 PackageLocale: en-US
 Publisher: Nischal Dahal
-PublisherUrl: https://github.com/nischal-dahal
+PublisherUrl: https://github.com/panelab
 PackageName: smooly
-PackageUrl: https://github.com/nischal-dahal/smooly
+PackageUrl: https://github.com/panelab/smooly
 License: MIT
-LicenseUrl: https://github.com/nischal-dahal/smooly/blob/main/LICENSE
-ShortDescription: Smooth momentum scrolling, pointer tuning, cursor themes and button remapping for Windows.
+LicenseUrl: https://github.com/panelab/smooly/blob/master/LICENSE
+ShortDescription: Smooth scrolling, button remapping and gestures for any mouse.
 Description: >-
   smooly makes any ordinary mouse feel like a premium one: momentum smooth
   scrolling with per-app exclusions, OS pointer speed/acceleration control,
-  shake-to-locate, bundled cursor themes and sizes, and Mac-Mouse-Fix-style
-  button remapping (Click / Double-Click / Hold / Click+Scroll / Click+Drag,
-  including keyboard shortcuts and type-text macros).
+  shake-to-locate, bundled cursor themes and sizes, and button remapping
+  (Click / Double-Click / Hold / Click+Scroll / Click+Drag, including keyboard
+  shortcuts and type-text macros).
 Moniker: smooly
 Tags:
   - mouse

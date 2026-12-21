@@ -18,9 +18,16 @@ ColumnLayout {
 
     RowLayout {
         spacing: 10
-        Text { id: label; color: Theme.text; font.pixelSize: Theme.fontSize }
+        // Wraps rather than pushing the button off the page: a long translated label
+        // ("Molette inclinable / molette de pouce :") at the narrowest window.
+        Text {
+            id: label; color: Theme.text; font.pixelSize: Theme.fontSize
+            Layout.maximumWidth: Math.max(80, root.width - root.minWidth - 30)
+            wrapMode: Text.WordWrap
+        }
         PopButton {
             model: root.model
+            label: root.text
             currentIndex: root.currentIndex
             minWidth: root.minWidth
             onActivated: function (i) { if (root.key !== "") S[root.key] = i; root.activated(i) }

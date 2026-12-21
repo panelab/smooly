@@ -115,6 +115,48 @@ int main() {
     CHECK(DeleteProfile(1));
     CHECK(g_profiles.size() == 1 && g_cfg.exclProf.back() == 0);
 
+    // ---- a swap between an edit and its save keeps the edit (the app in front changed)
+    k = CreateProfile(L"Work");
+    CHECK(SwapProfile(k));
+    g_cfg.speedPx = 555;
+    CHECK(SwapProfile(0));                                   // before the 400 ms save
+    SaveConfig();
+    LoadConfig();
+    CHECK(g_profiles.size() == 2 && g_profiles[1].cfg.speedPx == 555);
+    CHECK(DeleteProfile(1));
+
+    // ---- text with quotes and edge spaces comes back as written
+    {
+        BtnMap q; q.button = 6; q.act[T_CLICK] = 4;
+        q.txt[T_CLICK] = L"\"C:\\Program Files\\x.exe\" --a \"b\"";
+        q.txt[T_HOLD]  = L"  hi  ";
+        g_maps.push_back(q);
+        SaveConfig();
+        LoadConfig();
+        bool found = false;
+        for (auto& r : g_maps) if (r.button == 6) {
+            found = true;
+            CHECK(r.txt[T_CLICK] == L"\"C:\\Program Files\\x.exe\" --a \"b\"");
+            CHECK(r.txt[T_HOLD] == L"  hi  ");
+        }
+        CHECK(found);
+    }
+
+    // ---- 0.6.22's wheel-feel reset: once for a config saved by 0.4-0.6.21, never again
+    writeFile(cfgPath(), "[scroll]\nsmoothness=5\nspeedPx=400\nglide=200\naccelAmt=30\nspeed=1\naccel=2\n");
+    LoadConfig();
+    CHECK(g_cfg.speedPx != 400 && g_cfg.glide == 100 && g_cfg.smoothness == 3);
+    g_cfg.speedPx = 410; g_cfg.glide = 180;
+    SaveConfig();
+    LoadConfig();
+    CHECK(g_cfg.speedPx == 410 && g_cfg.glide == 180);
+
+    // ---- an emptied config.ini comes back from .bak, and doesn't overwrite it
+    g_cfg.speedPx = 222; SaveConfig(); SaveConfig();          // the second save backs up the first
+    writeFile(cfgPath(), "");
+    LoadConfig();
+    CHECK(g_cfg.speedPx == 222 && !g_firstRun);
+
     // ---- legacy migrations (0.3.x keys)
     writeFile(cfgPath(), "[scroll]\nenabled=0\nspeed=3\naccel=1\nctrlTurbo=1\nhorizontal=0\n[buttons]\ncount=1\nb0=4\ngu0=1\n");
     LoadConfig();

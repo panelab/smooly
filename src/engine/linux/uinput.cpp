@@ -28,7 +28,10 @@ int createUinput(const char* name, void (*setup)(int fd), unsigned short bus) {
 
 static void setupPointer(int fd) {
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
-    for (int b = BTN_LEFT; b <= BTN_TASK; b++) ioctl(fd, UI_SET_KEYBIT, b);
+    // Every mouse button the kernel names (BTN_MOUSE + 0..15): codes the device lacks are
+    // dropped silently, so buttons 9-16 of a many-button mouse never reached apps. Not past
+    // 0x11f: BTN_JOYSTICK and up make udev take the device for a joystick.
+    for (int b = BTN_MOUSE; b <= BTN_MOUSE + 15; b++) ioctl(fd, UI_SET_KEYBIT, b);
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     static const int rels[] = { REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES };
     for (int r : rels) ioctl(fd, UI_SET_RELBIT, r);

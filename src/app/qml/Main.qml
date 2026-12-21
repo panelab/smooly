@@ -28,15 +28,18 @@ ApplicationWindow {
         { name: qsTr("Apps"),      icon: "apps",    src: "pages/AppsPage.qml" },
         { name: qsTr("About"),     icon: "info",    src: "pages/AboutPage.qml" }
     ])
-    property int page: App.engineError !== "" || (App.engineProblem.text || "") !== "" ? 0 : 2
+    // Opens on General when something needs attention, else on Scrolling. Set once, not
+    // bound: a binding outlives C++'s setProperty (the language change puts the tab back),
+    // so the engine's text being re-read after the rebuild jumped the window to Scrolling.
+    property int page: -1
     property var built: [false, false, false, false, false, false]
-    function show(i) { let b = built.slice(); b[i] = true; built = b }
+    function show(i) { if (i < 0) return; let b = built.slice(); b[i] = true; built = b }
     // Once the first page is on screen, the rest are built in the background, a slice
     // between frames, so the first visit to any tab shows a finished page at once.
     property bool preload: false
     Timer { interval: 250; running: win.visible && !win.preload; onTriggered: win.preload = true }
     onPageChanged: show(page)
-    Component.onCompleted: show(page)
+    Component.onCompleted: if (page < 0) page = App.engineError !== "" || (App.engineProblem.text || "") !== "" ? 0 : 2
 
     // Buttons are captured only while the pointer is over the "+" field on the Buttons page.
     onActiveChanged: {
@@ -81,7 +84,11 @@ ApplicationWindow {
                     activeFocusOnTab: true
                     Accessible.role: Accessible.PageTab
                     Accessible.name: win.pages[index].name
+                    Accessible.onPressAction: win.page = index
+                    border.color: Theme.accent; border.width: activeFocus ? 2 : 0
                     Keys.onSpacePressed: win.page = index
+                    Keys.onReturnPressed: win.page = index
+                    Keys.onEnterPressed: win.page = index
                     Image {
                         anchors.horizontalCenter: parent.horizontalCenter
                         y: 7
@@ -134,5 +141,11 @@ ApplicationWindow {
     Connections {
         target: App.buttons
         function onMessage(t) { toast.show(t) }
+    }
+    // What smooly has to say while its window is in front (a cursor pack it couldn't add,
+    // access it couldn't get) shows here; the tray only speaks when the window is not.
+    Connections {
+        target: App
+        function onNotify(t) { if (win.active) toast.show(t) }
     }
 }

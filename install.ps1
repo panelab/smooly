@@ -39,6 +39,16 @@ $name = "smooly-$version-setup.exe"
 $out = Join-Path $env:TEMP $name
 Say "Downloading $name"
 Invoke-WebRequest -UseBasicParsing "$gh/releases/download/v$version/$name" -OutFile $out
+# Checked against the published SHA-256 before it runs elevated.
+try {
+    $sum = (Invoke-WebRequest -UseBasicParsing "$gh/releases/download/v$version/$name.sha256").Content
+    if ($sum -is [byte[]]) { $sum = [Text.Encoding]::ASCII.GetString($sum) }
+    $want = ($sum -split '\s+')[0].ToLowerInvariant()
+} catch { $want = $null; Say "No checksum published for $($name): installing it unchecked" }
+if ($want) {
+    $got = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLowerInvariant()
+    if ($got -ne $want) { Remove-Item $out -ErrorAction SilentlyContinue; throw "checksum mismatch for $name" }
+}
 
 Say 'Installing'
 Get-Process smooly -ErrorAction SilentlyContinue | Stop-Process -Force
