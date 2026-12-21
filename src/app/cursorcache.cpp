@@ -1,5 +1,6 @@
 #include "cursorcache.h"
 #include "cursorbuild.h"
+#include "i18n.h"
 #include "store.h"
 
 #include <QCoreApplication>
@@ -122,7 +123,7 @@ Need need(const QString& theme) {
 
 bool unpack(const QByteArray& data, const Pack& p, const QString& outDir, QString* error) {
     auto fail = [error, &p](const QString& why) {
-        if (error) *error = QStringLiteral("The %1 cursors didn't download correctly (%2). Try again.").arg(p.name, why);
+        if (error) *error = T("The %1 cursors didn't download correctly (%2). Try again.").arg(p.name, why);
         return false;
     };
     if (data.size() != p.size) return fail(QStringLiteral("wrong size"));
@@ -207,9 +208,9 @@ bool prepare(const QString& theme, QString* error, const std::function<void(qint
     const QString errText = rep->errorString();
     rep->deleteLater();
     if (cancelled) { if (error) error->clear(); return false; }
-    if (tooBig) { if (error) *error = QStringLiteral("The %1 cursors didn't download correctly (too large). Try again.").arg(theme); return false; }
+    if (tooBig) { if (error) *error = T("The %1 cursors didn't download correctly (%2). Try again.").arg(theme, QStringLiteral("too large")); return false; }
     if (err != QNetworkReply::NoError) {
-        if (error) *error = QStringLiteral("Couldn't download the %1 cursors. Check the internet connection and pick it again. (%2)").arg(theme, errText);
+        if (error) *error = T("Couldn't download the %1 cursors. Check the internet connection and pick it again. (%2)").arg(theme, errText);
         return false;
     }
     if (!unpack(data, *p, dest, error)) return false;

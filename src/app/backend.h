@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <string>
 #include "engine.h"
 
 class Backend;
@@ -92,10 +93,13 @@ public:
     Q_INVOKABLE QStringList modeChoices() const;               // kExclModes, then "Use <profile>", then whole notch and smooth
     Q_INVOKABLE void setMode(int row, int choice);
     Q_INVOKABLE void remove(int row);
-    Q_INVOKABLE bool add(const QString& pattern, int mode = 0);
-    void reset() { beginResetModel(); endResetModel(); }
+    Q_INVOKABLE QString add(const QString& pattern, int mode = 0);   // "" or why not
+    void reset();
+    void resetIfChanged();                                     // only when the list or the profile names changed
 private:
     Backend* b_;
+    std::wstring shown_;                                       // what the rows were built from
+    std::wstring signature() const;
     int choiceFor(int mode, int profId) const;
 };
 
@@ -208,7 +212,7 @@ public:
     // Called by SettingsMap / models after they changed g_cfg / g_maps.
     void touched(bool structural = false);
     void buttonsTouched();
-    void suggestionClicked();
+    void suggestionClicked(const QString& shown);   // `shown`: the tray message that was clicked
 
 signals:
     void engineErrorChanged();
@@ -266,7 +270,7 @@ private:
     void setEngineError(const QString& e);
     void refreshProblem();
     void syncHealth();
-    std::wstring suggestPattern_; int suggestMode_ = 0;
+    std::wstring suggestPattern_; int suggestMode_ = 0; QString suggestText_;
     void saveNow();
     void onEngineSettingsChanged();
 };

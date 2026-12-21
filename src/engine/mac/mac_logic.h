@@ -6,6 +6,7 @@
 //   NotchOut   the same for "Scroll in whole notches" apps: whole line events only
 //   FramePacer when each frame of a glide goes out, against the display's vsync
 //   linkPeriod / IdleGrace / displayAt  the frame loop's period, idle frames and refresh rate
+//   ClickCount the click count a replayed native click carries
 //   pickMap    which BtnMap a press belongs to
 //   HoverCache when to ask again which window the pointer is over; rulePid: whose rules apply
 //   gestSlot   which flick slot a Gesture drag lands in
@@ -184,6 +185,12 @@ struct FramePacer {
         return true;
     }
     void ran(double slot) { last = slot; locked = true; }
+    // The period the link last ticked at while its slot is known, else `nominal`. A ProMotion
+    // panel held at 60 Hz (Low Power Mode) ticks at half its top rate; pacing begin() by the
+    // top rate would forget the slot at the start of every glide.
+    double period(double now, double nominal) const {
+        return anchorP > 0.0 && now >= anchorAt && now - anchorAt < kKeepMs ? anchorP : nominal;
+    }
     // A vsync at `g`, period `p`. Returns the slot of the next frame (it may be `now` or
     // just past: run it at once) and the time that frame steps the physics by in *dt.
     double next(double g, double p, double now, double* dt) {
@@ -227,9 +234,11 @@ private:
 // The period a display link reports for a vsync, made safe to pace by. A CADisplayLink's
 // targetTimestamp - timestamp is 0 or wild on the first callback after a resume and when the
 // screen sleeps; a CVDisplayLink's period is 0 while it has no timing. Anything outside 24 to
-// 250 Hz is taken as a glitch and the display's own rate (`nominal`, ms) stands in for it.
+// 500 Hz is taken as a glitch and the display's own rate (`nominal`, ms) stands in for it.
 // A real change (a ProMotion panel held at 60 in Low Power Mode) is inside the range and kept.
-static const double kLinkMinMs = 1000.0 / 250.0, kLinkMaxMs = 1000.0 / 24.0;
+// The top is past every Mac-attached panel (360 Hz): a real 2.8 ms period swapped for the
+// clamped 4.2 ms put every slot after the next vsync, which moved it again, so no frame ran.
+static const double kLinkMinMs = 1000.0 / 500.0, kLinkMaxMs = 1000.0 / 24.0;
 inline double linkPeriod(double reported, double nominal) {
     if (std::isfinite(reported) && reported >= kLinkMinMs && reported <= kLinkMaxMs) return reported;
     return nominal > 0.0 ? nominal : 1000.0 / 60.0;
@@ -264,6 +273,22 @@ inline double screenHz(double maxFps, double modeHz) {
     return frameHz(maxFps >= 1.0 ? maxFps : modeHz, 60.0);
 }
 struct DisplayRate { uint32_t id = 0; PxRect b; double hz = 60.0; };
+
+// The click count a replayed click carries (kCGMouseEventClickState). A click of the same
+// button within the double-click interval and a few px of the last counts on, as the window
+// server counts real ones, so apps see double and triple clicks.
+static const double kClickSlopPx = 4.0;
+struct ClickCount {
+    int btn = -1, n = 0;
+    double at = 0.0, x = 0.0, y = 0.0;
+    int next(int b, double now, double px, double py, double intervalMs) {
+        const bool on = b == btn && n > 0 && now >= at && now - at <= intervalMs
+                        && std::fabs(px - x) <= kClickSlopPx && std::fabs(py - y) <= kClickSlopPx;
+        n = on ? n + 1 : 1;
+        btn = b; at = now; x = px; y = py;
+        return n;
+    }
+};
 // The display containing (x, y), global display coordinates; null if none does.
 inline const DisplayRate* displayAt(const std::vector<DisplayRate>& ds, double x, double y) {
     for (const DisplayRate& d : ds) if (d.b.has(x, y)) return &d;

@@ -22,6 +22,7 @@ extern "C" {
 #include <hidpi.h>
 }
 #include <tlhelp32.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -88,7 +89,15 @@ static bool vendorRunning() {                                 // Logitech's own 
     return hit;
 }
 
+// A held control on a device that goes away (unplugged, link lost, rescan) never reports
+// its release: say so here, or its press stays held (Ctrl, Precision, auto-click).
+static void releaseHeld(Dev& d) {
+    if (d.thumbDown) { d.thumbDown = false; if (g_hooks.button) g_hooks.button(8, false); }
+    if (d.modeDown)  { d.modeDown = false;  if (g_hooks.button) g_hooks.button(9, false); }
+}
+
 static void closePorts() {
+    for (auto& p : g_ports) for (auto& d : p.devs) releaseHeld(d);
     for (auto& p : g_ports)
         for (auto& c : p.cols) {
             if (c.h != INVALID_HANDLE_VALUE) {
@@ -304,7 +313,8 @@ static void onReport(Port& p, const BYTE* r, int n) {
     }
     // Receiver: a paired device connected or woke up. Its diverts are gone; set them again.
     if (r[0] == 0x10 && r[2] == 0x41 && r[1] >= 1 && r[1] <= 6) {
-        if (!(r[4] & 0x40)) p.retryAt[r[1]] = nowMs() + 1200;
+        if (!(r[4] & 0x40)) { p.retryAt[r[1]] = nowMs() + 1200; SetEvent(g_ctl); }   // the main loop times the retry
+        else for (auto& d : p.devs) if (d.idx == r[1]) releaseHeld(d);   // link lost
         return;
     }
     // Diverted buttons: the controls held down right now, up to four.
@@ -347,11 +357,16 @@ static void threadMain() {
         if (g_apply.exchange(false))
             for (auto& p : g_ports) for (auto& d : p.devs) applyDevice(p, d);
         ULONGLONG now = nowMs();
+        DWORD wait = INFINITE;                       // idle: sleep until a report, a request or a retry is due
         for (auto& p : g_ports)
             for (BYTE i = 1; i <= 6; i++)
                 if (p.retryAt[i] && now >= p.retryAt[i]) { p.retryAt[i] = 0; initDevice(p, i); }
+        now = nowMs();
+        for (auto& p : g_ports)
+            for (BYTE i = 1; i <= 6; i++)
+                if (p.retryAt[i]) wait = std::min<DWORD>(wait, p.retryAt[i] > now ? (DWORD)(p.retryAt[i] - now) : 0);
         if (g_ports.empty()) { WaitForSingleObject(g_ctl, INFINITE); continue; }
-        pump(1000, nullptr, true);
+        pump(wait, nullptr, true);
         if (WaitForSingleObject(g_ctl, 0) == WAIT_OBJECT_0) continue;
     }
     undivertAll();

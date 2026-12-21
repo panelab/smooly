@@ -62,7 +62,12 @@ namespace smooly { void migrateLegacyLinuxConfig(); }   // src/engine/linux: imp
 
 static QString instanceName() {
     QString user = qEnvironmentVariable("USER", qEnvironmentVariable("USERNAME"));
-    return QStringLiteral("smooly-") + user;
+    QString name = QStringLiteral("smooly-") + user;
+    // A copy on a throwaway SMOOLY_HOME (tests, screenshots) is its own instance: it must
+    // never hand off to, or replace, the copy running on the real settings.
+    const QByteArray home = qgetenv("SMOOLY_HOME");
+    if (!home.isEmpty()) name += QLatin1Char('-') + QString::number(qHash(home), 16);
+    return name;
 }
 
 // ---- single instance --------------------------------------------------------------------
@@ -315,7 +320,8 @@ public:
         connect(b_, &Backend::languageChanged, this, [this] { applyLanguage(); }, Qt::QueuedConnection);
         connect(b_, &Backend::showSettingsRequested, this, [this] { showWindow(); });
         connect(b_, &Backend::notify, this, [this](const QString& t) {
-            if (tray_ && QSystemTrayIcon::supportsMessages()) tray_->showMessage(QStringLiteral("smooly"), t, QSystemTrayIcon::NoIcon, 6000);
+            if (win_ && win_->isActive()) return;   // the window shows it as a notice (Main.qml)
+            if (tray_ && QSystemTrayIcon::supportsMessages()) { lastTrayMsg_ = t; tray_->showMessage(QStringLiteral("smooly"), t, QSystemTrayIcon::NoIcon, 6000); }
         });
         connect(b_, &Backend::masterChanged, this, [this] { syncTray(); });
         connect(b_, &Backend::profilesChanged, this, [this] { rebuildProfileMenu(); });
@@ -350,12 +356,15 @@ public:
     }
     bool quitting_ = false;
 #endif
+    QString lastTrayMsg_;
+    QActionGroup* profGroup_ = nullptr;   // the tray's profile choices (owned by profMenu_)   // the tray message on screen, so a click on it is read as that one
 
     // A newer version was installed under us: restart into it now if the window is closed,
     // else say so and restart as soon as it closes.
     void updateReady() {
         restartPending_ = true;
         if (!win_ || !win_->isVisible()) { QCoreApplication::exit(kRestartCode); return; }
+        lastTrayMsg_.clear();
         if (tray_ && QSystemTrayIcon::supportsMessages())
             tray_->showMessage(T("smooly was updated"),
                                T("Restart to finish updating: smooly restarts into the new version when you close this window."),
@@ -377,7 +386,7 @@ public:
             qml_->rootContext()->setContextProperty(QStringLiteral("App"), b_);
             qml_->rootContext()->setContextProperty(QStringLiteral("S"), b_->settings());
             qml_->load(QUrl(QStringLiteral("qrc:/qt/qml/Smooly/qml/Main.qml")));
-            if (qml_->rootObjects().isEmpty()) return;
+            if (qml_->rootObjects().isEmpty()) { qml_->deleteLater(); qml_ = nullptr; return; }   // the next open tries again
             win_ = qobject_cast<QQuickWindow*>(qml_->rootObjects().first());
             if (win_) {
 #ifdef Q_OS_MACOS
@@ -406,7 +415,7 @@ public:
                     if (!v) {
                         b_->setCapturing(false); b_->setWindowInFront(false);
                         if (restartPending_) { QCoreApplication::exit(kRestartCode); return; }
-                        if (tray_) unload_.start();
+                        unload_.start();   // with or without a tray: opening again reloads it
                     }
                 });
                 connect(win_, &QQuickWindow::activeChanged, this, [this] { b_->setWindowInFront(win_ && win_->isActive()); });
@@ -620,7 +629,7 @@ private:
             (void)r;
 #endif
         });
-        connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] { b_->suggestionClicked(); });
+        connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] { b_->suggestionClicked(lastTrayMsg_); });
         tray_->show();
     }
 
@@ -664,13 +673,19 @@ private:
         if (!qml_) return;
         const bool shown = win_ && win_->isVisible();
         const QPoint at = win_ ? win_->position() : QPoint();
+        const QSize size = win_ ? win_->size() : QSize();          // a resized window keeps its size
+        const QVariant page = win_ ? win_->property("page") : QVariant();   // the tab the language was changed on
         if (win_) win_->hide();
         win_ = nullptr;
         unload_.stop();
         qml_->deleteLater(); qml_ = nullptr;
         if (!shown) return;
         showWindow();
-        if (win_) win_->setPosition(at);
+        if (win_) {
+            if (size.isValid()) win_->resize(size);
+            win_->setPosition(at);
+            if (page.isValid()) win_->setProperty("page", page);
+        }
     }
 
     // The tray icon with an amber "!" badge: smooly runs but can't do its job.
@@ -706,7 +721,9 @@ private:
         buttonsOn_->setEnabled(on); scrollOn_->setEnabled(on);   // both follow the master switch
         QString fa = b_->frontApp();
         ignore_->setVisible(!fa.isEmpty());
-        ignore_->setText(T("Ignore %1").arg(b_->frontAppName()));
+        // Runs on every focus change: on Linux each set is a D-Bus signal to the panel.
+        const QString ignoreText = T("Ignore %1").arg(b_->frontAppName());
+        if (ignore_->text() != ignoreText) ignore_->setText(ignoreText);
         QString tip = QStringLiteral("smooly");
         const bool trouble = !b_->trouble().isEmpty();
         if (trouble != troubleShown_) {
@@ -716,7 +733,7 @@ private:
         if (trouble) tip = T("smooly: can't reach your mouse. Open smooly to fix it.");
         else if (!on) tip = T("smooly (paused)");
         else if (b_->activeProfile() > 0) tip = T("smooly: %1 profile").arg(b_->profiles().value(b_->activeProfile()));
-        tray_->setToolTip(tip);
+        if (tray_->toolTip() != tip) tray_->setToolTip(tip);
     }
 
     void rebuildProfileMenu() {
@@ -724,7 +741,10 @@ private:
         profMenu_->clear();
         QStringList ps = b_->profiles();
         profMenu_->menuAction()->setVisible(ps.size() > 1);
-        auto* g = new QActionGroup(profMenu_);
+        // clear() deletes the actions, not their group: this runs on every profile swap
+        // (each focus change between apps with their own profile), so reuse one group.
+        delete profGroup_;
+        auto* g = profGroup_ = new QActionGroup(profMenu_);
         int pin = b_->pinnedProfile();
         QAction* follow = profMenu_->addAction(T("Follow the Apps list"));
         follow->setCheckable(true); follow->setChecked(pin < 0); g->addAction(follow);
@@ -814,7 +834,10 @@ int main(int argc, char* argv[]) {
 
     QLocalServer::removeServer(instanceName());
     QLocalServer server;
-    server.listen(instanceName());
+    server.setSocketOptions(QLocalServer::UserAccessOption);   // other users can't connect, or hold the name
+    if (!server.listen(instanceName()))
+        std::fprintf(stderr, "smooly: can't listen on %s (%s); a second start won't find this copy\n",
+                     qPrintable(instanceName()), qPrintable(server.errorString()));
     QObject::connect(&server, &QLocalServer::newConnection, [&] {
         while (QLocalSocket* s = server.nextPendingConnection()) {
             s->write(kHello + QCoreApplication::applicationVersion().toUtf8() + '\n');   // lets a second copy compare versions

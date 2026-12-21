@@ -153,23 +153,20 @@ private:
     // one thread that changes kbds_: it reads the list without a lock. The frame thread
     // samples with sampleMods() before taking coreMx_ and passes the result to tick().
     int mods() override {
-        int m = actions_ ? actions_->heldMods() : 0;
-        for (int fd : kbds_) m |= keyboardMods(fd);
-        return m;
+        const int m = actions_ ? actions_->heldMods() : 0;
+        return m | kbdMods([this] { int k = 0; for (int fd : kbds_) k |= keyboardMods(fd); return k; });
     }
     void shake(double holdMs) override { pass_->shakeMs = std::max(pass_->shakeMs, holdMs); }
-    void captured(int code) override { if (pass_->ncap < 8) pass_->captured[pass_->ncap++] = code; }
-    void notify(const std::wstring& t) override { pass_->note = t; pass_->hasNote = true; }
+    void captured(int code) override { Cmd c; c.kind = Cmd::Captured; c.a = code; pass_->cmds.push_back(std::move(c)); }
+    void notify(const std::wstring& t) override { Cmd c; c.kind = Cmd::Notify; c.text = t; pass_->cmds.push_back(std::move(c)); }
 
     // What one locked pass through Core produced (Host calls), delivered after the lock.
     struct Pass {
         OutBatch out;
-        std::vector<Cmd> cmds;
-        int captured[8]; int ncap = 0;
-        std::wstring note; bool hasNote = false;
+        std::vector<Cmd> cmds;          // with the app callbacks (Captured, Notify): the action thread makes them, in order
         double shakeMs = 0.0;
         Pass() { cmds.reserve(16); }
-        void clear() { out.clear(); cmds.clear(); ncap = 0; hasNote = false; shakeMs = 0.0; }
+        void clear() { out.clear(); cmds.clear(); shakeMs = 0.0; }
     };
     // Holds coreMx_ for one pass. On the way out it takes outMx_ before letting go of
     // coreMx_ and makes the uinput writes after: the other real-time thread can run Core
@@ -195,6 +192,19 @@ private:
     void enqueue(Cmd&& c);
     void shakeNow(double holdMs);
     int sampleMods();
+    // Keyboard modifiers, cached for kModsFreshNs: a spinning hi-res wheel asked every
+    // keyboard node (one EVIOCGKEY each) per event. Shared by the input and frame threads.
+    // (sample time ns << 4) | mods, 0 = none.
+    static constexpr int64_t kModsFreshNs = 2000000;
+    std::atomic<uint64_t> kbdMods_{0};
+    template <class Ask> int kbdMods(Ask&& ask) {
+        const int64_t now = monoNs();
+        const uint64_t c = kbdMods_.load(std::memory_order_relaxed);
+        if (c && now - (int64_t)(c >> 4) < kModsFreshNs) return (int)(c & 15);
+        const int m = ask();
+        kbdMods_.store(((uint64_t)now << 4) | (uint64_t)(m & 15), std::memory_order_relaxed);
+        return m;
+    }
 
     // ---- state ----
     EngineEvents ev_;
@@ -276,6 +286,7 @@ private:
     std::atomic<bool> workerStop_{false};       // set once everything left to release is queued
     std::mutex stopMx_; std::condition_variable stopCv_;
     std::atomic<int> hyprFd_{-1};
+    std::mutex hyprFdMx_;                       // stop() shuts the socket down; the thread closes it: never a reused number
     std::unique_ptr<X11Focus> x11focus_;
 
     // Shake to locate (Hyprland). fxUntil_: stay big until then (monotonic ms, 0: not
@@ -320,7 +331,9 @@ private:
 // ---- Core passes ----------------------------------------------------------------------
 void LinuxEngine::emit(bool kbd, const input_event* ev, int n) {
     if (pass_->out.add(kbd, ev, n)) return;
-    // Full (a long burst in one read): send what is queued first, so the order holds.
+    // Full (a long burst in one read): send what is queued first, so the order holds. outMx_
+    // as in deliver(): a pass another thread is still writing goes out before this.
+    std::lock_guard<PiMutex> order(outMx_);
     pass_->out.each([&](bool k, const input_event* e, int m) { k ? out_->keyboard(e, m) : out_->pointer(e, m); });
     pass_->out.clear();
     if (!pass_->out.add(kbd, ev, n)) kbd ? out_->keyboard(ev, n) : out_->pointer(ev, n);
@@ -335,18 +348,19 @@ void LinuxEngine::deliver(std::unique_lock<PiMutex>& core, Pass& p) {
         core.unlock();
     }
     for (Cmd& c : p.cmds) enqueue(std::move(c));
-    for (int i = 0; i < p.ncap; i++) if (ev_.captured) ev_.captured(p.captured[i]);
-    if (p.hasNote && ev_.notify) ev_.notify(p.note);
     if (p.shakeMs > 0.0) shakeNow(p.shakeMs);
 }
 
 // Frame thread, outside coreMx_. kbMx_ keeps a keyboard the input thread is detaching
 // from being asked after it closed.
 int LinuxEngine::sampleMods() {
-    int m = actions_ ? actions_->heldMods() : 0;
-    std::lock_guard<std::mutex> lk(kbMx_);
-    for (int fd : kbds_) m |= keyboardMods(fd);
-    return m;
+    const int m = actions_ ? actions_->heldMods() : 0;
+    return m | kbdMods([this] {
+        std::lock_guard<std::mutex> lk(kbMx_);
+        int k = 0;
+        for (int fd : kbds_) k |= keyboardMods(fd);
+        return k;
+    });
 }
 
 // ---- start / stop ---------------------------------------------------------------------
@@ -432,27 +446,30 @@ void LinuxEngine::stop() {
     if (aux_.joinable()) aux_.join();
     signalFd(stopfd_);
     if (input_.joinable()) input_.join();
-    { Pass p; CoreLock(*this, p)->reset(); }      // queues the release of anything held
+    { Pass p; CoreLock cl(*this, p); cl->reset(); cl->forgetDevices(); }   // queues the release of anything held
     signalFd(framefd_);
     if (frame_.joinable()) frame_.join();
+    // The releases are out: hand the mice back now. Nobody reads them from here on, and the
+    // joins below can wait up to a second or two (a Hyprland request, a theme build), which
+    // froze the pointer for that long on every Retry and quit.
+    {
+        std::lock_guard<PiMutex> lk(devMx_);
+        for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
+        devs_.clear();
+    }
     workerStop_ = true;                     // everything to release is queued now
     signalFd(qfd_);
     if (worker_.joinable()) worker_.join();
     workerStop_ = false;
     if (actions_) actions_->releaseHeld();
     { std::lock_guard<std::mutex> lk(stopMx_); } stopCv_.notify_all();
-    if (int fd = hyprFd_.load(); fd >= 0) ::shutdown(fd, SHUT_RDWR);
+    { std::lock_guard<std::mutex> lk(hyprFdMx_); if (int fd = hyprFd_.load(); fd >= 0) ::shutdown(fd, SHUT_RDWR); }
     if (hyprThr_.joinable()) hyprThr_.join();
     { std::lock_guard<std::mutex> lk(fxMx_); } fxCv_.notify_all();
     if (effect_.joinable()) effect_.join();
     if (x11focus_) x11focus_->stop();
     if (x11_.joinable()) x11_.join();
     x11focus_.reset();
-    {
-        std::lock_guard<PiMutex> lk(devMx_);
-        for (auto& d : devs_) if (d->fd >= 0) { if (d->grabbed) ioctl(d->fd, EVIOCGRAB, 0); ::close(d->fd); }
-        devs_.clear();
-    }
     { std::lock_guard<std::mutex> lk(kbMx_); kbds_.clear(); }
     {
         std::lock_guard<PiMutex> lk(hpMx_);                // discovered but never attached
@@ -558,23 +575,26 @@ LinuxEngine::HpRes LinuxEngine::attach(std::unique_ptr<Dev> d) {
     for (auto& x : devs_) if (x->path == d->path) { r.closeFd = d->fd; r.mouse = false; return r; }
     const int fd = d->fd;
     epoll_event e{}; e.data.ptr = d.get();
-    if (d->want && ioctl(fd, EVIOCGRAB, 1) == 0) {
+    const bool grab = d->want && ioctl(fd, EVIOCGRAB, 1) == 0;
+    const bool busy = d->want && !grab && errno == EBUSY;   // another program grabbed it first: say so, don't just pass it by
+    if (grab) {
         d->grabbed = true;
         int clk = CLOCK_MONOTONIC;
         d->monoClock = (ioctl(fd, EVIOCSCLOCKID, &clk) == 0);
         e.events = EPOLLIN;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
     } else if (d->caps.keyboard) {
+        r.busy = busy;                        // a mouse + keyboard node: still the busy mouse it is
         // Never read: only asked for its modifier state. Registered with no events so
         // epoll still reports its unplug (EPOLLHUP) while typing wakes nothing.
         e.events = 0;
         epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &e);
     } else if (fd >= 0) {
-        r.busy = errno == EBUSY;              // another program grabbed it first: say so, don't just pass it by
+        r.busy = busy;
         r.closeFd = fd; d->fd = -1;           // a mouse we leave alone: listed, not driven
     }
     r.grabbed = d->grabbed;
-    if (d->caps.keyboard && d->fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.push_back(d->fd); }
+    if (d->caps.keyboard && d->fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.push_back(d->fd); kbdMods_ = 0; }
     std::lock_guard<PiMutex> lk(devMx_);
     devs_.push_back(std::move(d));
     return r;
@@ -585,7 +605,7 @@ LinuxEngine::HpRes LinuxEngine::detach(Dev* d) {
     HpRes r; r.path = d->path; r.name = d->caps.name; r.mouse = d->caps.mouse; r.grabbed = d->grabbed; r.removed = true;
     const uint32_t devId = d->id;
     const int fd = d->fd;
-    if (fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end()); }
+    if (fd >= 0) { std::lock_guard<std::mutex> lk(kbMx_); kbds_.erase(std::remove(kbds_.begin(), kbds_.end(), fd), kbds_.end()); kbdMods_ = 0; }
     {
         std::lock_guard<PiMutex> lk(devMx_);           // out of the lists first, so nobody asks a closed fd
         devs_.erase(std::remove_if(devs_.begin(), devs_.end(), [d](const std::unique_ptr<Dev>& p) { return p.get() == d; }), devs_.end());
@@ -842,10 +862,23 @@ bool LinuxEngine::readDevice(Dev* d) {
             // readNow (same clock as tick) while passing kernel monotonic evMs for motion velocity.
             CoreLock core(*this, inPass_);
             for (int i = 0; i < n; i++) {
-                if (!d->rd.feed(buf[i])) continue;
+                const bool done = d->rd.feed(buf[i]);
+                if (d->rd.resync) {                      // events were lost: one of them may be a release
+                    d->rd.resync = false;
+                    unsigned long keys[KEY_CNT / (8 * sizeof(long)) + 1] = {};
+                    if (ioctl(d->fd, EVIOCGKEY(sizeof keys), keys) >= 0) {
+                        auto down = [&keys](int code) { return (keys[code / (8 * sizeof(long))] >> (code % (8 * sizeof(long)))) & 1UL; };
+                        core->resyncButtons(d->id, down, readNow);
+                    }
+                }
+                if (!done) continue;
                 // The mouse in use decides the device profile.
                 int prof = d->prof.load(std::memory_order_relaxed);
-                if (prof != curDevProf_) { curDevProf_ = prof; Cmd c; c.kind = Cmd::DevRule; c.a = prof; inPass_.cmds.push_back(std::move(c)); }
+                if (prof != curDevProf_) {
+                    curDevProf_ = prof;
+                    core->useDevProfile(prof);           // this report already runs on the new mouse's settings
+                    Cmd c; c.kind = Cmd::DevRule; c.a = prof; inPass_.cmds.push_back(std::move(c));
+                }
                 double ts = readNow;
                 if (d->monoClock && (buf[i].time.tv_sec != 0 || buf[i].time.tv_usec != 0)) {
                     const double evMs = buf[i].time.tv_sec * 1e3 + buf[i].time.tv_usec / 1e3;
@@ -965,6 +998,11 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
     default: break;
     }
     if (stopping) return;
+    switch (c.kind) {                          // app callbacks: off the real-time threads
+    case Cmd::Captured: if (ev_.captured) ev_.captured(c.a); return;
+    case Cmd::Notify: if (ev_.notify) ev_.notify(c.text); return;
+    default: break;
+    }
     switch (c.kind) {
     case Cmd::Act: actions_->perform(c.a, c.b, c.text); break;
     case Cmd::BtnDown: actions_->button(c.a, true); break;
@@ -982,7 +1020,8 @@ void LinuxEngine::execute(Cmd& c, bool stopping) {
     case Cmd::DevRule: {                                       // the mouse in use asks for a profile
         bool swapped;
         { std::lock_guard<std::mutex> lk(g_mutex); g_rules.dev = c.a; swapped = SwapProfile(g_rules.wanted()); }
-        if (swapped) { refreshSnapshot(); if (ev_.profileChanged) ev_.profileChanged(); }
+        refreshSnapshot();   // even unswapped: Core may have run ahead on a ready copy that the rules overrule
+        if (swapped && ev_.profileChanged) ev_.profileChanged();
         break;
     }
     default: break;
@@ -997,10 +1036,20 @@ void LinuxEngine::refreshSnapshot() {
         for (auto& d : devs_) if (d->caps.mouse) names.emplace_back(d.get(), fromUtf8(d->caps.name));
     }
     Config c; std::vector<BtnMap> m; std::vector<int> profs;
+    std::vector<Core::DevProfile> dp; bool decides;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         c = g_cfg; m = g_maps;
         for (auto& n : names) profs.push_back(deviceProfileFor(g_cfg, n.second));
+        decides = g_rules.pin < 0 && !g_rules.uiFront && g_rules.fg < 0;
+        for (int p : profs) {
+            if (!decides || std::any_of(dp.begin(), dp.end(), [p](const Core::DevProfile& e) { return e.prof == p; })) continue;
+            int k = p < 0 || p >= (int)g_profiles.size() ? 0 : p;   // no device rule: the main profile
+            Core::DevProfile e; e.prof = p; e.valid = true;
+            if (k == g_activeProf) { e.cfg = g_cfg; e.maps = g_maps; }
+            else { e.cfg = g_profiles[k].cfg; copyGlobals(e.cfg, g_cfg); e.maps = g_profiles[k].maps; }
+            dp.push_back(std::move(e));
+        }
     }
     {
         std::lock_guard<PiMutex> lk(devMx_);     // a device may have gone meanwhile: only touch live ones
@@ -1017,8 +1066,8 @@ void LinuxEngine::refreshSnapshot() {
     // Shake to locate needs Hyprland's IPC. Elsewhere the effect thread doesn't exist, so
     // Core shouldn't spend a reversal count on every move for it (the setting defaults to
     // on, and the app hides it where it can't run).
-    if (!hyprland_) c.shake = 0;
-    { Pass p; CoreLock(*this, p)->swapSettings(c, m); }
+    if (!hyprland_) { c.shake = 0; for (auto& e : dp) e.cfg.shake = 0; }
+    { Pass p; CoreLock cl(*this, p); cl->swapSettings(c, m); cl->swapDevProfiles(dp, decides); }
     // c and m hold the old settings now: freed here, after the lock.
 }
 
@@ -1065,7 +1114,7 @@ void LinuxEngine::hyprLoop() {
         monsStale_ = true; signalFd(auxfd_);     // Hyprland may have restarted with other monitors
         int fd = hypr::connectEvents();
         if (fd >= 0) {
-            hyprFd_ = fd;
+            { std::lock_guard<std::mutex> lk(hyprFdMx_); hyprFd_ = fd; }
             if (!running_) ::shutdown(fd, SHUT_RDWR);
             backoff = 1000;
             std::string pending;
@@ -1090,7 +1139,7 @@ void LinuxEngine::hyprLoop() {
                     }
                 }
             }
-            hyprFd_ = -1;
+            { std::lock_guard<std::mutex> lk(hyprFdMx_); hyprFd_ = -1; }
             ::close(fd);
         }
         if (waitStop(backoff)) break;            // Hyprland restarting: reconnect, backing off

@@ -26,14 +26,21 @@ foreach(t linux_keys_test linux_core_test linux_loopback_test linux_access_test 
   target_compile_options(${t} PRIVATE -Wall -Wextra)
 endforeach()
 
-# The app's Linux cursor themes (renders the bundled SVGs into XCursor files).
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Svg)
-add_executable(linux_cursors_test cursors_test.cpp ${PROJECT_SOURCE_DIR}/src/app/cursors_linux.cpp)
-target_include_directories(linux_cursors_test PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
-target_compile_definitions(linux_cursors_test PRIVATE SMOOLY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(linux_cursors_test PRIVATE smooly_core Qt6::Core Qt6::Gui Qt6::Svg)
-add_test(NAME linux_cursors COMMAND linux_cursors_test)
-set_tests_properties(linux_cursors PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+# The app's Linux cursor themes (renders the bundled SVGs into XCursor files). Needs Qt,
+# which a build without the app may lack.
+if(SMOOLY_BUILD_APP)
+  find_package(Qt6 REQUIRED COMPONENTS Core Gui Svg)
+else()
+  find_package(Qt6 QUIET COMPONENTS Core Gui Svg)
+endif()
+if(Qt6_FOUND)
+  add_executable(linux_cursors_test cursors_test.cpp ${PROJECT_SOURCE_DIR}/src/app/cursors_linux.cpp)
+  target_include_directories(linux_cursors_test PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
+  target_compile_definitions(linux_cursors_test PRIVATE SMOOLY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  target_link_libraries(linux_cursors_test PRIVATE smooly_core Qt6::Core Qt6::Gui Qt6::Svg)
+  add_test(NAME linux_cursors COMMAND linux_cursors_test)
+  set_tests_properties(linux_cursors PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+endif()
 
 add_executable(linux_shakecursor_test shakecursor_test.cpp)
 target_link_libraries(linux_shakecursor_test PRIVATE smooly_engine_linux ${CMAKE_DL_LIBS})

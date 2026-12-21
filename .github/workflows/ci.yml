@@ -32,13 +32,16 @@ jobs:
       - name: Translations cover every string
         run: python3 tools/i18n.py --check
       - name: UI smoke test (every page, stress table, idle frames)
+        shell: bash   # -o pipefail: a crash or timeout piped into tee fails the step
         run: |
           cmake -S . -B build-ui -G Ninja -DSMOOLY_STUB_ENGINE=ON -DSMOOLY_BUILD_TESTS=OFF
           cmake --build build-ui
-          export SMOOLY_HOME=$RUNNER_TEMP/smooly-home SMOOLY_SHOT_DIR=$RUNNER_TEMP/shots SMOOLY_BENCH=1
-          timeout 120 xvfb-run -a -s "-screen 0 1600x1200x24" build-ui/src/app/smooly 2>&1 | tee ui.log
+          export SMOOLY_HOME=$RUNNER_TEMP/smooly-home SMOOLY_SHOT_DIR=$RUNNER_TEMP/shots QT_FORCE_STDERR_LOGGING=1
+          SMOOLY_BENCH=1 timeout 120 xvfb-run -a -s "-screen 0 1600x1200x24" build-ui/src/app/smooly 2>&1 | tee ui.log
           test -f $RUNNER_TEMP/shots/bench-buttons.png
-          grep -q "idle frames in 2 s: 0" ui.log || true
+          # The bench quits before the idle count, so that needs a run of its own.
+          timeout 120 xvfb-run -a -s "-screen 0 1600x1200x24" build-ui/src/app/smooly 2>&1 | tee ui-idle.log
+          grep -q "idle frames in 2 s: 0" ui-idle.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -62,7 +65,7 @@ jobs:
           $errs = $null
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errs) | Out-Null
           if ($errs) { $errs; exit 1 }
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - name: nix build (flake, NixOS module)
         run: |
           nix flake check --no-build
@@ -100,8 +103,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: jurplel/install-qt-action@v4
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
           arch: win64_msvc2022_64
@@ -152,7 +155,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.10.1'   # 6.8 links AGL, which current Xcode no longer ships
           cache: true

@@ -6,6 +6,7 @@
 #include "ini.h"
 #include "rt.h"
 #include "check.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
@@ -246,6 +247,48 @@ static void testSlowPrecise() {
     const long slowOff = run(0, 400), slowOn = run(1, 400), fastOn = run(1, 40), fastOff = run(0, 40);
     CHECK(slowOn > 0 && slowOn * 2 < slowOff);                  // slow turns: well under half the distance
     CHECK(fastOn * 10 > fastOff * 6);                           // quick notches: only the first is precise
+}
+
+// Wheel timing reads the report's event time: two reports read in one read() call are
+// their real interval apart, not 0 ms (which acceleration took as a very fast spin).
+// A mouse with its own device profile: the report that switches mice already runs on that
+// profile's settings, from the ready copy, once; with an app rule in charge nothing changes.
+static void testDevProfile() {
+    FakeHost h; Core core(h);
+    core.setSettings(baseCfg(), {});
+    auto ready = [](bool decides, Core& c) {
+        std::vector<Core::DevProfile> v(1);
+        v[0].prof = 2; v[0].valid = true; v[0].cfg = baseCfg(); v[0].cfg.speedPx = 400;
+        c.swapDevProfiles(v, decides);
+    };
+    ready(true, core);
+    CHECK(core.useDevProfile(2));
+    CHECK(core.cfg().speedPx == 400);
+    CHECK(!core.useDevProfile(2));            // used up until the next snapshot
+    CHECK(!core.useDevProfile(5));            // nothing ready for that one
+    FakeHost h2; Core c2(h2);
+    c2.setSettings(baseCfg(), {});
+    ready(false, c2);
+    CHECK(!c2.useDevProfile(2));
+    CHECK(c2.cfg().speedPx == 150);
+}
+
+static void testWheelEventTime() {
+    auto run = [](bool sameRead) {
+        Config c = baseCfg(); c.accelAmt = 10;
+        FakeHost h; Core core(h); core.setSettings(c, {});
+        double t = 1000;
+        for (int i = 0; i < 6; i++) {
+            Report a = wheel(120), b = wheel(120);
+            a.evMs = t; b.evMs = t + 12;
+            core.onReport(a, sameRead ? t + 12 : t);
+            core.onReport(b, t + 12);
+            t = frames(core, t + 12, t + 24);
+        }
+        frames(core, t, t + 3000);
+        return h.hi;
+    };
+    CHECK_EQ(run(true), run(false));
 }
 
 // Zoom is Ctrl + wheel over two virtual devices: Ctrl must be down a moment before the
@@ -594,7 +637,38 @@ static void testButtons() {
         core.onReport(button(BTN_MIDDLE, 1), 0); core.onReport(button(BTN_MIDDLE, 0), 50);
         core.onReport(button(BTN_MIDDLE, 1), 60); core.onReport(button(BTN_MIDDLE, 0), 70);   // chatter
         core.onReport(button(BTN_MIDDLE, 1), 200); core.onReport(button(BTN_MIDDLE, 0), 260);
+        frames(core, 260, 400);
         CHECK_EQ((int)h.keys.size(), 4);
+        CHECK(!core.busy());
+    }
+    {   // Debounce, bouncing as it is pressed (down, up, down, held): the app sees one press
+        // held until the real release, never a click and a lost drag.
+        FakeHost h; Core core(h);
+        Config c = baseCfg(); c.debounce = 1;                // 35 ms
+        core.setSettings(c, {});
+        core.onReport(button(BTN_LEFT, 1), 0);
+        CHECK_EQ((int)h.keys.size(), 1);                     // the press goes out at once
+        core.onReport(button(BTN_LEFT, 0), 3);
+        const double wait = core.tick(3, 8.3);
+        CHECK(wait > 0.0 && wait <= 35.0);                   // the frame thread wakes for the held-back release
+        core.onReport(button(BTN_LEFT, 1), 6);               // bounce
+        frames(core, 6, 300);
+        CHECK_EQ((int)h.keys.size(), 1);                     // still held for the app
+        core.onReport(button(BTN_LEFT, 0), 300);
+        core.tick(320, 8.3);
+        CHECK_EQ((int)h.keys.size(), 1);                     // the release waits out the window...
+        core.tick(336, 8.3);
+        CHECK_EQ((int)h.keys.size(), 2);                     // ...then goes out
+        CHECK(h.keys.back().code == BTN_LEFT && h.keys.back().value == 0);
+        CHECK(std::isinf(core.tick(340, 8.3)));
+        core.onReport(button(BTN_LEFT, 1), 400);             // a held-back release a report flushes first
+        core.onReport(button(BTN_LEFT, 0), 450);
+        core.onReport(button(BTN_LEFT, 1), 500);
+        CHECK_EQ((int)h.keys.size(), 5);                     // down, up (at 500, due 485), down
+        core.reset();                                        // nothing stays held back
+        core.onReport(button(BTN_LEFT, 0), 510);
+        core.reset();
+        CHECK_EQ((int)h.keys.size(), 6);
     }
     {   // Click + Scroll = horizontal: swallows the click and scrolls sideways.
         FakeHost h; Core core(h);
@@ -647,27 +721,55 @@ static void testButtons() {
     }
 }
 
+// A hand moving the mouse: `strokes` strokes of `amp` counts back and forth, each taking
+// `strokeMs`, reported at `hz`. Returns how many reports fired a shake.
+static int wiggle(smooly::ShakeDetector& d, double amp, double strokeMs, int strokes, int sens,
+                  double hz = 1000.0, bool vertical = false, double t0 = 0.0) {
+    int fired = 0;
+    const int per = std::max(1, (int)(strokeMs * hz / 1000.0));
+    double t = t0, owed = 0.0;
+    for (int s = 0; s < strokes; s++) {
+        const double dir = s % 2 ? -1.0 : 1.0;
+        for (int i = 0; i < per; i++) {
+            owed += dir * amp / per;
+            const int m = (int)owed; owed -= m;
+            t += 1000.0 / hz;
+            if (d.feed(vertical ? 0 : m, vertical ? m : 0, t, sens)) fired++;
+        }
+    }
+    return fired;
+}
+
 static void testShake() {
-    ShakeDetector d;
-    CHECK(!d.feed(20, 0, 6, 3, 600));
-    CHECK(!d.feed(-20, 50, 6, 3, 600));
-    CHECK(!d.feed(20, 100, 6, 3, 600));
-    CHECK(d.feed(-20, 150, 6, 3, 600));                      // third reversal inside 600 ms
-    ShakeDetector slow;
-    for (int i = 0; i < 8; i++) CHECK(!slow.feed(i % 2 ? -20 : 20, i * 400.0, 6, 3, 600));
-    ShakeDetector jitter;
-    for (int i = 0; i < 10; i++) CHECK(!jitter.feed(i % 2 ? -2 : 2, i * 10.0, 6, 3, 600));
-    ShakeDetector sweep;
-    for (int i = 0; i < 20; i++) CHECK(!sweep.feed(30, i * 8.0, 6, 3, 600));
+    // A brisk shake at 1000 Hz: 2-3 px a report, which the old per-report threshold missed.
+    { smooly::ShakeDetector d; CHECK(wiggle(d, 150, 80, 6, 1) >= 1); }
+    { smooly::ShakeDetector d; CHECK(wiggle(d, 150, 80, 6, 1, 125.0) >= 1); }      // a 125 Hz mouse too
+    { smooly::ShakeDetector d; CHECK(wiggle(d, 120, 80, 6, 1, 1000.0, true) >= 1); }   // up and down
+    { smooly::ShakeDetector d; CHECK(wiggle(d, 50, 90, 4, 0) >= 1); }             // Gentle: a light one
+    { smooly::ShakeDetector d; CHECK_EQ(wiggle(d, 50, 90, 4, 2), 0); }            // Hard wants more
+    // Not shakes: a slow back-and-forth, a single flick, small jitter, one long sweep.
+    { smooly::ShakeDetector d; CHECK_EQ(wiggle(d, 300, 600, 8, 1), 0); }
+    { smooly::ShakeDetector d; CHECK_EQ(wiggle(d, 200, 80, 2, 1), 0); }
+    { smooly::ShakeDetector d; CHECK_EQ(wiggle(d, 6, 10, 40, 0), 0); }
+    { smooly::ShakeDetector d; CHECK_EQ(wiggle(d, 2000, 400, 1, 0), 0); }
+    // A shake straight out of a slow move counts from its first stroke: sweep right for
+    // half a second, then 3 reversals at Normal (the sweep's tail is the first stroke).
+    { smooly::ShakeDetector d; wiggle(d, 300, 500, 1, 1); CHECK(wiggle(d, 150, 80, 4, 1, 1000.0, false, 500.0) >= 1); }
+    // Brisk strokes too far apart are not one shake.
+    { smooly::ShakeDetector d; int n = 0; for (int i = 0; i < 4; i++) n += wiggle(d, 150, 80, 2, 1, 1000.0, false, i * 900.0); CHECK_EQ(n, 0); }
 
     FakeHost h; Core core(h);
     Config c = baseCfg(); c.shake = 1; c.shakeSens = 1;
     core.setSettings(c, {});
-    for (int i = 0; i < 6; i++) core.onReport(motion(i % 2 ? -25 : 25, 0), i * 40.0);
+    double t = 0;
+    for (int s = 0; s < 6; s++)
+        for (int i = 0; i < 40; i++) { t += 2.0; core.onReport(motion(s % 2 ? -4 : 4, 0), t); }   // 500 Hz, 160 counts a stroke
     CHECK(h.shakes >= 1);
     FakeHost h2; Core off(h2);
     off.setSettings(baseCfg(), {});
-    for (int i = 0; i < 6; i++) off.onReport(motion(i % 2 ? -25 : 25, 0), i * 40.0);
+    t = 0;
+    for (int s = 0; s < 6; s++)
+        for (int i = 0; i < 40; i++) { t += 2.0; off.onReport(motion(s % 2 ? -4 : 4, 0), t); }
     CHECK_EQ(h2.shakes, 0);
 }
 
@@ -1573,12 +1675,14 @@ int main() {
     testRtPolicy();
     testModsSampling();
     testSwapSettings();
+    testDevProfile();
     testOutBatch();
     testWheelEmission();
     testGlideLeave();
     testZoomCtrl();
     testStopScroll();
     testSlowPrecise();
+    testWheelEventTime();
     testScrollNavigate();
     testGesturePointerMoves();
     testButtons();

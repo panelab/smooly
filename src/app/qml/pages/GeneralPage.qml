@@ -98,6 +98,7 @@ Page {
         Label2 { text: qsTr("Editing:"); height: Theme.controlHeight; verticalAlignment: Text.AlignVCenter }
         PopButton {
             model: App.profiles
+            label: qsTr("Editing:")
             currentIndex: App.editProfile
             onActivated: function (i) { App.editProfile = i }
         }

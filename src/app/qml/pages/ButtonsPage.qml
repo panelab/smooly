@@ -71,6 +71,8 @@ Page {
             }
         }
         Component.onDestruction: App.capturing = false
+        // Ctrl+Tab away with the pointer resting here: the hover may not end on its own.
+        onVisibleChanged: if (!visible) App.capturing = false
     }
     Caption {
         Layout.fillWidth: true
@@ -197,6 +199,7 @@ Page {
                 x: parent.width * 0.45 + 10; y: 4
                 width: parent.width * 0.55 - 20
                 model: tr.actionNames
+                label: row.title
                 currentIndex: row.value
                 displayText: row.valueText
                 onActivated: function (i) { App.buttons.setValue(row.map, row.slot, i) }
@@ -260,15 +263,22 @@ Page {
                 text: qsTr("+ Add a trigger")
                 color: Theme.accent
                 font.pixelSize: Theme.small
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler {
-                    onTapped: {
-                        const m = row.map
-                        const opts = App.buttons.addableTriggers(m)
-                        if (opts.length === 0) return
-                        choiceMenu.openFor(addText, opts.map(function (o) { return o.title }), -1, function (i) { App.buttons.addTrigger(m, opts[i].slot) })
-                    }
+                font.underline: activeFocus
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: text
+                Accessible.onPressAction: pick()
+                Keys.onSpacePressed: pick()
+                Keys.onReturnPressed: pick()
+                Keys.onEnterPressed: pick()
+                function pick() {
+                    const m = row.map
+                    const opts = App.buttons.addableTriggers(m)
+                    if (opts.length === 0) return
+                    choiceMenu.openFor(addText, opts.map(function (o) { return o.title }), -1, function (i) { App.buttons.addTrigger(m, opts[i].slot) })
                 }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: addText.pick() }
             }
         }
     }

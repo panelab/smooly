@@ -20,6 +20,7 @@
 #include "draglock.h"
 #include "buttonmotion.h"
 #include "shapes.h"
+#include "shake.h"
 
 namespace smooly { namespace lnx {
 
@@ -28,6 +29,18 @@ static const double kIdle = INFINITY;   // tick(): nothing timed, park until wok
 struct KeyEv { uint16_t code; int32_t value; };
 
 // One SYN_REPORT-delimited batch from a mouse, sorted. Fixed size: no allocation per event.
+// smooly's button number (1 left .. 5 forward) for a pointer EV_KEY code, 0 for others.
+inline int buttonOfCode(int code) {
+    switch (code) {
+    case BTN_LEFT: return 1;
+    case BTN_RIGHT: return 2;
+    case BTN_MIDDLE: return 3;
+    case BTN_SIDE: case BTN_BACK: return 4;
+    case BTN_EXTRA: case BTN_FORWARD: return 5;
+    }
+    return 0;
+}
+
 struct Report {
     int dx = 0, dy = 0;
     int wheel = 0, hwheel = 0;          // 120 units per detent (hi-res, or legacy detents * 120)
@@ -42,9 +55,9 @@ struct Report {
 // Work for the action thread: anything that can take longer than a uinput write
 // (subprocesses, Hyprland IPC, typing text, the settings store).
 struct Cmd {
-    enum Kind : uint8_t { Act, BtnDown, BtnUp, KeyDown, KeyUp, Zoom, Pause, DevRule };
+    enum Kind : uint8_t { Act, BtnDown, BtnUp, KeyDown, KeyUp, Zoom, Pause, DevRule, Captured, Notify };
     Kind kind = Act;
-    int a = 0, b = 0;      // Act: action + combo · Btn*: button 1..5 · Key*: KEY_* · Zoom: wheel units · DevRule: profile index
+    int a = 0, b = 0;      // Act: action + combo · Btn*: button 1..5 · Key*: KEY_* · Zoom: wheel units · DevRule: profile index · Captured: code
     std::wstring text;
 };
 
@@ -96,25 +109,6 @@ struct OutBatch {
     }
 };
 
-// Shake to locate: direction reversals of horizontal travel inside a rolling window.
-struct ShakeDetector {
-    int sign = 0, n = 0;
-    double rev[8] = { -1e18, -1e18, -1e18, -1e18, -1e18, -1e18, -1e18, -1e18 };
-    bool feed(int dx, double now, int minPx, int needRev, double windowMs) {
-        if ((dx < 0 ? -dx : dx) < minPx) return false;
-        int sg = dx > 0 ? 1 : -1;
-        bool fired = false;
-        if (sign != 0 && sg != sign) {
-            rev[n++ & 7] = now;
-            int cnt = 0;
-            for (double t : rev) if (now - t <= windowMs) cnt++;
-            fired = cnt >= needRev;
-        }
-        sign = sg;
-        return fired;
-    }
-};
-
 class Core {
 public:
     explicit Core(Host& h);
@@ -123,6 +117,12 @@ public:
     // The same, swapping: cfg and maps come back holding the old settings, so the caller
     // can free them after letting go of its lock.
     void swapSettings(Config& cfg, std::vector<BtnMap>& maps);
+    // Settings each attached mouse's device profile would bring, ready before it is used, so
+    // the report that switches mice already runs on them (the store swap follows on the
+    // action thread). `decides`: no pin, settings window or app rule outranks a mouse.
+    struct DevProfile { int prof = -1; bool valid = false; Config cfg; std::vector<BtnMap> maps; };
+    void swapDevProfiles(std::vector<DevProfile>& v, bool decides) { std::swap(devProfs_, v); devDecides_ = decides; }
+    bool useDevProfile(int prof);  // input thread: switch to a ready copy (false: none ready)
     const Config& cfg() const { return s_; }
     void setExcl(int flags);       // the app in front: 1 ignore scrolling · 2 ignore buttons · 4 whole notches
     int  excl() const { return excl_; }
@@ -136,6 +136,12 @@ public:
     bool onReport(const Report& r, double now, uint32_t devId = 0);
     // A grabbed mouse disappeared: release any buttons held only by it and drop its state.
     void onDeviceRemoved(uint32_t devId);
+    // The engine stops: every device goes, with what it held. A restart opens them afresh,
+    // and a native button left in an old device's list suppressed that button on the new one.
+    void forgetDevices() { while (!devs_.empty()) onDeviceRemoved(devs_.back().id); }
+    // The kernel dropped events from this device (SYN_DROPPED): let go of every button smooly
+    // holds as down that `down(code)` says is up now, as if its lost release had arrived.
+    template <class Down> void resyncButtons(uint32_t devId, Down&& down, double now);
     // One frame (or a timed wake-up). Returns how long until it wants the next tick:
     // 0 = at the next frame, kIdle = nothing pending. `mods`: the modifiers held now, sampled
     // by the caller, or kModsAsk / kModsUnknown.
@@ -153,6 +159,8 @@ private:
     Host& h_;
     Config s_;
     std::vector<BtnMap> maps_;
+    std::vector<DevProfile> devProfs_;
+    bool devDecides_ = false;
     int  excl_ = 0;
     bool capture_ = false;
     bool kick_ = false;
@@ -166,6 +174,7 @@ private:
     // wheel state
     double accV_ = 0, accH_ = 0, loV_ = 0, loH_ = 0;
     WheelAccel burstV_, burstH_; double lastV_ = -1, lastH_ = -1;
+    int slowLeftV_ = 0, slowLeftH_ = 0;   // hi-res units left in a notch that began slow (Precision)
     bool glideWheel_ = false, glideZoom_ = false, glideWhole_ = false;
     int  glideMods_ = 0, glideKeep_ = 0;
     double moveSinceNotch_ = 0;
@@ -180,13 +189,18 @@ private:
         unsigned downMask = 0, swallowUp = 0;
         double upAt[10] = {};
         bool chatter[10] = {};
+        double relDue[10] = {};             // debounce: a native release held back until then (0 none)
+        uint16_t relCode[10] = {};
         std::vector<uint16_t> fwdBtns;
+        std::vector<uint16_t> keysDown;     // keyboard keys on this mouse node, held on the virtual keyboard
     };
     std::vector<DevState> devs_;
     DevState& devState(uint32_t id);
     bool anyOtherFwd(uint32_t skipId, uint16_t code) const;
     void recomputeDownMask();
     void forwardBtn(DevState& dev, uint16_t code, int32_t value);
+    bool relAny_ = false;                   // some DevState::relDue may be set
+    double flushReleases(double now);       // sends the held-back releases due by now; the next due, or kIdle
 
     // buttons
     unsigned downMask_ = 0;
@@ -237,7 +251,7 @@ private:
     bool precToggle_ = false;
     double precRX_ = 0, precRY_ = 0, curveVel_ = 0, curveRX_ = 0, curveRY_ = 0, curveLastT_ = -1;
     double curveWinT_ = -1, curveWinDx_ = 0, curveWinDy_ = 0;
-    ShakeDetector shake_;
+    smooly::ShakeDetector shake_;
 
     const BtnMap* mapAt(int i) const { return (i >= 0 && i < (int)maps_.size()) ? &maps_[i] : nullptr; }
     bool activePan() const;
@@ -255,12 +269,35 @@ private:
     bool onPress(int b, double now, uint32_t devId);
     bool onRelease(int b, double now, uint32_t devId, double evNow);
     void onMotion(int& dx, int& dy, double now);
-    void onWheel(bool horiz, int delta, double now, uint32_t devId);
+    void onWheel(bool horiz, int delta, double now, uint32_t devId);   // now: the report's event time
     void dropPressEffects();
     void fire(int a, int combo, const std::wstring& text);
     void queueScroll(ScrollAxis& ax, double dist, double cap, const Curve& c);
     int  gestSlot(const BtnMap* m, double dx, double dy) const;
     bool tiltDue(int dir, double now, int action = 0);
 };
+
+
+template <class Down> void Core::resyncButtons(uint32_t devId, Down&& down, double now) {
+    Report r;
+    bool seen[16] = {};
+    for (const DevState& d : devs_) {
+        if (d.id != devId) continue;
+        for (int code = BTN_MOUSE; code < BTN_MOUSE + 16 && r.nbtn < 16; code++) {
+            if (down(code)) continue;
+            bool held = false;
+            for (uint16_t f : d.fwdBtns) if (f == code) held = true;
+            const int b = buttonOfCode(code);
+            if (b && (d.downMask & (1u << b)) && !seen[b]) {
+                bool other = false;              // BTN_SIDE / BTN_BACK are one button
+                for (int c2 = BTN_MOUSE; c2 < BTN_MOUSE + 16; c2++) if (c2 != code && buttonOfCode(c2) == b && down(c2)) other = true;
+                if (!other) { held = true; seen[b] = true; }
+            }
+            if (held) r.btn[r.nbtn++] = { (uint16_t)code, 0 };
+        }
+        break;
+    }
+    if (r.nbtn) { r.evMs = now; onReport(r, now, devId); }
+}
 
 }} // namespace smooly::lnx

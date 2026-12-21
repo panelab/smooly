@@ -81,6 +81,7 @@ Page {
         PopButton {
             id: themeBtn
             minWidth: 180
+            label: qsTr("Theme:")
             property var themes: App.cursorThemesRevision >= 0 && App.caps.cursorThemes ? App.cursorThemes() : []
             model: App.cursorThemeLabels(themes)
             displayText: themes[currentIndex] || ""

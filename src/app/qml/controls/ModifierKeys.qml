@@ -96,6 +96,11 @@ GridLayout {
                 Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Remove the key for %1").arg(tile.modelData.name)
                 Accessible.onPressAction: { root.clear(tile.modelData.id); tile.note = "" }
+                activeFocusOnTab: tile.bound.length > 0
+                border.color: Theme.accent; border.width: activeFocus ? 2 : 0
+                Keys.onSpacePressed: { root.clear(tile.modelData.id); tile.note = "" }
+                Keys.onReturnPressed: { root.clear(tile.modelData.id); tile.note = "" }
+                Keys.onEnterPressed: { root.clear(tile.modelData.id); tile.note = "" }
                 // The cross is drawn, not typed, so it sits dead centre in any font.
                 Repeater {
                     model: [45, -45]
@@ -134,8 +139,12 @@ GridLayout {
                 }
                 onActiveFocusChanged: if (!activeFocus) tile.listening = false
                 Keys.onPressed: function (e) {
+                    if (e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) {   // takes the key away, like the disc
+                        root.clear(tile.modelData.id); tile.note = ""; tile.listening = false; e.accepted = true
+                        return
+                    }
                     if (!tile.listening) {
-                        if (e.key === Qt.Key_Space || e.key === Qt.Key_Return) { tile.listening = true; e.accepted = true }
+                        if (e.key === Qt.Key_Space || e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { tile.listening = true; e.accepted = true }
                         return
                     }
                     e.accepted = true

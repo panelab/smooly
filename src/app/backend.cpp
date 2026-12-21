@@ -78,16 +78,22 @@ static const Field* fieldByName(const QString& k) {
     return nullptr;
 }
 
+// Global fields (copyGlobals) live in g_cfg; the rest in the profile the window edits.
+static bool isGlobal(int Config::* m) { Config a, b; b.*m = a.*m + 1; copyGlobals(a, b); return a.*m == b.*m; }
+static int& fieldRef(const Field& f) {   // under g_mutex
+    return (isGlobal(f.m) ? g_cfg : editCfg()).*(f.m);
+}
+
 SettingsMap::SettingsMap(Backend* b) : QQmlPropertyMap(this, b), b_(b) {
     std::lock_guard<std::mutex> lk(g_mutex);
-    for (auto& f : kFields) insert(QString::fromLatin1(f.name), g_cfg.*(f.m));
+    for (auto& f : kFields) insert(QString::fromLatin1(f.name), fieldRef(f));
 }
 
 void SettingsMap::refresh() {
     std::vector<std::pair<QString, int>> now;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        for (auto& f : kFields) now.push_back({ QString::fromLatin1(f.name), g_cfg.*(f.m) });
+        for (auto& f : kFields) now.push_back({ QString::fromLatin1(f.name), fieldRef(f) });
     }
     for (auto& kv : now) if (value(kv.first).toInt() != kv.second) insert(kv.first, kv.second);   // only what changed
 }
@@ -98,7 +104,7 @@ QVariant SettingsMap::updateValue(const QString& key, const QVariant& input) {
     int v = input.toInt();
     if (input.typeId() == QMetaType::Bool) v = input.toBool() ? 1 : 0;
     if (v < f->lo) v = f->lo; if (v > f->hi) v = f->hi;
-    { std::lock_guard<std::mutex> lk(g_mutex); g_cfg.*(f->m) = v; }
+    { std::lock_guard<std::mutex> lk(g_mutex); fieldRef(*f) = v; }
     auto* e = b_->engine();
     if (key == QLatin1String("enabled")) { if (e) e->setMaster(v != 0); emit b_->masterChanged(); }
     else if (key == QLatin1String("startup")) { if (e) e->setStartup(v != 0); }
@@ -190,6 +196,7 @@ QVariantMap Backend::caps() const {
     auto result = caps_;
     if (result["appRuleHint"] == "window class") result["appRuleHint"] = T("Window class");
     if (platform() == "macOS") result["appRuleHint"] = T("Bundle ID") + " (com.apple.Safari)";
+    if (!result["updateNote"].toString().isEmpty()) result["updateNote"] = T(result["updateNote"].toString());   // updater.h gives English
     if (!result["trackpadHint"].toString().isEmpty())
         result["trackpadHint"] = T("Open your system settings for touchpad options.");
     return result;
@@ -307,8 +314,9 @@ bool Backend::startEngine() {
         post([this, pat, mode] {
             suggestPattern_ = pat;
             suggestMode_ = mode;
-            emit notify(T("Click to apply this rule") + " · " + W(pat) + " · " +
-                        (mode == kExclWholeNotch ? T("Scroll in whole notches") : T("Ignore everything")));
+            suggestText_ = T("Click to apply this rule") + " · " + W(pat) + " · " +
+                           (mode == kExclWholeNotch ? T("Scroll in whole notches") : T("Ignore everything"));
+            emit notify(suggestText_);
         });
     };
     ev.captured = [this, post](int code) { post([this, code] { buttons_->addCaptured(code); }); };
@@ -332,13 +340,22 @@ bool Backend::startEngine() {
     if (!cursorsStarted_) {
         cursorsStarted_ = true;
 #ifdef SMOOLY_CURSOR_CACHE
+        // need() hashes the theme's vectors: check on a worker, act back here unless a
+        // pick came first.
         const QString t = cursorTheme();
-        const auto n = smooly::cursorcache::need(t);
-        if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download)
-            prepareTheme(t, false);
-        else
+        const int gen = cursorGen_->load();
+        QPointer<Backend> self(this);
+        QThreadPool::globalInstance()->start([self, t, gen, genRef = cursorGen_] {
+            const auto n = smooly::cursorcache::need(t);
+            QMetaObject::invokeMethod(self, [self, t, gen, genRef, n] {
+                if (!self || genRef->load() != gen) return;
+                if (n == smooly::cursorcache::Need::Draw || n == smooly::cursorcache::Need::Download) self->prepareTheme(t, false);
+                else self->applyCursors();
+            }, Qt::QueuedConnection);
+        });
+#else
+        applyCursors();
 #endif
-            applyCursors();
     }
     if (ok) {
         bool st = engine_->isStartupOn();
@@ -355,7 +372,7 @@ void Backend::onEngineSettingsChanged() {
     settings_->refresh();
     if (previousLanguage != settings_->value("lang")) emit languageChanged();
     buttons_->rebuild();
-    apps_->reset();
+    apps_->resetIfChanged();   // the list is global: a profile swap alone leaves it as it is
     emit profilesChanged();
     emit cursorThemeChanged();
     emit masterChanged();
@@ -363,6 +380,10 @@ void Backend::onEngineSettingsChanged() {
 
 void Backend::touched(bool structural) {
     if (structural) apps_->reset();
+    {   // an edit to a profile that isn't live is only in memory: the next save writes it
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (!editLive()) g_profiles[g_rules.edit].unsaved = true;
+    }
     saveTimer_.start();
 }
 
@@ -778,6 +799,7 @@ bool Backend::createProfile(const QString& name) {
 void Backend::renameProfile(const QString& name) {
     int k; { std::lock_guard<std::mutex> lk(g_mutex); k = g_rules.edit; }   // only this thread changes it
     RenameProfile(k, WS(name.trimmed().left(60)));
+    apps_->reset();                 // Apps rows show the name ("Use profile: Games")
     emit profilesChanged();
 }
 void Backend::deleteProfile() {
@@ -852,8 +874,10 @@ void Backend::setCapturing(bool on) {
     emit capturingChanged();
 }
 void Backend::setCaptureRect(qreal x, qreal y, qreal w, qreal h) { engine_->setCaptureRect(x, y, w, h); }
-void Backend::suggestionClicked() {
-    if (suggestPattern_.empty()) return;
+void Backend::suggestionClicked(const QString& shown) {
+    // Only a click on the suggestion itself applies it: any later message (a problem, an
+    // update) replaces it on screen, and clicking that must not add a rule.
+    if (suggestPattern_.empty() || shown != suggestText_) return;
     apps_->add(W(suggestPattern_), suggestMode_);
     suggestPattern_.clear();
 }

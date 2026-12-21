@@ -3,6 +3,7 @@
 // manager, so this only runs when smooly was started from an AppImage it can replace.
 #include "updater.h"
 #include "sigcheck.h"
+#include "i18n.h"
 #include <QApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -13,6 +14,7 @@
 #include <QNetworkReply>
 #include <QPointer>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSaveFile>
@@ -21,6 +23,7 @@
 #include <QTimer>
 #include <QVersionNumber>
 #include <QXmlStreamReader>
+#include <memory>
 #include <thread>
 
 namespace smooly::updater {
@@ -28,6 +31,7 @@ namespace {
 
 const char* kFeed = "https://github.com/panelab/smooly/releases/latest/download/appcast-linux.xml";
 const qint64 kDayMs = 24LL * 3600 * 1000;
+const qint64 kMaxDownload = 512LL << 20;   // far above any AppImage; a bad server can't fill the disk
 
 struct Item { QString version, url, sig, notes; qint64 length = 0; };
 
@@ -45,7 +49,8 @@ QSettings& state() {   // last check and skipped version, next to config.ini
                        QSettings::IniFormat);
     return s;
 }
-bool s_auto = false, s_busy = false;
+bool s_auto = false, s_busy = false, s_installing = false;
+QPointer<QMessageBox> s_offer;               // one offer on screen at a time
 QTimer* s_timer = nullptr;
 
 // The newest item of a Sparkle appcast (smooly's have one).
@@ -75,6 +80,22 @@ bool newer(const QString& v) {
     return QVersionNumber::fromString(v) > QVersionNumber::fromString(QCoreApplication::applicationVersion());
 }
 
+// The version the downloaded AppImage itself reports. The appcast's version isn't signed,
+// so a feed could offer an older signed build as a new one; the signed build can't lie.
+// Every AppImage the updater could be offered answers --version ("smooly 0.6.22").
+QString versionOf(const QString& file) {
+    QProcess p;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("SMOOLY_TEST_VERSION"));   // the platform stays this copy's: the AppImage has no offscreen plugin
+    p.setProcessEnvironment(env);
+    p.setProcessChannelMode(QProcess::SeparateChannels);
+    p.start(file, { QStringLiteral("--version") });
+    if (!p.waitForFinished(30000)) { p.kill(); p.waitForFinished(1000); return {}; }
+    for (const QString& line : QString::fromUtf8(p.readAllStandardOutput()).split(QLatin1Char('\n')))
+        if (line.trimmed().startsWith(QLatin1String("smooly "))) return line.trimmed().section(QLatin1Char(' '), 1, 1);
+    return {};
+}
+
 void say(QMessageBox::Icon icon, const QString& title, const QString& text) {
     auto* b = new QMessageBox(icon, title, text, QMessageBox::Ok);
     b->setAttribute(Qt::WA_DeleteOnClose);
@@ -84,59 +105,91 @@ void say(QMessageBox::Icon icon, const QString& title, const QString& text) {
 // Download next to the AppImage (so the swap is a rename on one filesystem), check length
 // and signature off the GUI thread, swap, relaunch.
 void install(const Item& it) {
+    if (s_installing) return;                // an offer from another check is already installing
+    if (it.length > kMaxDownload) {
+        say(QMessageBox::Critical, QStringLiteral("smooly"), T("The download of smooly %1 is larger than smooly can be, so it wasn't installed.").arg(it.version));
+        return;
+    }
     const QString target = appImage();
     const QString part = target + QStringLiteral(".update");
     auto* file = new QSaveFile(part);
     if (!file->open(QIODevice::WriteOnly)) {
         delete file;
         say(QMessageBox::Warning, QStringLiteral("smooly"),
-            QStringLiteral("smooly can't write next to %1.\nDownload the new version from the releases page instead.").arg(target));
+            T("smooly can't write next to %1.\nDownload the new version from the releases page instead.").arg(target));
         QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/panelab/smooly/releases/latest")));
         return;
     }
-    auto* prog = new QProgressDialog(QStringLiteral("Downloading smooly %1…").arg(it.version), QStringLiteral("Cancel"), 0, 100);
-    prog->setWindowTitle(QStringLiteral("Updating smooly"));
+    s_installing = true;
+    auto* prog = new QProgressDialog(T("Downloading smooly %1").arg(it.version), T("Cancel"), 0, 100);
+    prog->setWindowTitle(T("Updating smooly"));
     prog->setAttribute(Qt::WA_DeleteOnClose);
     prog->setMinimumDuration(0);
     prog->setValue(0);
     QNetworkReply* rep = net()->get(QNetworkRequest(QUrl(it.url)));
-    QObject::connect(rep, &QNetworkReply::readyRead, rep, [rep, file] { file->write(rep->readAll()); });
+    // At most the length the feed gave (or kMaxDownload): more is not the update.
+    const qint64 limit = it.length > 0 ? it.length : kMaxDownload;
+    auto tooBig = std::make_shared<bool>(false);
+    QObject::connect(rep, &QNetworkReply::readyRead, rep, [rep, file, limit, tooBig] {
+        if (*tooBig) return;
+        const QByteArray chunk = rep->readAll();
+        if (file->pos() + chunk.size() > limit) { *tooBig = true; rep->abort(); return; }
+        file->write(chunk);
+    });
     QObject::connect(rep, &QNetworkReply::downloadProgress, prog, [prog](qint64 got, qint64 total) {
         if (total > 0) prog->setValue(int(got * 100 / total));
     });
     QObject::connect(prog, &QProgressDialog::canceled, rep, &QNetworkReply::abort);
-    QObject::connect(rep, &QNetworkReply::finished, qApp, [rep, file, prog = QPointer<QProgressDialog>(prog), it, target, part] {
+    QObject::connect(rep, &QNetworkReply::finished, qApp, [rep, file, prog = QPointer<QProgressDialog>(prog), it, target, part, limit, tooBig] {
         rep->deleteLater();
-        if (rep->error() != QNetworkReply::NoError) {
+        if (rep->error() != QNetworkReply::NoError || *tooBig) {
             file->cancelWriting(); delete file;
             if (prog) prog->close();
-            if (rep->error() != QNetworkReply::OperationCanceledError)
-                say(QMessageBox::Warning, QStringLiteral("smooly"), QStringLiteral("The download failed: %1").arg(rep->errorString()));
+            s_installing = false;
+            if (*tooBig)
+                say(QMessageBox::Critical, QStringLiteral("smooly"), T("The download of smooly %1 is larger than smooly can be, so it wasn't installed.").arg(it.version));
+            else if (rep->error() != QNetworkReply::OperationCanceledError)
+                say(QMessageBox::Warning, QStringLiteral("smooly"), T("The download failed: %1").arg(rep->errorString()));
             return;
         }
-        file->write(rep->readAll());
-        if (!file->commit()) { delete file; if (prog) prog->close(); say(QMessageBox::Warning, QStringLiteral("smooly"), QStringLiteral("Couldn't save the download.")); return; }
+        const QByteArray rest = rep->readAll();
+        if (file->pos() + rest.size() > limit) {
+            file->cancelWriting(); delete file;
+            if (prog) prog->close();
+            s_installing = false;
+            say(QMessageBox::Critical, QStringLiteral("smooly"), T("The download of smooly %1 is larger than smooly can be, so it wasn't installed.").arg(it.version));
+            return;
+        }
+        file->write(rest);
+        if (!file->commit()) { delete file; if (prog) prog->close(); s_installing = false; say(QMessageBox::Warning, QStringLiteral("smooly"), T("Couldn't save the download.")); return; }
         delete file;
-        if (prog) { prog->setLabelText(QStringLiteral("Checking the signature…")); prog->setCancelButton(nullptr); prog->setRange(0, 0); }
+        if (prog) { prog->setLabelText(T("Checking the signature")); prog->setCancelButton(nullptr); prog->setRange(0, 0); }
         std::thread([it, target, part, prog] {
-            QFile f(part);
-            bool ok = f.open(QIODevice::ReadOnly);
-            QByteArray data = ok ? f.readAll() : QByteArray();
-            f.close();
-            ok = ok && (it.length <= 0 || data.size() == it.length)
-                    && ed25519Verify(data, it.sig.toLatin1(), QByteArrayLiteral(SMOOLY_UPDATE_KEY));
-            QMetaObject::invokeMethod(qApp, [ok, it, target, part, prog] {
+            bool ok = (it.length <= 0 || QFileInfo(part).size() == it.length)
+                   && ed25519VerifyFile(part, it.sig.toLatin1(), QByteArrayLiteral(SMOOLY_UPDATE_KEY));
+            QString got;
+            if (ok) {
+                QFile::setPermissions(part, QFileInfo(target).permissions() | QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+                got = versionOf(part);   // signed: as trusted as the copy running now
+            }
+            QMetaObject::invokeMethod(qApp, [ok, got, it, target, part, prog] {
                 if (prog) prog->close();
+                s_installing = false;
                 if (!ok) {
                     QFile::remove(part);
                     say(QMessageBox::Critical, QStringLiteral("smooly"),
-                        QStringLiteral("The download of smooly %1 isn't signed by smooly's key, so it wasn't installed.").arg(it.version));
+                        T("The download of smooly %1 isn't signed by smooly's key, so it wasn't installed.").arg(it.version));
                     return;
                 }
-                QFile::setPermissions(part, QFileInfo(target).permissions() | QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+                if (!newer(got)) {   // older, the same, or no version at all: never go back
+                    QFile::remove(part);
+                    say(QMessageBox::Critical, QStringLiteral("smooly"),
+                        T("The download isn't newer than smooly %1, so it wasn't installed.").arg(QCoreApplication::applicationVersion()));
+                    return;
+                }
                 if (std::rename(QFile::encodeName(part).constData(), QFile::encodeName(target).constData()) != 0) {
                     QFile::remove(part);
-                    say(QMessageBox::Warning, QStringLiteral("smooly"), QStringLiteral("Couldn't replace %1.").arg(target));
+                    say(QMessageBox::Warning, QStringLiteral("smooly"), T("Couldn't replace %1.").arg(target));
                     return;
                 }
                 QProcess::startDetached(target, {});   // the new copy takes over (single instance)
@@ -148,15 +201,18 @@ void install(const Item& it) {
 
 void offer(const Item& it, bool manual) {
     if (!manual && state().value(QStringLiteral("skip")).toString() == it.version) return;
-    auto* b = new QMessageBox(QMessageBox::Information, QStringLiteral("Software Update"),
-                              QStringLiteral("<b>smooly %1 is available</b>").arg(it.version.toHtmlEscaped()));
-    b->setInformativeText(QStringLiteral("You have %1. smooly installs the new version and opens it again.")
+    if (s_installing) return;
+    if (s_offer) { s_offer->raise(); s_offer->activateWindow(); return; }   // a manual check while the automatic offer is open
+    auto* b = new QMessageBox(QMessageBox::Information, T("Software Update"),
+                              T("<b>smooly %1 is available</b>").arg(it.version.toHtmlEscaped()));
+    s_offer = b;
+    b->setInformativeText(T("You have %1. smooly installs the new version and opens it again.")
                               .arg(QCoreApplication::applicationVersion()));
     b->setAttribute(Qt::WA_DeleteOnClose);
-    QPushButton* go = b->addButton(QStringLiteral("Install and Relaunch"), QMessageBox::AcceptRole);
-    QPushButton* notes = it.notes.isEmpty() ? nullptr : b->addButton(QStringLiteral("Release Notes"), QMessageBox::HelpRole);
-    QPushButton* skip = b->addButton(QStringLiteral("Skip This Version"), QMessageBox::RejectRole);
-    b->addButton(QStringLiteral("Later"), QMessageBox::DestructiveRole);
+    QPushButton* go = b->addButton(T("Install and Relaunch"), QMessageBox::AcceptRole);
+    QPushButton* notes = it.notes.isEmpty() ? nullptr : b->addButton(T("Release Notes"), QMessageBox::HelpRole);
+    QPushButton* skip = b->addButton(T("Skip This Version"), QMessageBox::RejectRole);
+    b->addButton(T("Later"), QMessageBox::DestructiveRole);
     b->setDefaultButton(go);
     QObject::connect(b, &QMessageBox::buttonClicked, qApp, [it, go, notes, skip](QAbstractButton* c) {
         if (c == go) install(it);
@@ -179,12 +235,12 @@ void check(bool manual) {
         state().setValue(QStringLiteral("lastCheck"), QDateTime::currentMSecsSinceEpoch());
         Item it;
         if (rep->error() != QNetworkReply::NoError || !parse(rep->readAll(), it)) {
-            if (manual) say(QMessageBox::Warning, QStringLiteral("smooly"), QStringLiteral("Couldn't check for updates. Check your connection and try again."));
+            if (manual) say(QMessageBox::Warning, QStringLiteral("smooly"), T("Couldn't check for updates. Check your connection and try again."));
             return;
         }
         if (newer(it.version)) offer(it, manual);
         else if (manual) say(QMessageBox::Information, QStringLiteral("smooly"),
-                             QStringLiteral("You're up to date: smooly %1 is the newest version.").arg(QCoreApplication::applicationVersion()));
+                             T("You're up to date: smooly %1 is the newest version.").arg(QCoreApplication::applicationVersion()));
     });
 }
 
@@ -207,8 +263,9 @@ bool available() {
 }
 QString unavailableReason() {
     if (available()) return {};
-    if (!appImage().isEmpty()) return QStringLiteral("smooly can't write to the folder its AppImage is in, so it can't update itself.");
-    return QStringLiteral("Updates come through your package manager.");
+    // English here; the About page translates it when shown (Backend::caps).
+    if (!appImage().isEmpty()) return QStringLiteral(I18N_NOOP("smooly can't write to the folder its AppImage is in, so it can't update itself."));
+    return QStringLiteral(I18N_NOOP("Updates come through your package manager."));
 }
 void start(bool automatic) { s_auto = automatic && available(); schedule(); }
 void setAutomatic(bool on) { s_auto = on && available(); schedule(); }

@@ -35,6 +35,7 @@ struct X11Focus::Impl {
     void* lib = nullptr;
     xcb_connection_t* c = nullptr;
     xcb_window_t root = 0;
+    xcb_window_t watched = 0;          // the active window, whose title changes we listen to
     xcb_atom_t active = 0, netName = 0, utf8 = 0;
     int stopfd = -1;
     xcb_connection_t* (*connect)(const char*, int*);
@@ -72,6 +73,14 @@ struct X11Focus::Impl {
         std::string a = prop(root, active, XCB_ATOM_WINDOW);
         xcb_window_t w = 0;
         if (a.size() >= 4) std::memcpy(&w, a.data(), 4);
+        if (w != watched) {
+            // Our own event mask on that window (other clients keep theirs). The old one may
+            // be gone already: its BadWindow error arrives as an event and is dropped.
+            uint32_t none = 0, mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+            if (watched && watched != root) change_attrs(c, watched, XCB_CW_EVENT_MASK, &none);
+            if (w && w != root) change_attrs(c, w, XCB_CW_EVENT_MASK, &mask);
+            watched = w;                 // before reading its title, so a change after it is seen
+        }
         std::string cls, title;
         if (w) {
             std::string wc = prop(w, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING);   // "instance\0Class\0"
@@ -148,11 +157,16 @@ void X11Focus::run(const std::function<void(const std::string&, const std::strin
     for (;;) {
         bool changed = false;
         while (xcb_generic_event_t* ev = d.poll_event(d.c)) {
-            if ((ev->response_type & 0x7f) == XCB_PROPERTY_NOTIFY
-                && reinterpret_cast<xcb_property_notify_event_t*>(ev)->atom == d.active) changed = true;
+            if ((ev->response_type & 0x7f) == XCB_PROPERTY_NOTIFY) {
+                const auto* pe = reinterpret_cast<xcb_property_notify_event_t*>(ev);
+                if (pe->window == d.root && pe->atom == d.active) changed = true;   // focus moved
+                else if (pe->window == d.watched && (pe->atom == d.netName || pe->atom == XCB_ATOM_WM_NAME)) changed = true;   // its title
+            }
             std::free(ev);
         }
-        if (changed) d.report(cb);
+        // report() waits for replies, and xcb queues any event that comes meanwhile where
+        // poll() can't see it: drain again before sleeping, or that focus change waits.
+        if (changed) { d.report(cb); continue; }
         if (d.has_error(d.c)) return;                   // the X server went away
         if (poll(pf, 2, -1) < 0) continue;
         if (pf[1].revents) return;

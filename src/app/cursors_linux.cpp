@@ -1,5 +1,6 @@
 // cursors_linux.cpp: see cursors_linux.h.
 #include "cursors_linux.h"
+#include "i18n.h"
 #include "store.h"
 
 #include <QCoreApplication>
@@ -759,7 +760,7 @@ bool apply(const QString& theme, int scalePct, QString* error) {
     }
 
     const QString dir = findTheme(theme);
-    if (dir.isEmpty()) { if (error) *error = QStringLiteral("The cursor theme \"%1\" is missing.").arg(theme); return false; }
+    if (dir.isEmpty()) { if (error) *error = T("The cursor theme \"%1\" is missing.").arg(theme); return false; }
     const QString id = idFor(theme);
     if (!testMode()) rememberDesktop(r);
     QString inherits = testMode() ? QStringLiteral("Adwaita") : currentTheme(r);

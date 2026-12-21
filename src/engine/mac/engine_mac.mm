@@ -255,17 +255,17 @@ static void tapMac(int mods, int code) {
     else chord(mods, code);
 }
 // Mouse buttons: 0 left, 1 right, 2 middle, 3 back, 4 forward.
-static void mouseBtn(int b, bool down) {
+static void mouseBtn(int b, bool down, int clicks = 1) {
     CGEventType t = b == 0 ? (down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp)
                   : b == 1 ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp)
                            : (down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp);
     CGEventRef e = CGEventCreateMouseEvent(evSource(), t, cursorPos(), (CGMouseButton)b);
     if (!e) return;
     CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, b);
-    CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
     post(e);
 }
-static void mouseClick(int b) { mouseBtn(b, true); mouseBtn(b, false); }
+static void mouseClick(int b, int clicks = 1) { mouseBtn(b, true, clicks); mouseBtn(b, false, clicks); }
 static void typeText(const std::wstring& s) {
     std::vector<UniChar> u;
     for (wchar_t wc : s) {
@@ -724,6 +724,8 @@ public:
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         m_actQ = dispatch_queue_create("com.smooly.actions",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        m_mediaQ = dispatch_queue_create("com.smooly.media",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         m_axQ = dispatch_queue_create("com.smooly.windows",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         m_hoverQ = dispatch_queue_create("com.smooly.hover",
@@ -739,6 +741,7 @@ public:
         stop();
         // Blocks already scheduled (dispatch_after) check this flag on their own queue.
         dispatch_sync(m_actQ, ^{ m_alive->store(false); });
+        dispatch_sync(m_mediaQ, ^{});
         dispatch_source_cancel(m_slot);
         dispatch_sync(m_frameQ, ^{});
         dispatch_sync(m_axQ, ^{ axDrop(); });
@@ -827,8 +830,8 @@ private:
     void stopGlideLocked();                    // caller holds g_mutex
     void flushPendingClick();                  // tap thread
     void queueMediaSteps(bool bright, int n);  // coalesced volume / brightness steps
-    void drainMediaSteps(bool bright);         // actQ
-    void dropPressEffects();
+    void drainMediaSteps(bool bright);         // m_mediaQ
+    void dropPressEffects(bool mutexHeld = false);   // mutexHeld: the caller holds g_mutex
     void updateMoveTap();                      // tap thread, takes no lock
     void requestMoveTapSync();                 // any thread: updateMoveTap on the tap thread soon
     void glideMoved(int dx, int dy);           // tap thread: the pointer moved during a glide
@@ -838,6 +841,7 @@ private:
     void fire(int a, int k, const std::wstring& t);
     void after(double ms, dispatch_block_t b);
     void perform(int a, int k, const std::wstring& t);
+    void replayClick(int b);                   // actQ
     void performSystem(int a);
     void holdMod(int a, bool down);
     void releaseHeld();                        // actQ
@@ -847,8 +851,8 @@ private:
     void togglePause();
     // --- Dock swipes (Spaces & Mission Control drags)
     void queueSwipe(int motion, double px);    // tap thread: px of travel along the swipe, + = progress
-    void endSwipe(bool cancel);                // tap thread: let go (finish or spring back), or cancel
-    void wheelSwipe(int ds);                   // tap thread: Move Between Spaces, one notch of a wheel swipe
+    void endSwipe(bool cancel, bool mutexHeld = false);                // tap thread: let go (finish or spring back), or cancel
+    void wheelSwipe(int ds, CGPoint at);       // tap thread: Move Between Spaces, one notch of a wheel swipe (at: the pointer)
     void wheelDeskLaunch(int ds);              // tap thread: Desktop & Launchpad, one notch
     std::atomic<unsigned> m_wheelSwGen{0};     // the latest wheel-swipe notch: a pause after it lets go
     double m_dlLastAt = 0;                     // Desktop & Launchpad: last notch, its direction, what is open
@@ -862,7 +866,7 @@ private:
     // --- frames
     void queueScroll(ScrollAxis& ax, double dist, double cap, double rOverride = 0.0, const Curve* c = nullptr);
     void queueGesture(int kind, double amount, int hold);
-    void endGesture();                         // the button behind a pinch / rotation was let go
+    void endGesture(bool mutexHeld = false);                         // the button behind a pinch / rotation was let go
     void kick();
     void startFrames();                        // frameQ
     void stopFrames(bool again = true);        // frameQ
@@ -936,6 +940,7 @@ private:
 
     // queues
     dispatch_queue_t  m_frameQ = nil, m_actQ = nil;
+    dispatch_queue_t  m_mediaQ = nil;        // paced volume / brightness steps: their sleeps never hold up actQ
     dispatch_queue_t  m_axQ = nil;           // Move / Resize window: Accessibility calls can block
     dispatch_source_t m_timer = nil;         // frameQ: the frame timer, when no display link drives the frames
     dispatch_source_t m_slot = nil;          // frameQ: one shot, the next frame's slot or the watchdog
@@ -1060,7 +1065,11 @@ private:
     int      m_dragAccX = 0, m_dragAccY = 0;
     int      m_pressDx = 0, m_pressDy = 0;   // the hand's travel since the press
     CGPoint  m_pressAt = CGPointZero;        // where the press was
-    int      m_swAxis = 0;                   // this drag's swipe motion, once picked (0 = not a swipe)
+    // The settings a managed drag reads on every move, taken at the press (tap thread), so a
+    // move never takes g_mutex for them.
+    struct DragCfg { int zone = 0, gpx = 0, inv = 1; double pu = 0.0, dmul = 1.0; bool holds = false, swipeOn = false; };
+    DragCfg  m_dragCfg;
+    std::atomic<int> m_swAxis{0};            // this drag's swipe motion, once picked (0 = not a swipe)
     double   m_swSign = 1.0;                 // Mission Control drag: the first direction opens it
     DragLock m_lock;                                   // Scroll & Navigate: scroll or swipe
     RateVel2D m_dragVel;
@@ -1075,6 +1084,7 @@ private:
     std::atomic<int>  m_autoX{0}, m_autoY{0};
     // actQ only
     int  m_holdHeldBtn = 0, m_modHeldAct = 0;
+    ClickCount m_replayClicks;               // actQ: the click count of replayed native clicks
     bool m_appSwCmd = false;
     std::atomic<bool> m_autoClickHeld{false}, m_autoClickLatch{false};
 
@@ -1134,6 +1144,10 @@ static void forgetStaleAccessibilityEntry() {
 bool MacEngine::start(const EngineEvents& ev, std::wstring* error) {
     if (m_running.load()) return true;
     m_ev = ev;
+    // A restart (access re-checked, settings reloaded) starts from no button down: a swallow
+    // or capture left from the last run would eat the next click's release or every wheel event.
+    m_held = 0; m_swallowUp = 0; m_pauseUp = 0; m_capBtn.store(0);
+    for (bool& c : m_chatter) c = false;
     // Prompt once per launch; a retry (the Status page's "Check again") just re-checks.
     static bool prompted = false;
     if (!prompted && !AXIsProcessTrusted()) forgetStaleAccessibilityEntry();
@@ -1294,7 +1308,10 @@ void MacEngine::stop() {
 CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (type == kCGEventTapDisabledByTimeout) m_tapTimeouts++;
-        if (m_running.load() && m_tap) CGEventTapEnable(m_tap, true);
+        if (m_running.load() && m_tap) {
+            CGEventTapEnable(m_tap, true);
+            dropUnpluggedButtons();   // a release that passed while the tap was off would leave a press stuck
+        }
         return ev;
     }
     if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == kTag) return ev;   // our own
@@ -1361,7 +1378,10 @@ CGEventRef MacEngine::onMain(CGEventType type, CGEventRef ev) {
                 if (m_glideWheel.load()) { std::lock_guard<std::mutex> l(g_mutex); if (m_glideWheel) stopGlideLocked(); }
                 return ev;
             }
-            if (!down && !(m_swallowUp & bit) && btn != m_pauseUp) return ev;
+            // A plain release goes straight through, unless this button started Switch apps or
+            // a wheel resize (left / right held + wheel): onUp lets go of Command / ends it.
+            if (!down && !(m_swallowUp & bit) && btn != m_pauseUp && btn != m_appSwBtn.load()
+                && !(m_winMode.load() == 13 && btn == m_winBtn)) return ev;
         }
     }
 
@@ -1585,14 +1605,10 @@ CGEventRef MacEngine::onMove(CGEventType type, CGEventRef ev) {
     const int da = m_pDragAct.load();
     if (!dragSupported(da)) return ev;
     if (!dragLive(m_pScrolled.load(), m_pDragged.load())) return ev;   // this press is a Click and Scroll
-    int zone, gpx, inv; double pu, dmul; bool holds, swipeOn;
-    {
-        std::lock_guard<std::mutex> l(g_mutex);
-        zone = dragPxOf(g_cfg); gpx = gestPxOf(g_cfg); inv = g_cfg.invertDrag ? -1 : 1;
-        holds = dragHoldsPointer(da, g_cfg.lockPointer);   // gestures let the pointer move unless locked
-        pu = kDragPanUnits * stepPxOf(g_cfg) / 150.0; dmul = deskMulOf(g_cfg);
-        swipeOn = g_cfg.trackpadSwipe != 0;
-    }
+    const DragCfg& dc = m_dragCfg;   // taken at the press
+    const int zone = dc.zone, gpx = dc.gpx, inv = dc.inv;
+    const double pu = dc.pu, dmul = dc.dmul;
+    const bool holds = dc.holds, swipeOn = dc.swipeOn;   // gestures let the pointer move unless locked
     m_pressDx += dx; m_pressDy += dy;
     if (da == 7) {   // Gesture (flick): act the moment the direction is clear
         double now = nowMs();
@@ -1778,8 +1794,9 @@ void MacEngine::queueGesture(int kind, double amount, int hold) {
     }
     kick();
 }
-void MacEngine::endGesture() {
-    { std::lock_guard<std::mutex> l(g_mutex); m_gestHold = kGestLetGo; }
+void MacEngine::endGesture(bool mutexHeld) {
+    if (mutexHeld) m_gestHold = kGestLetGo;
+    else { std::lock_guard<std::mutex> l(g_mutex); m_gestHold = kGestLetGo; }
     kick();   // a frame sends the Ended
 }
 
@@ -1793,9 +1810,9 @@ void MacEngine::queueSwipe(int motion, double px) {   // tap thread
 // finishes. Quick notches in a row stay one swipe, which stops at one Space.
 static const double kWheelSwipeShare  = 0.6;    // of a Space per notch (past half: one notch moves one Space)
 static const double kWheelSwipeIdleMs = 140.0;  // pause after the last notch that ends the swipe
-void MacEngine::wheelSwipe(int ds) {   // tap thread
+void MacEngine::wheelSwipe(int ds, CGPoint at) {   // tap thread
     CGDirectDisplayID d = CGMainDisplayID(); uint32_t n = 0;
-    CGGetDisplaysWithPoint(cursorPos(), 1, &d, &n);
+    CGGetDisplaysWithPoint(at, 1, &d, &n);
     const double w = CGDisplayBounds(n ? d : CGMainDisplayID()).size.width;
     double dmul; { std::lock_guard<std::mutex> l(g_mutex); dmul = deskMulOf(g_cfg); }
     queueSwipe(kSwipeH, ds * (w + kSwipeGapPx) * dmul * kWheelSwipeShare);   // wheel up = the Space to the left
@@ -1821,8 +1838,9 @@ void MacEngine::wheelDeskLaunch(int ds) {   // tap thread
     else fire(21, 0, L"");   // Show desktop (a toggle)
 }
 
-void MacEngine::endSwipe(bool cancel) {   // tap thread
-    { std::lock_guard<std::mutex> l(g_mutex); if (m_swMotion) m_swEnd = cancel ? 2 : 1; }
+void MacEngine::endSwipe(bool cancel, bool mutexHeld) {   // tap thread
+    if (mutexHeld) { if (m_swMotion) m_swEnd = cancel ? 2 : 1; }
+    else { std::lock_guard<std::mutex> l(g_mutex); if (m_swMotion) m_swEnd = cancel ? 2 : 1; }
     kick();   // a frame sends the Ended / Cancelled
 }
 // The swipe's last event. Up to macOS 26 a busy Dock could miss it and leave the Space half
@@ -1959,7 +1977,7 @@ CGEventRef MacEngine::onTrackpad(CGEventRef ev, int mods, int excl, int64_t phas
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, o.px);
     if (modAct != 0) {
         // The action replaces the modifier: apps must not also read Control / Option.
-        CGEventFlags f = CGEventGetFlags(ev) & ~(kCGEventFlagMaskControl | kCGEventFlagMaskAlternate);
+        CGEventFlags f = CGEventGetFlags(ev) & ~(kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
         if (modAct == 5) f |= kCGEventFlagMaskCommand;   // Smooth zoom is Command + scroll on macOS
         CGEventSetFlags(ev, f);
     }
@@ -2068,7 +2086,7 @@ CGEventRef MacEngine::onWheel(CGEventRef ev, int mods, int excl, const Config& c
         else if (sa == 5) fire(ds > 0 ? kActPrevTab : kActNextTab, 0, L"");   // wheel up = previous tab
         else if (sa == 6) {                                               // wheel up = the Space to the left
             bool swipeOn; { std::lock_guard<std::mutex> l(g_mutex); swipeOn = g_cfg.trackpadSwipe != 0; }
-            if (swipeOn && dockSwipeReady() && !m_swAxis) wheelSwipe(ds);  // slides, as a trackpad swipe does
+            if (swipeOn && dockSwipeReady() && !m_swAxis) wheelSwipe(ds, CGEventGetLocation(ev));  // slides, as a trackpad swipe does
             else fire(ds > 0 ? 22 : 23, 0, L"");
         }
         else if (sa == 7) queueMediaSteps(true, ds);                      // brightness (coalesced & paced)
@@ -2221,11 +2239,11 @@ void MacEngine::queueMediaSteps(bool bright, int n) {
     }
     if (start) {
         auto alive = m_alive;
-        dispatch_async(m_actQ, ^{ if (alive->load()) drainMediaSteps(bright); });
+        dispatch_async(m_mediaQ, ^{ if (alive->load()) drainMediaSteps(bright); });
     }
 }
 
-void MacEngine::drainMediaSteps(bool bright) {   // actQ
+void MacEngine::drainMediaSteps(bool bright) {   // m_mediaQ
     for (;;) {
         int step = 0;
         {
@@ -2243,7 +2261,7 @@ void MacEngine::drainMediaSteps(bool bright) {   // actQ
     }
 }
 
-void MacEngine::dropPressEffects() {   // tap thread: end what the active press holds, fire nothing
+void MacEngine::dropPressEffects(bool mutexHeld) {   // tap thread: end what the active press holds, fire nothing
     m_autoOn.store(false);
     m_autoClickHeld.store(false);
     m_precOn.store(false);
@@ -2254,9 +2272,9 @@ void MacEngine::dropPressEffects() {   // tap thread: end what the active press 
     const bool dropAppSw = pb && m_appSwBtn.load() == pb;
     if (dropAppSw) m_appSwBtn.store(0);
     if (m_frozen) freeze(false);
-    if (m_swAxis) { m_swAxis = 0; endSwipe(true); }
+    if (m_swAxis) { m_swAxis = 0; endSwipe(true, mutexHeld); }
     if (m_winMode.load()) winEnd();
-    if (m_gestPress) { m_gestPress = false; endGesture(); }
+    if (m_gestPress) { m_gestPress = false; endGesture(mutexHeld); }
     dispatch_async(m_actQ, ^{
         if (m_holdHeldBtn) { mouseBtn(m_holdHeldBtn, false); m_holdHeldBtn = 0; }
         if (m_modHeldAct) { holdMod(m_modHeldAct, false); m_modHeldAct = 0; }
@@ -2295,8 +2313,11 @@ CGEventRef MacEngine::onDown(int btn, int mods, CGEventRef ev, int excl) {
             }
             // A press already in progress is taken over: its effects end now and its
             // release is swallowed, since its down never reached the app either.
-            if (int old = m_pBtn.load()) { if (old != btn) m_swallowUp |= 1u << old; dropPressEffects(); }
+            if (int old = m_pBtn.load()) { if (old != btn) m_swallowUp |= 1u << old; dropPressEffects(true); }   // g_mutex is held here
             da = dragSupported(m->drag) ? m->drag : 0;
+            m_dragCfg = { dragPxOf(g_cfg), gestPxOf(g_cfg), g_cfg.invertDrag ? -1 : 1,
+                          kDragPanUnits * stepPxOf(g_cfg) / 150.0, deskMulOf(g_cfg),
+                          dragHoldsPointer(da, g_cfg.lockPointer), g_cfg.trackpadSwipe != 0 };
             holdAct = m->act[T_HOLD];
             holdMs = holdMsFor(m);
             {
@@ -2548,16 +2569,21 @@ void MacEngine::togglePause() {
     if (m_ev.settingsChangedByEngine) m_ev.settingsChangedByEngine();
 }
 
+// A button's native click, replayed: quick repeats carry the click count of a real double click.
+void MacEngine::replayClick(int b) {   // actQ
+    const CGPoint p = cursorPos();
+    mouseClick(b, m_replayClicks.next(b, nowMs(), p.x, p.y, [NSEvent doubleClickInterval] * 1000.0));
+}
 void MacEngine::perform(int a, int k, const std::wstring& t) {   // actQ
     switch (a) {
     case 0: case 6: return;                                          // Default (nothing to replay) / None
-    case 1: mouseClick(2); return;                                   // Middle click
+    case 1: replayClick(2); return;                                  // Middle click
     case 4: chord(8, mk::LeftBracket); return;                       // Back = Cmd+[
     case 5: chord(8, mk::RightBracket); return;                      // Forward = Cmd+]
-    case kActRawBack: if (navByKeys(frontApp())) chord(8, mk::LeftBracket); else mouseClick(3); return;   // the back button's own click, replayed
-    case kActRawFwd:  if (navByKeys(frontApp())) chord(8, mk::RightBracket); else mouseClick(4); return;
-    case ACT_NATIVE_LEFT:  mouseClick(0); return;
-    case ACT_NATIVE_RIGHT: mouseClick(1); return;
+    case kActRawBack: if (navByKeys(frontApp())) chord(8, mk::LeftBracket); else replayClick(3); return;   // the back button's own click, replayed
+    case kActRawFwd:  if (navByKeys(frontApp())) chord(8, mk::RightBracket); else replayClick(4); return;
+    case ACT_NATIVE_LEFT:  replayClick(0); return;
+    case ACT_NATIVE_RIGHT: replayClick(1); return;
     case ACT_SHORTCUT: {                                             // packed (mods<<8)|vk, Windows VK and mods
         if (!k) return;
         int vk = k & 0xFF, m = (k >> 8) & 0xF;                       // 1 Ctrl 2 Shift 4 Alt 8 Win -> Control Shift Option Command
@@ -2733,10 +2759,11 @@ void MacEngine::kick() {
 void MacEngine::startFrames() {   // frameQ
     if (m_frameSrc != kSrcNone) return;
     CGDirectDisplayID d = 0;
-    const double period = 1000.0 / refreshHz(&d);
+    double period = 1000.0 / refreshHz(&d);
+    const double now = machMs();
+    if (d == m_frameDisplay) period = m_pacer.period(now, period);   // the rate its link really ticks at (ProMotion held at 60)
     m_framePeriod = period;
     m_grace.reset();
-    const double now = machMs();
     // A notch that came in as the last glide ended: its final frame is less than a frame
     // old, and a first frame now would be two in one.
     const bool fresh = now - m_lastPost >= period;
@@ -2789,7 +2816,8 @@ void MacEngine::stopFrames(bool again) {   // frameQ
     { std::lock_guard<std::mutex> l(g_mutex); busy = m_axV.rem != 0.0 || m_axH.rem != 0.0 || m_gestAdd != 0.0 || m_swAdd != 0.0 || m_swEnd != 0; }
     busy = busy || m_warpDue.load() || m_winSteps.load() != 0
         || (m_winMode.load() && (m_winTx.load() != m_winSentX || m_winTy.load() != m_winSentY));
-    if (busy || m_autoOn.load()) kick();
+    // Autoscroll resting in the dead zone stays parked: the tap kicks again once it leaves.
+    if (busy || autoMoving(m_autoOn.load(), m_autoX.load(), m_autoY.load())) kick();
 }
 
 // ---- display links
@@ -2858,8 +2886,10 @@ void MacEngine::rebuildLinks() {   // main thread
                 [(CADisplayLink*)fresh[n] addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
                 ids.push_back(n.unsignedIntValue);
             }
-            std::lock_guard<std::mutex> lk(m_linkMx);
-            m_linkIds = ids;
+            { std::lock_guard<std::mutex> lk(m_linkMx); m_linkIds = ids; }
+            // A glide on a link just invalidated: resume its display's new one, or it runs on
+            // predicted slots until the watchdog hands it to the timer.
+            dispatch_async(m_frameQ, ^{ if (m_running.load() && m_frameSrc == kSrcLink) linkResume(m_frameDisplay); });
         } });
         CFRunLoopWakeUp(m_vsRl);
     }
@@ -3325,6 +3355,7 @@ void MacEngine::dropUnpluggedButtons() {   // tap thread
             { std::lock_guard<std::mutex> p(m_pm); m_pBtn.store(0); m_pHasMap = false; m_pPressFired = false; m_pressGen++; }
             m_pDragAct.store(0);
         }
+        if (m_winMode.load() == 13 && m_winBtn == b) winEnd();
         if (m_appSwBtn.load() == b) {
             m_appSwBtn.store(0);
             dispatch_async(m_actQ, ^{ if (m_appSwCmd) { s_heldFlags &= ~(uint64_t)kCGEventFlagMaskCommand; postKey(mk::Command, false, 0); m_appSwCmd = false; } });

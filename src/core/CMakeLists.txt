@@ -6,3 +6,6 @@ if(MSVC)
   target_compile_options(smooly_core PUBLIC /utf-8)
   target_compile_definitions(smooly_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX UNICODE _UNICODE)
 endif()
+if(WIN32)
+  target_link_libraries(smooly_core PRIVATE shell32 ole32)   # SHGetKnownFolderPath, CoTaskMemFree
+endif()

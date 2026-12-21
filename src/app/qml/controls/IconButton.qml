@@ -13,6 +13,12 @@ Rectangle {
     Accessible.name: tip
     Accessible.role: Accessible.Button
     Accessible.onPressAction: root.clicked()
+    // Reachable without a mouse, like Btn and PopButton.
+    activeFocusOnTab: true
+    border.color: Theme.accent; border.width: activeFocus ? 2 : 0
+    Keys.onSpacePressed: root.clicked()
+    Keys.onReturnPressed: root.clicked()
+    Keys.onEnterPressed: root.clicked()
     Text {
         anchors.centerIn: parent
         visible: root.icon === ""

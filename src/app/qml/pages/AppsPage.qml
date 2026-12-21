@@ -63,6 +63,7 @@ Page {
                     x: parent.width * 0.5; anchors.verticalCenter: parent.verticalCenter
                     width: parent.width * 0.5 - 12
                     model: App.apps.modeChoices()
+                    label: rowItem.pattern
                     currentIndex: rowItem.mode
                     displayText: rowItem.modeText
                     onActivated: function (i) { App.apps.setMode(rowItem.index, i) }
@@ -80,7 +81,7 @@ Page {
             onClicked: {
                 const apps = App.runningApps()
                 if (apps.length === 0) { toast.show(qsTr("No other apps with a window were found.")); return }
-                choiceMenu.openFor(runningBtn, apps, -1, function (i) { App.apps.add(apps[i], 0) })
+                choiceMenu.openFor(runningBtn, apps, -1, function (i) { const err = App.apps.add(apps[i], 0); if (err) toast.show(err) })
             }
         }
         Btn {
@@ -88,7 +89,7 @@ Page {
             onClicked: prompt.ask(qsTr("Add an app"), App.platform === "Windows"
                                   ? qsTr("program.exe, class:WindowClass, title:*words*, or a full path.")
                                   : qsTr("The app's %1. * and ? work as wildcards.").arg(App.caps.appRuleHint),
-                                  "", function (t) { if (t.trim() !== "" && !App.apps.add(t, 0)) toast.show(qsTr("That one is already on the list.")) })
+                                  "", function (t) { if (t.trim() === "") return; const err = App.apps.add(t, 0); if (err) toast.show(err) })
         }
         Btn {
             id: miceBtn
@@ -98,8 +99,8 @@ Page {
                 const mice = App.mice()
                 if (mice.length === 0) { toast.show(qsTr("No mouse was found.")); return }
                 choiceMenu.openFor(miceBtn, mice.map(function (m) { return m.name }), -1, function (i) {
-                    App.apps.add("device:" + mice[i].id, 3)
-                    toast.show(qsTr("Pick a profile for it in the list."))
+                    const err = App.apps.add("device:" + mice[i].id, 3)
+                    toast.show(err ? err : qsTr("Pick a profile for it in the list."))
                 })
             }
         }

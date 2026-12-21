@@ -1,4 +1,5 @@
 #include "cursorbuild.h"
+#include "i18n.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -6,6 +7,9 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPainter>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -209,6 +213,19 @@ QImage render(const QString& file, const Placement& p, int px) {
 }
 
 QString stampFor(const QString& themeDir) {
+    // The hash reads every vector: keep it per folder while no file's name, size or time
+    // changed, so a theme check on the GUI thread hashes each theme once.
+    QByteArray key;
+    for (const QFileInfo& fi : QDir(themeDir + QStringLiteral("/svg")).entryInfoList(QDir::Files, QDir::Name))
+        key += fi.fileName().toUtf8() + '|' + QByteArray::number(fi.size()) + '|'
+             + QByteArray::number(fi.lastModified().toMSecsSinceEpoch()) + '\n';
+    static QMutex mutex;
+    static QHash<QString, QPair<QByteArray, QString>> cache;
+    {
+        QMutexLocker lock(&mutex);
+        const auto it = cache.constFind(themeDir);
+        if (it != cache.cend() && it->first == key) return it->second;
+    }
     QCryptographicHash h(QCryptographicHash::Sha256);
     h.addData(QByteArray(kVersion));
     QStringList files = QDir(themeDir + QStringLiteral("/svg")).entryList(QDir::Files, QDir::Name);
@@ -218,7 +235,10 @@ QString stampFor(const QString& themeDir) {
         h.addData(n.toUtf8());
         h.addData(f.readAll());
     }
-    return QString::fromLatin1(h.result().toHex());
+    const QString stamp = QString::fromLatin1(h.result().toHex());
+    QMutexLocker lock(&mutex);
+    cache.insert(themeDir, { key, stamp });
+    return stamp;
 }
 
 bool isBuilt(const QString& themeDir, const QString& outDir) {
@@ -229,12 +249,12 @@ bool isBuilt(const QString& themeDir, const QString& outDir) {
 bool build(const QString& themeDir, const QString& outDir, QString* error, const std::function<bool()>& stale) {
     auto fail = [error](const QString& e) { if (error) *error = e; return false; };
     Theme t;
-    if (!readTheme(themeDir, &t)) return fail(QStringLiteral("The %1 cursors are incomplete.").arg(QFileInfo(themeDir).fileName()));
+    if (!readTheme(themeDir, &t)) return fail(T("The %1 cursors are incomplete.").arg(QFileInfo(themeDir).fileName()));
     const QString stamp = stampFor(themeDir);
     const QString tmp = outDir + QStringLiteral(".building");
     QDir(tmp).removeRecursively();
     for (auto* f : kFolders)
-        if (!QDir().mkpath(tmp + u'/' + QLatin1String(f))) return fail(QStringLiteral("Couldn't write to %1.").arg(QDir::toNativeSeparators(tmp)));
+        if (!QDir().mkpath(tmp + u'/' + QLatin1String(f))) return fail(T("Couldn't write to %1.").arg(QDir::toNativeSeparators(tmp)));
 
     for (int fi = 0; fi < 3; fi++) {
         const QString dir = tmp + u'/' + QLatin1String(kFolders[fi]);
@@ -251,7 +271,7 @@ bool build(const QString& themeDir, const QString& outDir, QString* error, const
                 const int n = anim ? int(std::size(kAnimSizes)) : int(std::size(kStaticSizes));
                 for (int i = 0; i < n; i++) {
                     const QImage img = renderFrame(svg, p, sizes[i]);
-                    if (img.isNull()) { QDir(tmp).removeRecursively(); return fail(QStringLiteral("Couldn't draw %1.").arg(QFileInfo(src).fileName())); }
+                    if (img.isNull()) { QDir(tmp).removeRecursively(); return fail(T("Couldn't draw %1.").arg(QFileInfo(src).fileName())); }
                     entries << Entry{ sizes[i], hotPx(p.hotX, sizes[i]), hotPx(p.hotY, sizes[i]), pngOf(img) };
                 }
                 curs << curFile(entries);
@@ -260,17 +280,17 @@ bool build(const QString& themeDir, const QString& outDir, QString* error, const
             const int jiffies = std::max(1, int(std::lround(r.delayMs * 60 / 1000.0)));
             if (!writeFile(dir + u'/' + r.file, anim ? aniFile(curs, jiffies) : curs.first())) {
                 QDir(tmp).removeRecursively();
-                return fail(QStringLiteral("Couldn't write to %1.").arg(QDir::toNativeSeparators(dir)));
+                return fail(T("Couldn't write to %1.").arg(QDir::toNativeSeparators(dir)));
             }
         }
         if (!writeFile(dir + QStringLiteral("/install.inf"), installInf(t, kFolders[fi]))) {
             QDir(tmp).removeRecursively();
-            return fail(QStringLiteral("Couldn't write to %1.").arg(QDir::toNativeSeparators(dir)));
+            return fail(T("Couldn't write to %1.").arg(QDir::toNativeSeparators(dir)));
         }
     }
     writeFile(tmp + QStringLiteral("/.smooly-stamp"), stamp.toUtf8());
     QDir(outDir).removeRecursively();
-    if (!QDir().rename(tmp, outDir)) { QDir(tmp).removeRecursively(); return fail(QStringLiteral("Couldn't write to %1.").arg(QDir::toNativeSeparators(outDir))); }
+    if (!QDir().rename(tmp, outDir)) { QDir(tmp).removeRecursively(); return fail(T("Couldn't write to %1.").arg(QDir::toNativeSeparators(outDir))); }
     return true;
 }
 

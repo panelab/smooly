@@ -44,8 +44,24 @@ Page {
         // The bundled cursors (GPL-3.0) and fonts (OFL) require their licence notices to be reachable.
         textFormat: Text.StyledText
         linkColor: Theme.accent
-        text: "<a href=\"https://github.com/panelab/smooly/blob/master/cursors/ATTRIBUTION.txt\">" + qsTr("Open-source licences") + "</a>"
+        readonly property string url: "https://github.com/panelab/smooly/blob/master/cursors/ATTRIBUTION.txt"
+        text: "<a href=\"" + url + "\">" + qsTr("Open-source licences") + "</a>"
         onLinkActivated: (link) => App.openUrl(link)
         HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Link
+        Accessible.name: qsTr("Open-source licences")
+        Accessible.onPressAction: App.openUrl(url)
+        Keys.onSpacePressed: App.openUrl(url)
+        Keys.onReturnPressed: App.openUrl(url)
+        Keys.onEnterPressed: App.openUrl(url)
+        Rectangle {   // focus ring around the link
+            anchors.centerIn: parent
+            width: parent.contentWidth + 8; height: parent.contentHeight + 4
+            radius: 4
+            color: "transparent"
+            border.color: Theme.accent; border.width: 2
+            visible: parent.activeFocus
+        }
     }
 }

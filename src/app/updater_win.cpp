@@ -2,6 +2,7 @@
 // Only a copy installed by smooly's installer updates itself (the update is that installer,
 // run with /SILENT). The portable zip, Scoop and winget copies are updated by their owner.
 #include "updater.h"
+#include "i18n.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -19,7 +20,7 @@ bool installed() {   // Inno Setup leaves its uninstaller next to the exe
 
 bool available() { return installed(); }
 QString unavailableReason() {
-    return installed() ? QString() : QStringLiteral("This copy updates through Scoop, winget or a new download.");
+    return installed() ? QString() : QStringLiteral(I18N_NOOP("This copy updates through Scoop, winget or a new download."));
 }
 void start(bool automatic) {
     if (s_started || !installed()) return;

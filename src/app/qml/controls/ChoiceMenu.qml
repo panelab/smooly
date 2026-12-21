@@ -31,7 +31,17 @@ FocusScope {
     NumberAnimation {
         id: fade
         target: root; property: "opacity"; from: 1; to: 0; duration: 120; easing.type: Easing.OutCubic
-        onFinished: { root.visible = false; root.opacity = 1; if (root.returnFocus) root.returnFocus.forceActiveFocus(); root.closed() }
+        onFinished: {
+            // Focus goes back to the button only if the menu still had it: a pick that opened
+            // something (Rename's text field) has moved focus there, and taking it back left
+            // the typing going nowhere.
+            const f = root.Window.activeFocusItem
+            let mine = !f
+            for (let p = f; p && !mine; p = p.parent) if (p === root) mine = true
+            root.visible = false; root.opacity = 1
+            if (root.returnFocus && mine) root.returnFocus.forceActiveFocus()
+            root.closed()
+        }
     }
     Keys.onEscapePressed: close()
     // Like a native menu, it goes away when another app or window takes focus.
